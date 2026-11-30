@@ -133,7 +133,63 @@ relay_prompt_landing_id() {
 
 relay_prompt_landing_details() {
   local ip_var="$2" port_var="$3" username_var="$4" password_var="$5"
-  local _ip _relay_port _username _password
+  local _ip _relay_port _username _password input
+
+  echo ""
+  echo -e "${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
+  echo -e "${D}或直接回车手动输入各项参数${NC}"
+  read -r -p "> " input
+
+  # 尝试解析 SOCKS5 URI
+  if [[ "$input" =~ ^socks5://([^@]+)@(.+):([0-9]+)$ ]] || [[ "$input" =~ ^socks5://([^:]+):([^@]+)@(.+):([0-9]+)$ ]]; then
+    if [[ "$input" =~ ^socks5://([^:]+):([^@]+)@(.+):([0-9]+)$ ]]; then
+      # 格式：socks5://user:pass@host:port
+      _username="${BASH_REMATCH[1]}"
+      _password="${BASH_REMATCH[2]}"
+      _ip="${BASH_REMATCH[3]}"
+      _relay_port="${BASH_REMATCH[4]}"
+    elif [[ "$input" =~ ^socks5://([^@]+)@(.+):([0-9]+)$ ]]; then
+      # 格式：socks5://user@host:port（无密码）
+      _username="${BASH_REMATCH[1]}"
+      _password=""
+      _ip="${BASH_REMATCH[2]}"
+      _relay_port="${BASH_REMATCH[3]}"
+    fi
+
+    # IPv6 地址格式：[::1] 需要去掉中括号
+    _ip="${_ip#[}"
+    _ip="${_ip%]}"
+
+    param_echo "解析成功" "IP=${_ip}, 端口=${_relay_port}, 用户=${_username:-无}"
+
+    # 简单连通性测试（可选，3秒超时）
+    if has_cmd curl; then
+      echo -n "正在测试连通性..."
+      local test_cmd="curl -s --socks5"
+      if [ -n "$_username" ]; then
+        test_cmd="$test_cmd ${_username}:${_password}@${_ip}:${_relay_port}"
+      else
+        test_cmd="$test_cmd ${_ip}:${_relay_port}"
+      fi
+      if timeout 3 $test_cmd --max-time 3 https://www.google.com >/dev/null 2>&1; then
+        echo -e " ${G}✓ 连通正常${NC}"
+      else
+        echo -e " ${Y}! 连接失败，请检查落地机防火墙或配置${NC}"
+      fi
+    fi
+
+    printf -v "$ip_var" '%s' "$_ip"
+    printf -v "$port_var" '%s' "$_relay_port"
+    printf -v "$username_var" '%s' "${_username:-}"
+    printf -v "$password_var" '%s' "${_password:-}"
+    return 0
+  fi
+
+  # 未识别为 SOCKS5 URI 或用户直接回车，进入手动输入模式
+  if [ -n "$input" ]; then
+    warn "无法解析对接串格式，请手动输入各项参数"
+    echo ""
+  fi
 
   read -r -p "落地 IP 地址（回车返回）: " _ip
   [ -z "${_ip:-}" ] && { warn "已取消，返回上一级。"; return 1; }
@@ -905,6 +961,8 @@ manage_relay_nodes() {
     local json act count
     json="$(config_load)"
     print_rect_title "中转管理"
+    echo -e "${C}提示：${NC}请先在落地机用本脚本安装 socks 节点，再回来填写对接信息。"
+    echo ""
     echo "当前中转规则："
     while IFS= read -r line; do
       echo "  $line"

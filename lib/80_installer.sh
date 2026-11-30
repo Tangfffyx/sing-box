@@ -750,7 +750,86 @@ install_candidate_singbox() {
   return 1
 }
 
-# ---------- 时间同步 ----------
+# ---------- 轻量自动校时（仅在安装 SS2022/VMess 时调用） ----------
+
+ensure_system_time_accurate_lightweight() {
+  local proto_name="${1:-}"
+
+  # 步骤 1：通过 HTTP 头获取标准时间并计算误差
+  local http_date sys_time http_epoch sys_epoch drift
+  http_date="$(curl -sI --max-time 3 --connect-timeout 2 https://www.cloudflare.com 2>/dev/null | awk -F': ' 'tolower($1) == "date" {print $2; exit}' | tr -d '\r')"
+
+  if [ -z "$http_date" ]; then
+    warn "无法获取网络时间，跳过时间校准（${proto_name} 对时间敏感，连接可能受影响）"
+    return 0
+  fi
+
+  sys_time="$(date -u '+%a, %d %b %Y %H:%M:%S GMT' 2>/dev/null || true)"
+  if [ -z "$sys_time" ]; then
+    return 0
+  fi
+
+  # 转换为 epoch 秒数进行比较
+  http_epoch="$(date -d "$http_date" +%s 2>/dev/null || date -j -f '%a, %d %b %Y %H:%M:%S %Z' "$http_date" +%s 2>/dev/null || echo 0)"
+  sys_epoch="$(date +%s)"
+
+  if [ "$http_epoch" -eq 0 ] || [ "$sys_epoch" -eq 0 ]; then
+    return 0
+  fi
+
+  drift=$((sys_epoch - http_epoch))
+  [ "$drift" -lt 0 ] && drift=$((-drift))
+
+  # 步骤 2：误差 < 15 秒，静默通过
+  if [ "$drift" -lt 15 ]; then
+    return 0
+  fi
+
+  say "检测到系统时间偏差 ${drift} 秒，正在自动校准..."
+
+  # 步骤 3：按优先级尝试校时
+  local adjusted=0
+
+  # 尝试 1：chronyc（如果已安装）
+  if has_cmd chronyc && chronyc tracking >/dev/null 2>&1; then
+    if chronyc -a makestep >/dev/null 2>&1; then
+      adjusted=1
+      ok "时间已通过 chrony 校准"
+    fi
+  fi
+
+  # 尝试 2：timedatectl（systemd 系统）
+  if [ "$adjusted" -eq 0 ] && has_cmd timedatectl; then
+    if timedatectl set-ntp true >/dev/null 2>&1; then
+      sleep 2
+      adjusted=1
+      ok "时间已通过 systemd-timesyncd 校准"
+    fi
+  fi
+
+  # 尝试 3：busybox ntpd（Alpine 等嵌入式系统）
+  if [ "$adjusted" -eq 0 ] && has_cmd ntpd && ntpd --help 2>&1 | grep -q busybox; then
+    if timeout 10 ntpd -n -q -p pool.ntp.org >/dev/null 2>&1; then
+      adjusted=1
+      ok "时间已通过 ntpd 校准"
+    fi
+  fi
+
+  # 尝试 4：直接设置时间（终极兜底）
+  if [ "$adjusted" -eq 0 ]; then
+    if date -s "$http_date" >/dev/null 2>&1; then
+      adjusted=1
+      ok "时间已直接设置为标准时间"
+    else
+      warn "当前环境无权修改系统时间（误差 ${drift} 秒）"
+      warn "LXC/OpenVZ 容器请在宿主机校准时间，否则 ${proto_name} 可能连接失败"
+    fi
+  fi
+
+  return 0
+}
+
+# ---------- 时间同步（已弃用，保留空函数以兼容旧调用） ----------
 
 chrony_service_name() {
   case "$INIT_SYSTEM" in

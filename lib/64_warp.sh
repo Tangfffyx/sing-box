@@ -456,9 +456,9 @@ warp_rules_delete_menu() {
 
 warp_print_header() {
   print_rect_title "WARP 分流管理"
-  warp_hr
-  echo "说明：WARP 分流依赖 fscarmen WARP 脚本的 WireProxy 方案。"
-  echo "详情：$WARP_SCRIPT_DOC_URL"
+  echo -e "${C}说明：${NC}让指定网站（如 ChatGPT、Netflix）改走 Cloudflare IP，其他流量不受影响"
+  echo -e "${D}      依赖 fscarmen WARP 脚本的 WireProxy 方案${NC}"
+  echo -e "${D}      详情：${WARP_SCRIPT_DOC_URL}${NC}"
   warp_hr
 }
 

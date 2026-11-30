@@ -7,7 +7,7 @@
 set -Eeuo pipefail
 
 # -------------------- 版本 --------------------
-SCRIPT_VERSION="7.0.0"
+SCRIPT_VERSION="7.1.0"
 
 # -------------------- 路径常量 --------------------
 CONFIG_FILE="/etc/sing-box/config.json"
@@ -63,7 +63,19 @@ pause(){ read -r -n 1 -p "按任意键继续..." || true; echo ""; }
 ui_echo(){ printf '%b\n' "$*" >&2; }
 
 ui_hr() {
-  printf '%b%s%b\n' "$D" "──────────────────────────────────────────────────────" "$NC"
+  # 终端宽度自适应
+  local term_cols width
+  if [ -t 1 ] && [ -t 2 ] && command -v tput >/dev/null 2>&1; then
+    term_cols="$(tput cols 2>/dev/null || echo 54)"
+    width=$(( term_cols > 58 ? 58 : term_cols ))
+    [ "$width" -lt 40 ] && width=40
+  else
+    width=54
+  fi
+  local line=""
+  local i
+  for ((i=0; i<width; i++)); do line+="─"; done
+  printf '%b%s%b\n' "$D" "$line" "$NC"
 }
 
 ui_section() {
@@ -151,20 +163,27 @@ param_echo() {
 
 text_display_width() {
   local s="${1:-}"
-  local width=0
-  local i ch ord
-
-  for ((i=0; i<${#s}; i++)); do
-    ch="${s:i:1}"
-    LC_ALL=C printf -v ord '%d' "'$ch" 2>/dev/null || ord=255
-    if (( ord >= 32 && ord <= 126 )); then
-      width=$((width + 1))
-    else
-      width=$((width + 2))
-    fi
-  done
-
-  echo "$width"
+  # 优化：改用单次 awk 处理，提升多用户表渲染速度
+  printf '%s' "$s" | awk '
+    BEGIN { w = 0 }
+    {
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        ord = 0
+        if (c ~ /[[:print:]]/) {
+          cmd = "printf \"%d\" \"'\''" c "'\''\" 2>/dev/null"
+          cmd | getline ord
+          close(cmd)
+        }
+        if (ord >= 32 && ord <= 126) {
+          w += 1
+        } else {
+          w += 2
+        }
+      }
+    }
+    END { print w }
+  '
 }
 
 pad_display_text() {
@@ -182,9 +201,19 @@ pad_display_text() {
 
 print_rect_title() {
   local title="$1"
-  local inner_width=52
-  local title_width pad left right line
+  # 终端宽度自适应：根据当前终端列数动态调整
+  local term_cols inner_width
+  if [ -t 1 ] && [ -t 2 ] && command -v tput >/dev/null 2>&1; then
+    term_cols="$(tput cols 2>/dev/null || echo 52)"
+    inner_width=$(( term_cols - 2 ))
+    # 限制在合理范围：最小 38，最大 58
+    [ "$inner_width" -lt 38 ] && inner_width=38
+    [ "$inner_width" -gt 58 ] && inner_width=58
+  else
+    inner_width=52
+  fi
 
+  local title_width pad left right line
   title_width=$(text_display_width "$title")
   pad=$(( inner_width - title_width ))
   (( pad < 0 )) && pad=0
@@ -195,6 +224,12 @@ print_rect_title() {
   line=""
   local i
   for ((i=0; i<inner_width; i++)); do line+="─"; done
+
+  # 显示顶部状态条（如果有）
+  if [ -n "${_UI_FLASH_MSG:-}" ]; then
+    printf '%b\n' "$_UI_FLASH_MSG"
+    _UI_FLASH_MSG=""
+  fi
 
   printf "%b╭%s╮%b\n" "$C" "$line" "$NC"
   printf "%b│%b%*s%b%s%b%*s%b│%b\n" "$C" "$NC" "$left" "" "$W" "$title" "$NC" "$right" "" "$C" "$NC"
@@ -241,7 +276,7 @@ table_print_row() {
 # 协议注册表 — 所有协议定义的唯一权威来源
 # 新增协议：只需在此注册 + 写 builder + 写 exporter
 # ====================================================
-SUPPORTED_PROTOCOLS=(vless-reality anytls hysteria2 shadowsocks socks trojan vmess-ws vless-ws tuic)
+SUPPORTED_PROTOCOLS=(anytls hysteria2 vless-reality shadowsocks tuic trojan socks vmess-ws vless-ws)
 
 declare -A PROTO_PREFIX=(
   [vless-reality]=reality
@@ -256,15 +291,15 @@ declare -A PROTO_PREFIX=(
 )
 
 declare -A PROTO_DESC=(
-  [vless-reality]="推荐，免域名抗封锁"
-  [anytls]="轻量抗特征，适合新客户端"
-  [hysteria2]="UDP 加速，适合高丢包线路"
+  [anytls]="推荐，轻量抗特征"
+  [hysteria2]="推荐，UDP 加速 / 抗丢包"
+  [vless-reality]="免域名 TCP"
   [shadowsocks]="SS2022，简单高速"
-  [socks]="SOCKS5 代理，常用于中转落地"
-  [trojan]="经典伪装，兼容性好"
-  [vmess-ws]="配合 CDN / 反代域名使用"
-  [vless-ws]="配合 CDN / 反代域名使用"
-  [tuic]="QUIC 低延迟 UDP 协议"
+  [tuic]="QUIC 低延迟 UDP"
+  [trojan]="经典 TLS，兼容性好"
+  [socks]="仅推荐落地机安装，供中转对接"
+  [vmess-ws]="配合 CDN 使用"
+  [vless-ws]="配合 CDN 使用"
 )
 
 declare -A PREFIX_TO_PROTO=()
@@ -341,17 +376,18 @@ def node_part($s):
 '
 
 # 协议排序索引：将 tag/node_key 映射为排序序号（唯一定义）
+# 静态回退版本（供 Bash 3 / tests/reliability.sh 使用）
 JQ_PROTOCOL_SORT='
 def protocol_sort_index($tag):
-  if ($tag | startswith("reality-")) then 0
-  elif ($tag | startswith("anytls-")) then 1
-  elif ($tag | startswith("hy2-")) then 2
+  if ($tag | startswith("anytls-")) then 0
+  elif ($tag | startswith("hy2-")) then 1
+  elif ($tag | startswith("reality-")) then 2
   elif ($tag | startswith("ss-")) then 3
-  elif ($tag | startswith("socks-")) then 4
+  elif ($tag | startswith("tuic-")) then 4
   elif ($tag | startswith("trojan-")) then 5
-  elif ($tag | startswith("vmess-ws-")) then 6
-  elif ($tag | startswith("vless-ws-")) then 7
-  elif ($tag | startswith("tuic-")) then 8
+  elif ($tag | startswith("socks-")) then 6
+  elif ($tag | startswith("vmess-ws-")) then 7
+  elif ($tag | startswith("vless-ws-")) then 8
   else 99
   end;
 '

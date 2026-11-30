@@ -29,7 +29,7 @@ show_user_status_table() {
       | (.value.enabled == true) as $en
       | (.value.disabled_reason // "") as $reason
       | (if $en then "正常"
-         elif $reason == "quota" then "超流量"
+         elif $reason == "quota_exceeded" or $reason == "quota" then "超流量"
          elif $reason == "expired" then "已过期"
          else "已停用" end) as $st
       | ((.value.used_up_bytes // 0) + (.value.used_down_bytes // 0) + (.value.manual_added_bytes // 0)) as $used
@@ -43,8 +43,20 @@ show_user_status_table() {
           (if (.value.expire_at // "0") == "0" then "永久" else (.value.expire_at // "0") end)
         ] | join("\u0001")
     ' | while IFS=$'\x01' read -r c_name c_status c_used c_qgb c_reset c_expire; do
-          local used_txt usage_col bar_col pct
+          local used_txt usage_col bar_col pct status_colored
           used_txt="$(format_bytes_human "$c_used")"
+
+          # 状态列语义配色
+          if [ "$c_status" = "正常" ]; then
+            status_colored="${G}正常${NC}"
+          elif [ "$c_status" = "超流量" ]; then
+            status_colored="${R}超流量${NC}"
+          elif [ "$c_status" = "已过期" ]; then
+            status_colored="${R}已过期${NC}"
+          else
+            status_colored="${D}${c_status}${NC}"
+          fi
+
           if [ "${c_qgb:-0}" -gt 0 ] 2>/dev/null; then
             usage_col="${used_txt} / ${c_qgb}GB"
             pct="$(awk -v u="$c_used" -v q="$c_qgb" 'BEGIN {
@@ -53,13 +65,20 @@ show_user_status_table() {
               if (p > 100) p = 100;
               printf "%d", p + 0.5;
             }')"
-            bar_col="$(ui_mini_bar "$pct" 8) ${pct}%"
+            # 进度条语义配色：<80% 绿，80-99% 黄，≥100% 红
+            if [ "$pct" -ge 100 ]; then
+              bar_col="${R}$(ui_mini_bar "$pct" 8) ${pct}%${NC}"
+            elif [ "$pct" -ge 80 ]; then
+              bar_col="${Y}$(ui_mini_bar "$pct" 8) ${pct}%${NC}"
+            else
+              bar_col="${G}$(ui_mini_bar "$pct" 8) ${pct}%${NC}"
+            fi
           else
             usage_col="${used_txt} / 不限"
             bar_col="—"
           fi
           printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$c_name" "$c_status" "$usage_col" "$bar_col" "$c_reset" "$c_expire"
+            "$c_name" "$status_colored" "$usage_col" "$bar_col" "$c_reset" "$c_expire"
       done
   )
 
@@ -342,8 +361,8 @@ user_manage_package_menu() {
   )
 
   ui_echo "当前流量限制：${current_quota} GB"
-  ui_echo "${Y}折算成单向流量填入。示例：双向800G流量就填写400，单向500G流量就填写500${NC}"
-  ui_echo "单位为 GB ，输入 0 表示不限"
+  ui_echo "${D}统计口径：上传 + 下载总和（双向累计）${NC}"
+  ui_echo "单位为 GB，输入 0 表示不限"
   ui_echo "回车：保持当前值"
   read -r -p "请输入: " quota_in
   if [ -z "$quota_in" ]; then
@@ -390,12 +409,24 @@ user_manage_package_menu() {
     return 1
   fi
 
-  echo "$db_json" | jq --arg u "$username" --argjson quota "$quota_val" --argjson reset "$reset_val" --arg exp "$expire_val" '
+  echo "$db_json" | jq --arg u "$username" --argjson quota "$quota_val" --argjson reset "$reset_val" --arg exp "$expire_val" --arg today "$(user_today_date 2>/dev/null || date +%F)" '
     (.users[$u].reset_day // 0) as $old_reset
+    | (.users[$u].disabled_reason // "") as $reason
+    | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + (.users[$u].manual_added_bytes // 0)) as $current_used
     | .users[$u].quota_gb = $quota
     | .users[$u].reset_day = $reset
     | .users[$u].expire_at = $exp
     | if ($old_reset != $reset) then .users[$u].last_reset_period = "" else . end
+    # 自动解封逻辑：改大套餐或续期后，如果停用原因已解决则自动恢复启用
+    | if ($reason == "quota_exceeded") then
+        if ($quota == 0 or $current_used < ($quota * 1073741824)) then
+          .users[$u].enabled = true | .users[$u].disabled_reason = null
+        else . end
+      elif ($reason == "expired") then
+        if ($exp == "0" or $exp > $today) then
+          .users[$u].enabled = true | .users[$u].disabled_reason = null
+        else . end
+      else . end
   '
 }
 
@@ -414,6 +445,11 @@ user_add_usage_menu() {
   }
   echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
     .users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)
+    # 防止总用量变成负数：确保 used_up + used_down + manual_added >= 0
+    | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + .users[$u].manual_added_bytes) as $total
+    | if $total < 0 then
+        .users[$u].manual_added_bytes = (.users[$u].manual_added_bytes - $total)
+      else . end
   '
 }
 

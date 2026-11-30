@@ -279,7 +279,6 @@ build_anytls_inbound() {
       "listen":"::",
       "listen_port":$port,
       "users":[{"name":$tag,"password":$pass}],
-      "padding_scheme":[],
       "tls":{
         "enabled":true,
         "server_name":$sni,
@@ -328,6 +327,7 @@ build_trojan_inbound() {
       "tls":{
         "enabled":true,
         "server_name":$sni,
+        "alpn":["h2","http/1.1"],
         "certificate_path":$crt,
         "key_path":$key
       }

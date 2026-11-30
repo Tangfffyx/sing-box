@@ -263,6 +263,8 @@ protocol_install_menu() {
         hy2_old_ranges+=("$(hy2_hop_range_from_meta "$_meta_snapshot" "$entry_key")")
         ;;
       shadowsocks)
+        # SS2022 对时间敏感，自动校准时间
+        ensure_system_time_accurate_lightweight "Shadowsocks 2022" || true
         install_pick_port shadowsocks "Shadowsocks 监听端口 (默认: 8080): " "8080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
         port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
         prompt_ss2022_password_or_return pass || { pause; return 0; }
@@ -297,6 +299,15 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Username" "$username"
         param_echo "Password" "$pass"
+        # 生成 SOCKS5 对接串（供中转机使用）
+        local socks_uri server_ip
+        server_ip="${_CACHED_PUBLIC_IP:-请先获取公网IP}"
+        socks_uri="socks5://${username}:${pass}@${server_ip}:${port}"
+        echo ""
+        echo -e "${C}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+        echo -e "${W}中转对接串（供中转机粘贴使用）：${NC}"
+        echo -e "${G}${socks_uri}${NC}"
+        echo -e "${C}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         install_append_inbound "$entry_key" "$inbound"
         ;;
       trojan)
@@ -314,6 +325,8 @@ protocol_install_menu() {
         install_append_inbound "$entry_key" "$inbound"
         ;;
       vmess-ws)
+        # VMess 对时间敏感，自动校准时间
+        ensure_system_time_accurate_lightweight "VMess" || true
         read -r -p "vmess-ws 监听地址 (默认: 127.0.0.1): " listen; listen="${listen:-127.0.0.1}"
         install_pick_port vmess-ws "vmess-ws 监听端口 (默认: 8001): " "8001" || { warn "已返回上一级。"; pause; return 0; }
         port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
@@ -749,29 +762,32 @@ singbox_status_summary() {
 }
 
 # 主界面轻量概览：零网络请求，纯本地快速统计节点/中转/用户/扩展状态
+# 优化：合并多次 jq 调用为单次处理
 singbox_dashboard_summary() {
   singbox_status_summary
-  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0
-  if [ -s "$CONFIG_FILE" ] && has_cmd jq; then
+  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0 w_cnt=0 tg_en="" tg_role=""
+
+  # 单次 jq 读取所有配置数据
+  if [ -s "$CONFIG_FILE" ] && [ -s "$USER_DB_FILE" ] && has_cmd jq; then
+    read -r node_cnt relay_cnt user_cnt disabled_cnt < <(
+      jq -s -r '
+        [
+          ((.[0].inbounds // []) | length),
+          ([.[0].outbounds[]? | select((.tag // "") | startswith("to-"))] | length),
+          ((.[1].users // {}) | length),
+          ([.[1].users // {} | .[] | select(.enabled != true)] | length)
+        ] | @tsv
+      ' "$CONFIG_FILE" "$USER_DB_FILE" 2>/dev/null || printf '0\t0\t0\t0\n'
+    )
+  elif [ -s "$CONFIG_FILE" ] && has_cmd jq; then
     read -r node_cnt relay_cnt < <(
-      jq -r '
-        [
-          ((.inbounds // []) | length),
-          ([.outbounds[]? | select((.tag // "") | startswith("to-"))] | length)
-        ] | @tsv
-      ' "$CONFIG_FILE" 2>/dev/null || printf '0\t0\n'
+      jq -r '[
+        ((.inbounds // []) | length),
+        ([.outbounds[]? | select((.tag // "") | startswith("to-"))] | length)
+      ] | @tsv' "$CONFIG_FILE" 2>/dev/null || printf '0\t0\n'
     )
   fi
-  if [ -s "$USER_DB_FILE" ] && has_cmd jq; then
-    read -r user_cnt disabled_cnt < <(
-      jq -r '
-        [
-          ((.users // {}) | length),
-          ([(.users // {})[] | select(.enabled != true)] | length)
-        ] | @tsv
-      ' "$USER_DB_FILE" 2>/dev/null || printf '0\t0\n'
-    )
-  fi
+
   local user_txt="${user_cnt} 位用户"
   [ "${disabled_cnt:-0}" -gt 0 ] && user_txt="${user_cnt} 位用户 (${disabled_cnt} 停用)"
   printf '  %b节点概览：%b%b%s%b 个节点 · %b%s%b 条中转 · %b%s%b\n' \
@@ -779,12 +795,10 @@ singbox_dashboard_summary() {
 
   local warp_txt="${D}未开启${NC}" tg_txt="${D}未启用${NC}"
   if [ -s "$META_FILE" ] && has_cmd jq; then
-    local w_cnt
     w_cnt="$(jq -r 'if (.warp.mode // "off") == "rules" then ((.warp.rules // []) | length) else 0 end' "$META_FILE" 2>/dev/null || echo 0)"
     [ "${w_cnt:-0}" -gt 0 ] && warp_txt="${G}已开启(${w_cnt}条)${NC}"
   fi
   if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
-    local tg_en tg_role
     read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
     if [ "$tg_en" = "true" ]; then
       case "$tg_role" in
@@ -858,8 +872,7 @@ system_tools_menu() {
     echo -e "  ${C}2.${NC} ${toggle_label}"
     echo -e "  ${C}3.${NC} 查看实时运行日志"
     echo -e "  ${C}4.${NC} 查看当前配置文件"
-    echo -e "  ${C}5.${NC} 一键校准系统时间"
-    echo -e "  ${Y}6.${NC} 重置全部节点配置 ${D}(清空 config.json)${NC}"
+    echo -e "  ${Y}5.${NC} 重置全部节点配置 ${D}(清空 config.json)${NC}"
     echo -e "  ${D}0. 返回主菜单${NC}"
     ui_hr
     local act
@@ -875,8 +888,7 @@ system_tools_menu() {
         ;;
       3) view_realtime_log ;;
       4) view_config_formatted ;;
-      5) sync_system_time_chrony ;;
-      6) clear_config_json ;;
+      5) clear_config_json ;;
       0|q|Q|"") return 0 ;;
       *) warn "无效输入：$act"; sleep 1 ;;
     esac

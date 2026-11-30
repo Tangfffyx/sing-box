@@ -116,9 +116,18 @@ format_download_bytes() {
 
 print_download_progress() {
   local size="${1:-0}" total="${2:-0}" tick="${3:-0}" speed="${4:-0}" label="${5:-正在下载}" width=22
-  local percent filled empty bar="" i speed_txt=""
+  local percent filled empty bar="" i speed_txt="" eta_txt=""
   if [[ "$speed" =~ ^[0-9]+$ ]] && [ "$speed" -gt 0 ]; then
     speed_txt="  $(format_download_bytes "$speed")/s"
+    # 计算 ETA（预计剩余时间）
+    if [[ "$total" =~ ^[0-9]+$ ]] && [ "$total" -gt 0 ] && [ "$size" -lt "$total" ]; then
+      local remaining eta_sec
+      remaining=$((total - size))
+      eta_sec=$((remaining / speed))
+      if [ "$eta_sec" -gt 0 ]; then
+        eta_txt="  剩余 ${eta_sec}s"
+      fi
+    fi
   fi
   if [[ "$total" =~ ^[0-9]+$ ]] && [ "$total" -gt 0 ]; then
     percent=$((size * 100 / total))
@@ -127,9 +136,9 @@ print_download_progress() {
     empty=$((width - filled))
     for ((i=0; i<filled; i++)); do bar+="█"; done
     for ((i=0; i<empty; i++)); do bar+="░"; done
-    printf '\r%b%s%b [%b%s%b] %3d%%  %s / %s%s\033[K' \
+    printf '\r%b%s%b [%b%s%b] %3d%%  %s / %s%s%s\033[K' \
       "$C" "$label" "$NC" "$G" "$bar" "$NC" "$percent" \
-      "$(format_download_bytes "$size")" "$(format_download_bytes "$total")" "$speed_txt" >&2
+      "$(format_download_bytes "$size")" "$(format_download_bytes "$total")" "$speed_txt" "$eta_txt" >&2
   else
     local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
     printf '\r%b%s%b %s  %s%s\033[K' \
