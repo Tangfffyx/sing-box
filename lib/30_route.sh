@@ -471,7 +471,7 @@ route_rebuild(){
       ] | unique
     ' 2>/dev/null || echo '[]')"
   fi
-  if ! echo "$normalized" | jq -e '.outbounds[]? | select((.tag // "") == "warp")' >/dev/null 2>&1; then
+  if ! echo "$normalized" | jq -e '((.outbounds // []) + (.endpoints // []))[]? | select((.tag // "") == "warp")' >/dev/null 2>&1; then
     warp_mode="off"
     warp_tags_json='[]'
   fi

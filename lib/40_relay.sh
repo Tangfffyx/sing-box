@@ -139,50 +139,68 @@ relay_prompt_landing_details() {
   echo -e "${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
   echo -e "${D}或直接回车手动输入各项参数${NC}"
   read -r -p "> " input
+  input="$(trim_ws "${input:-}")"
 
-  # 尝试解析 SOCKS5 URI
-  if [[ "$input" =~ ^socks5://([^@]+)@(.+):([0-9]+)$ ]] || [[ "$input" =~ ^socks5://([^:]+):([^@]+)@(.+):([0-9]+)$ ]]; then
-    if [[ "$input" =~ ^socks5://([^:]+):([^@]+)@(.+):([0-9]+)$ ]]; then
-      # 格式：socks5://user:pass@host:port
-      _username="${BASH_REMATCH[1]}"
-      _password="${BASH_REMATCH[2]}"
-      _ip="${BASH_REMATCH[3]}"
-      _relay_port="${BASH_REMATCH[4]}"
-    elif [[ "$input" =~ ^socks5://([^@]+)@(.+):([0-9]+)$ ]]; then
-      # 格式：socks5://user@host:port（无密码）
-      _username="${BASH_REMATCH[1]}"
-      _password=""
-      _ip="${BASH_REMATCH[2]}"
-      _relay_port="${BASH_REMATCH[3]}"
+  # 尝试解析 SOCKS5 URI（支持有密码、无密码、以及无认证 socks5://host:port，兼容 IPv6 [::1]:port）
+  if [[ "$input" =~ ^socks5:// ]]; then
+    local rest="${input#socks5://}"
+    rest="${rest%%/*}"
+    local auth_part="" hostport=""
+    if [[ "$rest" == *"@"* ]]; then
+      auth_part="${rest%@*}"
+      hostport="${rest##*@}"
+    else
+      hostport="$rest"
     fi
-
-    # IPv6 地址格式：[::1] 需要去掉中括号
-    _ip="${_ip#[}"
-    _ip="${_ip%]}"
-
-    param_echo "解析成功" "IP=${_ip}, 端口=${_relay_port}, 用户=${_username:-无}"
-
-    # 简单连通性测试（可选，3秒超时）
-    if has_cmd curl; then
-      echo -n "正在测试连通性..."
-      local test_cmd="curl -s --socks5"
-      if [ -n "$_username" ]; then
-        test_cmd="$test_cmd ${_username}:${_password}@${_ip}:${_relay_port}"
-      else
-        test_cmd="$test_cmd ${_ip}:${_relay_port}"
-      fi
-      if timeout 3 $test_cmd --max-time 3 https://www.google.com >/dev/null 2>&1; then
-        echo -e " ${G}✓ 连通正常${NC}"
-      else
-        echo -e " ${Y}! 连接失败，请检查落地机防火墙或配置${NC}"
-      fi
+    if [[ "$hostport" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+      _ip="${BASH_REMATCH[1]}"
+      _relay_port="${BASH_REMATCH[2]}"
+    elif [[ "$hostport" =~ ^([^:]+):([0-9]+)$ ]]; then
+      _ip="${BASH_REMATCH[1]}"
+      _relay_port="${BASH_REMATCH[2]}"
+    else
+      _ip=""
+      _relay_port=""
     fi
+    if [ -n "$_ip" ] && is_valid_port "$_relay_port"; then
+      if [ -n "$auth_part" ]; then
+        if [[ "$auth_part" == *:* ]]; then
+          _username="${auth_part%%:*}"
+          _password="${auth_part#*:}"
+        else
+          _username="$auth_part"
+          _password=""
+        fi
+      else
+        _username=""
+        _password=""
+      fi
 
-    printf -v "$ip_var" '%s' "$_ip"
-    printf -v "$port_var" '%s' "$_relay_port"
-    printf -v "$username_var" '%s' "${_username:-}"
-    printf -v "$password_var" '%s' "${_password:-}"
-    return 0
+      param_echo "解析成功" "IP=${_ip}，端口=${_relay_port}，用户=${_username:-无}"
+
+      # 连通性测试（使用参数数组，防止特殊密码字符拆词；套 spinner，4 秒超时）
+      if has_cmd curl; then
+        local _test_host
+        _test_host="$(format_host_for_uri "$_ip")"
+        _relay_test_socks() {
+          local -a args=(curl -fsS --max-time 4 --connect-timeout 3 --socks5 "${_test_host}:${_relay_port}")
+          if [ -n "$_username" ]; then
+            args+=(--proxy-user "${_username}:${_password}")
+          fi
+          args+=(https://www.cloudflare.com/cdn-cgi/trace)
+          "${args[@]}" >/dev/null 2>&1
+        }
+        if ! run_with_spinner "正在测试落地机 SOCKS5 连通性..." _relay_test_socks; then
+          warn "连通性测试未通过（仍可保存，请检查落地机防火墙是否放行 TCP ${_relay_port}）。"
+        fi
+      fi
+
+      printf -v "$ip_var" '%s' "$_ip"
+      printf -v "$port_var" '%s' "$_relay_port"
+      printf -v "$username_var" '%s' "${_username:-}"
+      printf -v "$password_var" '%s' "${_password:-}"
+      return 0
+    fi
   fi
 
   # 未识别为 SOCKS5 URI 或用户直接回车，进入手动输入模式

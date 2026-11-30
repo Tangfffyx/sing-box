@@ -272,19 +272,7 @@ normalize_ws_path() {
   echo "$p"
 }
 
-get_public_ip() {
-  if [ -n "${_CACHED_PUBLIC_IP:-}" ]; then
-    echo "$_CACHED_PUBLIC_IP"
-    return 0
-  fi
-  local ip=""
-  ip=$(curl -s4 --max-time 3 --connect-timeout 2 ifconfig.me 2>/dev/null || true)
-  [ -z "$ip" ] && ip=$(curl -s4 --max-time 3 --connect-timeout 2 api.ipify.org 2>/dev/null || true)
-  [ -z "$ip" ] && ip=$(curl -s4 --max-time 3 --connect-timeout 2 icanhazip.com 2>/dev/null | tr -d '\n' || true)
-  [ -z "$ip" ] && ip="IP"
-  _CACHED_PUBLIC_IP="$ip"
-  echo "$ip"
-}
+# （get_public_ip 已迁移至下方统一实现，支持并行竞速与 meta.json 缓存）
 
 local_warp_socks_proxy_url() {
   local proxy_file="/etc/wireguard/proxy.conf"
@@ -322,9 +310,11 @@ parse_plus_selections() {
   local -A seen=()
   local out=()
   local x
+  # 容错：同时支持 +、逗号、空格作为分隔符，自动去重与去空白
+  s="$(printf '%s' "$s" | tr ',， ' '+++')"
   IFS='+' read -ra parts <<< "$s"
   for x in "${parts[@]}"; do
-    x="$(echo "$x" | tr -d ' ')"
+    x="${x//[[:space:]]/}"
     [ -z "$x" ] && continue
     if [ -z "${seen[$x]:-}" ]; then
       out+=("$x")
@@ -332,6 +322,123 @@ parse_plus_selections() {
     fi
   done
   printf "%s\n" "${out[@]}"
+}
+
+trim_ws() {
+  local v="${1:-}"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+# 格式化主机地址供 URI 使用：IPv6 自动加中括号
+format_host_for_uri() {
+  local host="${1:-}"
+  if [[ "$host" == *:* ]] && [[ "$host" != \[*\] ]]; then
+    printf '[%s]' "$host"
+  else
+    printf '%s' "$host"
+  fi
+}
+
+# 统一公网 IP 获取：先读内存/meta.json 缓存，未命中则多源并行竞速（各自独立临时文件，无竞态）
+# 参数：$1=force（传 1 强制刷新）
+get_public_ip() {
+  local force="${1:-0}"
+  if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
+    echo "$_CACHED_PUBLIC_IP"
+    return 0
+  fi
+  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
+    local cached_ip
+    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
+    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
+      _CACHED_PUBLIC_IP="$cached_ip"
+      echo "$cached_ip"
+      return 0
+    fi
+  fi
+
+  local tmp_dir ip=""
+  tmp_dir="$(mktemp -d /tmp/sb-ip-race.XXXXXX 2>/dev/null || true)"
+  if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+    (curl -fsS4 --max-time 3 --connect-timeout 2 https://api.ipify.org 2>/dev/null > "${tmp_dir}/1" || true) &
+    local p1=$!
+    (curl -fsS4 --max-time 3 --connect-timeout 2 https://ifconfig.me 2>/dev/null > "${tmp_dir}/2" || true) &
+    local p2=$!
+    (curl -fsS4 --max-time 3 --connect-timeout 2 https://icanhazip.com 2>/dev/null > "${tmp_dir}/3" || true) &
+    local p3=$!
+
+    local waited=0 f cand
+    while [ "$waited" -lt 30 ]; do
+      for f in "${tmp_dir}/1" "${tmp_dir}/2" "${tmp_dir}/3"; do
+        if [ -s "$f" ]; then
+          cand="$(tr -d ' \t\r\n' < "$f" 2>/dev/null || true)"
+          if [[ "$cand" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            ip="$cand"
+            break 2
+          fi
+        fi
+      done
+      if ! kill -0 "$p1" 2>/dev/null && ! kill -0 "$p2" 2>/dev/null && ! kill -0 "$p3" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1 2>/dev/null || sleep 1
+      waited=$((waited + 1))
+    done
+    kill "$p1" "$p2" "$p3" 2>/dev/null || true
+    wait "$p1" "$p2" "$p3" 2>/dev/null || true
+    rm -rf "$tmp_dir" 2>/dev/null || true
+  fi
+
+  # 若 IPv4 全失败，再尝试一次 IPv6
+  if [ -z "$ip" ]; then
+    ip="$(curl -fsS --max-time 3 --connect-timeout 2 https://api64.ipify.org 2>/dev/null | tr -d ' \t\r\n' || true)"
+  fi
+
+  if [ -n "$ip" ]; then
+    _CACHED_PUBLIC_IP="$ip"
+    if declare -F meta_load >/dev/null 2>&1 && declare -F meta_save >/dev/null 2>&1 && has_cmd jq; then
+      local meta_json
+      meta_json="$(meta_load 2>/dev/null || echo '{}')"
+      meta_json="$(printf '%s' "$meta_json" | jq --arg ip "$ip" '.public_ip = $ip' 2>/dev/null || true)"
+      [ -n "$meta_json" ] && meta_save "$meta_json" >/dev/null 2>&1 || true
+    fi
+    echo "$ip"
+  else
+    echo "IP"
+  fi
+}
+
+# 带 spinner 获取公网 IP，并把结果写入父 shell 的 _CACHED_PUBLIC_IP
+ensure_public_ip_cached() {
+  local force="${1:-0}"
+  if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
+    return 0
+  fi
+  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
+    local cached_ip
+    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
+    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
+      _CACHED_PUBLIC_IP="$cached_ip"
+      return 0
+    fi
+  fi
+  local ip_out_file
+  ip_out_file="$(mktemp /tmp/sb-ip-out.XXXXXX)" || { _CACHED_PUBLIC_IP="$(get_public_ip "$force")"; return 0; }
+  # 写入临时文件再读回父 shell（避免 run_with_spinner 子进程丢变量）
+  _write_public_ip_to_file() {
+    get_public_ip "$1" > "$2"
+  }
+  if [ -t 1 ] && [ -t 2 ]; then
+    run_with_spinner "正在获取服务器公网 IP..." _write_public_ip_to_file "$force" "$ip_out_file" || true
+  else
+    _write_public_ip_to_file "$force" "$ip_out_file" || true
+  fi
+  local fetched
+  fetched="$(tr -d ' \t\r\n' < "$ip_out_file" 2>/dev/null || true)"
+  rm -f "$ip_out_file" 2>/dev/null || true
+  [ -n "$fetched" ] && _CACHED_PUBLIC_IP="$fetched" || _CACHED_PUBLIC_IP="IP"
 }
 
 ask_confirm_yes() {

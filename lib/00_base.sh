@@ -163,28 +163,49 @@ param_echo() {
 
 text_display_width() {
   local s="${1:-}"
-  # 优化：改用单次 awk 处理，提升多用户表渲染速度
-  printf '%s' "$s" | awk '
+  # 纯 awk 一次计算显示宽度（零子进程）：先剥离 ANSI 颜色码，再按 UTF-8 首字节区分 ASCII/多字节宽字符
+  # 注：常见窄符号（─█░▸•✓✗—）与中文区分处理，确保表格和进度条严格对齐
+  printf '%s' "$s" | LC_ALL=C awk '
     BEGIN { w = 0 }
     {
-      for (i = 1; i <= length($0); i++) {
+      gsub(/\033\[[0-9;]*[A-Za-z]/, "")
+      gsub(/\\033\[[0-9;]*[A-Za-z]/, "")
+      n = length($0)
+      i = 1
+      while (i <= n) {
         c = substr($0, i, 1)
-        ord = 0
-        if (c ~ /[[:print:]]/) {
-          cmd = "printf \"%d\" \"'\''" c "'\''\" 2>/dev/null"
-          cmd | getline ord
-          close(cmd)
-        }
-        if (ord >= 32 && ord <= 126) {
+        if (c >= " " && c <= "~") {
           w += 1
+          i += 1
         } else {
-          w += 2
+          # UTF-8 多字节字符：判断首字节字节数
+          b2 = substr($0, i, 2)
+          b3 = substr($0, i, 3)
+          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯") {
+            w += 1
+            i += 3
+          } else if (c >= "\360") {
+            w += 2
+            i += 4
+          } else if (c >= "\340") {
+            w += 2
+            i += 3
+          } else if (c >= "\300") {
+            w += 1
+            i += 2
+          } else {
+            i += 1
+          }
         }
       }
     }
     END { print w }
   '
 }
+
+ui_flash_ok()   { _UI_FLASH_MSG="${G}✓${NC} $*"; }
+ui_flash_warn() { _UI_FLASH_MSG="${Y}!${NC} $*"; }
+ui_flash_info() { _UI_FLASH_MSG="${C}•${NC} $*"; }
 
 pad_display_text() {
   local text="${1:-}"
@@ -225,15 +246,15 @@ print_rect_title() {
   local i
   for ((i=0; i<inner_width; i++)); do line+="─"; done
 
-  # 显示顶部状态条（如果有）
-  if [ -n "${_UI_FLASH_MSG:-}" ]; then
-    printf '%b\n' "$_UI_FLASH_MSG"
-    _UI_FLASH_MSG=""
-  fi
-
   printf "%b╭%s╮%b\n" "$C" "$line" "$NC"
   printf "%b│%b%*s%b%s%b%*s%b│%b\n" "$C" "$NC" "$left" "" "$W" "$title" "$NC" "$right" "" "$C" "$NC"
   printf "%b╰%s╯%b\n" "$C" "$line" "$NC"
+
+  # 显示顶部状态条（如果有，展示一次后自动清空）
+  if [ -n "${_UI_FLASH_MSG:-}" ]; then
+    printf '  %b\n' "$_UI_FLASH_MSG"
+    _UI_FLASH_MSG=""
+  fi
 }
 
 table_compute_widths() {
@@ -269,7 +290,7 @@ table_print_row() {
   for i in "${!cells[@]}"; do
     out+="$(pad_display_text "${cells[$i]}" "${widths[$i]}")"
   done
-  printf '%s\n' "$out"
+  printf '%b\n' "$out"
 }
 
 # ====================================================

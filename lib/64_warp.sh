@@ -55,6 +55,187 @@ warp_meta_normalize_obj() {
   '
 }
 
+# ---------- 原生 WARP（sing-box 内置 WireGuard endpoint） ----------
+
+WARP_DEFAULT_ENDPOINT_HOST="engage.cloudflareclient.com"
+WARP_DEFAULT_ENDPOINT_PORT=2408
+WARP_DEFAULT_PEER_PUBKEY="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+
+warp_account_from_meta() {
+  local meta_json="${1:-}"
+  [ -n "$meta_json" ] || meta_json="$(meta_load 2>/dev/null || echo '{}')"
+  printf '%s' "$meta_json" | jq -c '.warp.account // null' 2>/dev/null || echo "null"
+}
+
+warp_native_ready() {
+  local meta_json="${1:-}"
+  [ -n "$meta_json" ] || meta_json="$(meta_load 2>/dev/null || echo '{}')"
+  printf '%s' "$meta_json" | jq -e '
+    (.warp.account // null) as $a
+    | ($a | type == "object")
+    and (($a.private_key // "") != "")
+    and (($a.peer_public_key // "") != "")
+    and (($a.address // []) | length > 0)
+  ' >/dev/null 2>&1
+}
+
+warp_backend_ready() {
+  warp_native_ready || warp_wireproxy_ready
+}
+
+# 生成 WireGuard X25519 密钥对（输出: priv<TAB>pub）
+warp_generate_wg_keypair() {
+  local out priv pub
+  if has_cmd sing-box; then
+    out="$(sing-box generate wg-keypair 2>/dev/null || true)"
+    priv="$(printf '%s\n' "$out" | awk -F': *' '/PrivateKey/ {print $2; exit}')"
+    pub="$(printf '%s\n' "$out" | awk -F': *' '/PublicKey/ {print $2; exit}')"
+    if [ -n "$priv" ] && [ -n "$pub" ]; then
+      printf '%s\t%s\n' "$priv" "$pub"
+      return 0
+    fi
+  fi
+  if has_cmd wg; then
+    priv="$(wg genkey 2>/dev/null || true)"
+    [ -n "$priv" ] && pub="$(printf '%s' "$priv" | wg pubkey 2>/dev/null || true)"
+    if [ -n "$priv" ] && [ -n "$pub" ]; then
+      printf '%s\t%s\n' "$priv" "$pub"
+      return 0
+    fi
+  fi
+  if has_cmd openssl; then
+    local pem
+    pem="$(openssl genpkey -algorithm X25519 2>/dev/null || true)"
+    if [ -n "$pem" ]; then
+      priv="$(printf '%s' "$pem" | openssl pkey -outform DER 2>/dev/null | tail -c 32 | openssl base64 -A 2>/dev/null || true)"
+      pub="$(printf '%s' "$pem" | openssl pkey -pubout -outform DER 2>/dev/null | tail -c 32 | openssl base64 -A 2>/dev/null || true)"
+      if [ -n "$priv" ] && [ -n "$pub" ]; then
+        printf '%s\t%s\n' "$priv" "$pub"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+# 从 Cloudflare client_id (base64 3字节) 解码成 [b0, b1, b2] JSON 数组
+warp_client_id_to_reserved_json() {
+  local cid="${1:-}"
+  [ -n "$cid" ] || { echo '[]'; return 0; }
+  printf '%s' "$cid" | openssl base64 -d -A 2>/dev/null | od -An -tu1 -N 3 2>/dev/null \
+    | awk '{ if (NF >= 3) printf "[%d,%d,%d]", $1, $2, $3; else print "[]" }'
+}
+
+# 向 Cloudflare 注册免费 WARP 账号并返回 account JSON
+warp_register_account_json() {
+  local pair priv pub ts resp v4 v6 cid reserved peer_pub
+  pair="$(warp_generate_wg_keypair)" || {
+    err "无法生成 WireGuard 密钥对（请确认已安装 sing-box 或 openssl）。"
+    return 1
+  }
+  priv="${pair%%$'\t'*}"
+  pub="${pair#*$'\t'}"
+  ts="$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')"
+
+  resp="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+    -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
+    -H "Content-Type: application/json; charset=UTF-8" \
+    -H "CF-Client-Version: a-6.11-2223" \
+    -H "User-Agent: okhttp/3.12.1" \
+    -d "$(jq -nc --arg k "$pub" --arg t "$ts" '{key:$k,install_id:"",fcm_token:"",tos:$t,type:"Android",locale:"en_US"}')" 2>/dev/null || true)"
+  if [ -z "$resp" ] || ! printf '%s' "$resp" | jq -e '.config.interface.addresses.v4' >/dev/null 2>&1; then
+    return 1
+  fi
+
+  v4="$(printf '%s' "$resp" | jq -r '.config.interface.addresses.v4 // ""')"
+  v6="$(printf '%s' "$resp" | jq -r '.config.interface.addresses.v6 // ""')"
+  cid="$(printf '%s' "$resp" | jq -r '.config.client_id // ""')"
+  peer_pub="$(printf '%s' "$resp" | jq -r '.config.peers[0].public_key // ""')"
+  [ -n "$peer_pub" ] || peer_pub="$WARP_DEFAULT_PEER_PUBKEY"
+  reserved="$(warp_client_id_to_reserved_json "$cid")"
+  [[ "$reserved" =~ ^\[.*\]$ ]] || reserved='[]'
+
+  jq -nc \
+    --arg priv "$priv" \
+    --arg pub "$pub" \
+    --arg peer_pub "$peer_pub" \
+    --arg v4 "${v4}/32" \
+    --arg v6 "${v6:+${v6}/128}" \
+    --arg host "$WARP_DEFAULT_ENDPOINT_HOST" \
+    --argjson port "$WARP_DEFAULT_ENDPOINT_PORT" \
+    --argjson reserved "$reserved" '
+    {
+      private_key: $priv,
+      public_key: $pub,
+      peer_public_key: $peer_pub,
+      address: ([$v4] + (if $v6 != "" then [$v6] else [] end)),
+      reserved: $reserved,
+      endpoint_host: $host,
+      endpoint_port: $port
+    }
+  '
+}
+
+warp_enable_native_account() {
+  local tmp_acc acc_json meta_json warp_json
+  tmp_acc="$(mktemp /tmp/sb-warp-reg.XXXXXX)" || return 1
+  _do_warp_reg() { warp_register_account_json > "$1"; }
+  if ! run_with_spinner "正在向 Cloudflare 注册免费 WARP 凭证..." _do_warp_reg "$tmp_acc"; then
+    rm -f "$tmp_acc" 2>/dev/null || true
+    err "注册 WARP 失败：可能是当前机器无法连接 api.cloudflareclient.com 或请求被限频，请稍后重试。"
+    return 1
+  fi
+  acc_json="$(cat "$tmp_acc" 2>/dev/null || true)"
+  rm -f "$tmp_acc" 2>/dev/null || true
+  if ! printf '%s' "$acc_json" | jq -e '.private_key and .peer_public_key' >/dev/null 2>&1; then
+    err "WARP 返回数据无效，注册失败。"
+    return 1
+  fi
+  meta_json="$(meta_load 2>/dev/null || echo '{}')"
+  warp_json="$(warp_meta_json)"
+  warp_json="$(printf '%s' "$warp_json" | jq --argjson acc "$acc_json" '.account = $acc')" || return 1
+  meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+  # 若已有分流规则，立即把出站切换并应用到 sing-box；否则先保存凭证
+  local r_cnt
+  r_cnt="$(printf '%s' "$warp_json" | jq '(.rules // []) | length')"
+  if [ "${r_cnt:-0}" -gt 0 ]; then
+    warp_apply_meta_json_state "$meta_json" || return 1
+  else
+    meta_save "$meta_json" || return 1
+  fi
+  return 0
+}
+
+warp_set_custom_endpoint_menu() {
+  warp_native_ready || { warn "请先启用内置 WARP。"; pause; return 1; }
+  local cur_host cur_port raw host port meta_json warp_json
+  cur_host="$(meta_load | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
+  cur_port="$(meta_load | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
+  echo -e "  当前 Endpoint：${C}${cur_host}:${cur_port}${NC}"
+  read -r -p "请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
+  raw="$(trim_ws "${raw:-}")"
+  [ -n "$raw" ] || return 0
+  if [[ "$raw" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+  elif [[ "$raw" =~ ^([^:]+):([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+  else
+    warn "格式无效，应为 host:port。"
+    pause
+    return 1
+  fi
+  if ! is_valid_port "$port"; then
+    warn "端口无效：$port"
+    pause
+    return 1
+  fi
+  meta_json="$(meta_load)"
+  warp_json="$(warp_meta_json | jq --arg h "$host" --argjson p "$port" '.account.endpoint_host = $h | .account.endpoint_port = $p')" || return 1
+  meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+  warp_apply_meta_json_state "$meta_json" || return 1
+  ui_flash_ok "WARP Endpoint 已更新为 ${host}:${port}。"
+}
+
 warp_meta_replace_in_meta_json() {
   local meta_json="$1" warp_json="$2" normalized
   normalized="$(warp_meta_normalize_obj "$warp_json")" || return 1
@@ -246,13 +427,20 @@ warp_rules_print_numbered() {
 }
 
 warp_config_project_json() {
-  local json="$1" rules_json="$2" ready="$3" port="$4"
+  local json="$1" rules_json="$2" ready="$3" port="${4:-0}" account_json="${5:-null}"
+  [ -n "$account_json" ] || account_json="null"
   echo "$json" | jq \
     --argjson rules "$rules_json" \
     --argjson ready "$ready" \
-    --argjson port "$port" '
+    --argjson port "$port" \
+    --argjson acc "$account_json" '
     def rule_set_array:
       ((.rule_set // []) | if type == "array" then . else [.] end);
+    def has_native_acc:
+      ($acc | type == "object")
+      and (($acc.private_key // "") != "")
+      and (($acc.peer_public_key // "") != "")
+      and (($acc.address // []) | length > 0);
     ($rules | map(.tag // "") | unique) as $managed_tags
     |
     .route = (.route // {"rules":[],"final":"reject"})
@@ -277,13 +465,45 @@ warp_config_project_json() {
       )
     | .outbounds = (
         ((.outbounds // []) | map(select((.tag // "") != "warp")))
-        + (if $ready then [{type:"socks", tag:"warp", server:"127.0.0.1", server_port:$port}] else [] end)
+        + (if ($ready and (has_native_acc | not) and ($port > 0)) then
+            [{type:"socks", tag:"warp", server:"127.0.0.1", server_port:$port}]
+          else [] end)
       )
+    | if ($ready and has_native_acc) then
+        .endpoints = (
+          ((.endpoints // []) | map(select((.tag // "") != "warp")))
+          + [
+              {
+                type: "wireguard",
+                tag: "warp",
+                mtu: 1280,
+                address: $acc.address,
+                private_key: $acc.private_key,
+                peers: [
+                  (
+                    {
+                      address: ($acc.endpoint_host // "engage.cloudflareclient.com"),
+                      port: ($acc.endpoint_port // 2408),
+                      public_key: $acc.peer_public_key,
+                      allowed_ips: ["0.0.0.0/0", "::/0"]
+                    }
+                    + (if (($acc.reserved // []) | length) == 3 then {reserved: $acc.reserved} else {} end)
+                  )
+                ]
+              }
+            ]
+        )
+      else
+        if .endpoints? != null then
+          .endpoints |= map(select((.tag // "") != "warp"))
+          | if (.endpoints | length) == 0 then del(.endpoints) else . end
+        else . end
+      end
   '
 }
 
 warp_apply_meta_json_state() {
-  local meta_json="$1" json warp_json rules_json ready port projected rebuilt
+  local meta_json="$1" json warp_json rules_json ready port acc_json projected rebuilt
   warp_require_singbox || return 1
   warp_json="$(echo "$meta_json" | jq -c '
     (.warp // {mode:"off", rules:[]})
@@ -299,11 +519,15 @@ warp_apply_meta_json_state() {
   rules_json="$(echo "$warp_json" | jq -c '[.rules[]? | select((.tag // "") != "" and (.file // "") != "")] | unique_by(.tag)')" || return 1
   ready=false
   port=0
-  if warp_wireproxy_ready; then
+  acc_json="$(warp_account_from_meta "$meta_json")"
+  if warp_native_ready "$meta_json"; then
+    ready=true
+  elif warp_wireproxy_ready; then
     ready=true
     port="$(warp_wireproxy_port)" || return 1
+    acc_json="null"
   fi
-  projected="$(warp_config_project_json "$json" "$rules_json" "$ready" "$port")" || return 1
+  projected="$(warp_config_project_json "$json" "$rules_json" "$ready" "$port" "$acc_json")" || return 1
   rebuilt="$(route_rebuild "$projected" "$meta_json")" || return 1
   _CONFIG_APPLY_QUIET_OK=1 _CONFIG_SKIP_USAGE_SYNC=1 config_and_meta_apply "$rebuilt" "$meta_json"
 }
@@ -313,11 +537,16 @@ warp_apply_current_state() {
 }
 
 warp_require_wireproxy_ready() {
-  if warp_wireproxy_ready; then
+  if warp_backend_ready; then
     return 0
   fi
-  err "还没检测到本地 WARP 代理（WireProxy），暂时无法开启分流。"
-  warn "请先按页面提示安装 WireProxy 后再试。"
+  # 若未就绪，允许在添加规则时直接一键注册内置 WARP
+  say "检测到尚未启用内置 WARP，正在自动注册免费凭证..."
+  if warp_enable_native_account; then
+    ok "内置 WARP 已启用。"
+    return 0
+  fi
+  err "WARP 未就绪，请稍后重试。"
   pause
   return 1
 }
@@ -430,10 +659,10 @@ warp_rules_delete_menu() {
       return 1
     fi
     ask_confirm_yn "确认删除全部 WARP 分流？(y/N): " || return 0
-    meta_json="$(warp_meta_replace_in_meta_json "$(meta_load)" '{"mode":"off","rules":[]}')" || return 1
+    warp_json="$(warp_meta_json | jq '.mode = "off" | .rules = []')" || return 1
+    meta_json="$(warp_meta_replace_in_meta_json "$(meta_load)" "$warp_json")" || return 1
     warp_apply_meta_json_state "$meta_json" || return 1
-    ok "已删除全部 WARP 分流。"
-    pause
+    ui_flash_ok "已删除全部 WARP 分流。"
     return 0
   fi
 
@@ -450,38 +679,33 @@ warp_rules_delete_menu() {
   warp_json="$(warp_rule_remove_meta_by_tags_json_from "$(warp_meta_json)" "$tags_json")" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$(meta_load)" "$warp_json")" || return 1
   warp_apply_meta_json_state "$meta_json" || return 1
-  ok "已删除指定 WARP 分流。"
-  pause
+  ui_flash_ok "已删除指定 WARP 分流。"
 }
 
 warp_print_header() {
   print_rect_title "WARP 分流管理"
-  echo -e "${C}说明：${NC}让指定网站（如 ChatGPT、Netflix）改走 Cloudflare IP，其他流量不受影响"
-  echo -e "${D}      依赖 fscarmen WARP 脚本的 WireProxy 方案${NC}"
-  echo -e "${D}      详情：${WARP_SCRIPT_DOC_URL}${NC}"
+  echo -e "  ${C}说明：${NC}让指定网站（如 ChatGPT、Netflix）改走 Cloudflare IP，其他流量不受影响。"
+  echo -e "  ${D}      使用 sing-box 原生内置 WireGuard 出站，无需安装第三方脚本。${NC}"
   warp_hr
 }
 
 warp_print_status() {
-  if warp_wireproxy_ready; then
-    echo "WireProxy SOCKS：已就绪"
+  if warp_native_ready; then
+    local ep_host ep_port
+    ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
+    ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
+    echo -e "  ${D}WARP 状态：${NC}${G}● 内置原生 WARP 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    if warp_wireproxy_ready; then
+      echo -e "  ${Y}! 提示：已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
+    fi
+  elif warp_wireproxy_ready; then
+    echo -e "  ${D}WARP 状态：${NC}${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display)) — 可按 9 一键切换为内置 WARP${NC}"
   else
-    echo "WireProxy SOCKS：未就绪"
+    echo -e "  ${D}WARP 状态：${NC}${D}○ 未启用（选择下方网站将自动注册，或按 9 手动启用）${NC}"
   fi
-  echo "本地 SOCKS：$(warp_wireproxy_display)"
-  echo
+  echo ""
   split_rule_overview_lines
   warp_hr
-}
-
-warp_print_install_hint() {
-  echo "请先安装 WireProxy 方案："
-  echo
-  echo "wget -N $WARP_SCRIPT_RAW_URL"
-  echo "bash menu.sh w"
-  echo
-  echo "安装完成后重新进入本菜单即可。"
-  echo
 }
 
 warp_manager_menu() {
@@ -492,39 +716,65 @@ warp_manager_menu() {
     warp_print_header
     warp_print_status
     count="$(warp_rules_count)"
-    if ! warp_wireproxy_ready; then
-      warp_print_install_hint
-      if [ "$count" -gt 0 ]; then
-        echo -e "  ${C}8.${NC} 删除分流"
-      fi
-      echo -e "  ${R}0.${NC} 返回上一级"
-      read -r -p "请选择操作: " act
-      case "${act:-}" in
-        0|q|Q|"") return 0 ;;
-        8) [ "$count" -gt 0 ] && warp_rules_delete_menu || { warn "无效输入：$act"; sleep 1; } ;;
-        *) warn "无效输入：$act"; sleep 1 ;;
-      esac
-      continue
-    fi
 
-    echo -e "  ${C}1.${NC} AI 服务"
+    echo -e "  ${C}1.${NC} AI 服务 ${D}(ChatGPT / Claude / Gemini)${NC}"
     echo -e "  ${C}2.${NC} Google"
     echo -e "  ${C}3.${NC} Netflix"
     echo -e "  ${C}4.${NC} Disney+"
     echo -e "  ${C}5.${NC} YouTube"
     echo -e "  ${C}6.${NC} TikTok"
     echo -e "  ${C}7.${NC} 自定义网站规则"
-    echo -e "  ${C}8.${NC} 删除分流"
-    echo -e "  ${R}0.${NC} 返回上一级"
-    echo
-    echo "1-6支持用+连接，例如：1+3+6"
-    read -r -p "请选择操作: " act
-    case "${act:-}" in
+    if [ "$count" -gt 0 ]; then
+      echo -e "  ${R}8.${NC} 删除分流规则"
+    fi
+    if warp_native_ready; then
+      echo -e "  ${C}9.${NC} 修改 WARP Endpoint / 重新注册凭证"
+    else
+      echo -e "  ${G}9.${NC} 一键启用内置 WARP（自动向 Cloudflare 注册免费凭证）"
+    fi
+    echo -e "  ${D}0. 返回主菜单${NC}"
+    ui_hr
+    echo -e "  ${D}提示：1-6 支持多选（支持 +、逗号或空格，如 1+3 或 1 3）${NC}"
+    read -r -p "请选择操作（回车返回）: " act
+    act="$(trim_ws "${act:-}")"
+    case "$act" in
       0|q|Q|"") return 0 ;;
       7) warp_custom_rule_menu || true ;;
-      8) warp_rules_delete_menu || true ;;
-      *+*|[1-6]) warp_add_preset_rules "$act" || true ;;
-      *) warn "无效输入：$act"; sleep 1 ;;
+      8) [ "$count" -gt 0 ] && warp_rules_delete_menu || { warn "当前没有可删除的分流规则。"; sleep 1; } ;;
+      9)
+        if warp_native_ready; then
+          echo ""
+          echo -e "  ${C}1.${NC} 自定义 Endpoint 地址（优选 IP:端口）"
+          echo -e "  ${C}2.${NC} 重新注册新的免费 WARP 凭证"
+          echo -e "  ${D}0. 返回${NC}"
+          local w_sub
+          read -r -p "请选择（回车返回）: " w_sub
+          case "$(trim_ws "${w_sub:-}")" in
+            1) warp_set_custom_endpoint_menu || true ;;
+            2)
+              if warp_enable_native_account; then
+                ui_flash_ok "已重新注册内置 WARP 凭证。"
+              else
+                pause
+              fi
+              ;;
+          esac
+        else
+          if warp_enable_native_account; then
+            ui_flash_ok "内置 WARP 已启用，现在可直接选择要分流的网站。"
+          else
+            pause
+          fi
+        fi
+        ;;
+      *)
+        if [[ "$act" =~ ^[1-6]([+,\ ]+[1-6])*$ ]]; then
+          warp_add_preset_rules "$act" || true
+        else
+          warn "无效输入：$act"
+          sleep 1
+        fi
+        ;;
     esac
   done
 }

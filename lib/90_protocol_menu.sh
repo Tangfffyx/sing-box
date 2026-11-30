@@ -57,17 +57,89 @@ prompt_ss2022_password_or_return() {
 #   _INSTALL_PORT        install_pick_port 选出的端口
 #   _INSTALL_ENTRY_KEY   install_pick_port 算出的节点 key
 
-# 选端口并做冲突检查：成功设置 _INSTALL_PORT/_INSTALL_ENTRY_KEY，返回 0；
-# 用户中途返回返回 1。调用方用 || { warn ...; pause; return 0; } 处理。
+# 检测某端口是否被系统其他进程占用，若被占返回占用进程名
+system_port_owner() {
+  local port="$1" layer="${2:-tcp}"
+  has_cmd ss || return 1
+  local flag="-nlpt"
+  [ "$layer" = "udp" ] && flag="-nlpu"
+  local line proc
+  line="$(ss "$flag" 2>/dev/null | awk -v p=":${port}" '$4 ~ (p "$") {print; exit}')"
+  [ -n "$line" ] || return 1
+  proc="$(printf '%s' "$line" | sed -nE 's/.*users:\(\("([^"]+)".*/\1/p')"
+  echo "${proc:-其他进程}"
+}
+
+# 判断某端口是否对指定协议完全空闲（既不在 sing-box 配置中冲突，也没被外部进程占用）
+port_is_free_for_protocol() {
+  local json="$1" proto="$2" port="$3" exclude_tag="${4:-}"
+  if port_conflict_for_protocol "$json" "$proto" "$port" "$exclude_tag"; then
+    return 1
+  fi
+  local layer t owner
+  layer="$(protocol_transport_layer "$proto")"
+  for t in $layer; do
+    owner="$(system_port_owner "$port" "$t" 2>/dev/null || true)"
+    if [ -n "$owner" ] && [ "$owner" != "sing-box" ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# 自动挑选可用端口：优先默认端口，被占用则在 10000-50000 之间随机挑空闲端口
+auto_pick_free_port() {
+  local json="$1" proto="$2" preferred="$3"
+  local entry_key candidate tries=0
+  entry_key="$(entry_key_from_parts "$proto" "$preferred")" || return 1
+  if port_is_free_for_protocol "$json" "$proto" "$preferred" "$entry_key"; then
+    echo "$preferred"
+    return 0
+  fi
+  while [ "$tries" -lt 40 ]; do
+    candidate=$(( 10000 + (RANDOM * 32768 + RANDOM) % 40000 ))
+    entry_key="$(entry_key_from_parts "$proto" "$candidate")" || return 1
+    if port_is_free_for_protocol "$json" "$proto" "$candidate" "$entry_key"; then
+      echo "$candidate"
+      return 0
+    fi
+    tries=$((tries + 1))
+  done
+  echo "$preferred"
+}
+
+# 选端口并做冲突检查（含外部进程占用诊断与自动推荐端口）：
+# 成功设置 _INSTALL_PORT/_INSTALL_ENTRY_KEY，返回 0；用户中途返回返回 1。
 install_pick_port() {
   local proto="$1" prompt="$2" default="$3" conflict_desc="${4:-已被占用}"
-  local port entry_key
-  ask_port_or_return "$prompt" "$default" port || return 1
-  entry_key="$(entry_key_from_parts "$proto" "$port")" || return 1
-  while port_conflict_for_protocol "$_INSTALL_JSON" "$proto" "$port" "$entry_key"; do
-    warn "端口 ${port} ${conflict_desc}，请更换。"
-    ask_port_or_return "$prompt" "$default" port || return 1
+  local port entry_key suggested owner layer t cur_prompt="$prompt" cur_default="$default"
+  while true; do
+    ask_port_or_return "$cur_prompt" "$cur_default" port || return 1
     entry_key="$(entry_key_from_parts "$proto" "$port")" || return 1
+    if port_conflict_for_protocol "$_INSTALL_JSON" "$proto" "$port" "$entry_key"; then
+      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port")"
+      warn "端口 ${port} ${conflict_desc}，已为你推荐空闲端口 ${suggested}。"
+      cur_default="$suggested"
+      cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      continue
+    fi
+    owner=""
+    layer="$(protocol_transport_layer "$proto")"
+    for t in $layer; do
+      owner="$(system_port_owner "$port" "$t" 2>/dev/null || true)"
+      if [ -n "$owner" ] && [ "$owner" != "sing-box" ]; then
+        break
+      fi
+      owner=""
+    done
+    if [ -n "$owner" ]; then
+      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port")"
+      warn "端口 ${port} 正被系统进程 ${owner} 占用，已为你推荐空闲端口 ${suggested}。"
+      cur_default="$suggested"
+      cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      continue
+    fi
+    break
   done
   _INSTALL_PORT="$port"
   _INSTALL_ENTRY_KEY="$entry_key"
@@ -144,15 +216,23 @@ protocol_install_menu() {
   _meta_snapshot="$(meta_load 2>/dev/null)" || _meta_snapshot='{}'
   [ -n "$_meta_snapshot" ] || _meta_snapshot='{}'
 
+  local install_mode="fast" mode_ans
+  echo ""
+  read -r -p "直接回车 = 极速配置（全自动选端口/密钥/推荐域名），输入 c = 自定义参数: " mode_ans
+  mode_ans="$(trim_ws "${mode_ans:-}")"
+  if [[ "${mode_ans,,}" == "c" ]]; then
+    install_mode="custom"
+  fi
+
+  local -a fw_hints=()
+
   for c in "${choice_arr[@]}"; do
     proto="${SUPPORTED_PROTOCOLS[$((c-1))]}"
     case "$proto" in
       vless-reality)
-        install_pick_port vless-reality "Reality 监听端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        read -r -p "Private Key（回车自动生成）: " priv
-        pub=""
-        if [ -z "$priv" ]; then
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" vless-reality 443)"
+          entry_key="$(entry_key_from_parts vless-reality "$port")"
           generated_pair="$(generate_reality_keypair_auto 2>/dev/null || true)"
           priv="${generated_pair%%$'\t'*}"
           pub="${generated_pair#*$'\t'}"
@@ -161,37 +241,75 @@ protocol_install_menu() {
             pause
             return 0
           fi
-          param_echo "Private Key" "$priv"
-          param_echo "Public Key" "$pub"
-        else
-          read -r -p "Public Key（必填，与 Private Key 配对，回车返回）: " pub
-          if [ -z "$pub" ]; then
-            warn "手动输入 Private Key 时必须同时提供 Public Key，已返回上一级。"
-            pause
-            return 0
+          sid="$(openssl rand -hex 4 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"
+          local _r_tmp _r_picked
+          _r_tmp="$(mktemp /tmp/sb-sni-fast.XXXXXX)" || { warn "创建临时文件失败。"; pause; return 0; }
+          _pick_r_sni() { auto_pick_tls_domain > "$1"; }
+          if [ -t 1 ] && [ -t 2 ]; then
+            run_with_spinner "正在并行测速挑选 Reality 推荐域名..." _pick_r_sni "$_r_tmp" || true
+          else
+            _pick_r_sni "$_r_tmp" || true
           fi
+          _r_picked="$(cat "$_r_tmp" 2>/dev/null || true)"
+          rm -f "$_r_tmp" 2>/dev/null || true
+          sni="${_r_picked%%$'\t'*}"
+          [ -n "$sni" ] || sni="www.microsoft.com"
+          say "极速配置 Reality：端口 ${port}，SNI ${sni}"
+        else
+          install_pick_port vless-reality "Reality 监听端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          read -r -p "Private Key（回车自动生成）: " priv
+          pub=""
+          if [ -z "$priv" ]; then
+            generated_pair="$(generate_reality_keypair_auto 2>/dev/null || true)"
+            priv="${generated_pair%%$'\t'*}"
+            pub="${generated_pair#*$'\t'}"
+            if [ -z "$priv" ] || [ -z "$pub" ]; then
+              warn "自动生成 Reality 密钥对失败，已返回上一级。"
+              pause
+              return 0
+            fi
+            param_echo "Private Key" "$priv"
+            param_echo "Public Key" "$pub"
+          else
+            read -r -p "Public Key（必填，与 Private Key 配对，回车返回）: " pub
+            if [ -z "$pub" ]; then
+              warn "手动输入 Private Key 时必须同时提供 Public Key，已返回上一级。"
+              pause
+              return 0
+            fi
+          fi
+          read -r -p "Short ID (回车随机生成8位hex): " sid
+          if [ -z "$sid" ]; then
+            sid="$(openssl rand -hex 4 2>/dev/null || true)"
+            if [ -z "$sid" ]; then sid="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"; fi
+            param_echo "Short ID" "$sid"
+          fi
+          sni="$(choose_tls_domain "Reality" "reality")" || return 0
         fi
-        read -r -p "Short ID (回车随机生成8位hex): " sid
-        if [ -z "$sid" ]; then
-          sid="$(openssl rand -hex 4 2>/dev/null || true)"
-          if [ -z "$sid" ]; then sid="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"; fi
-          param_echo "Short ID" "$sid"
-        fi
-        sni="$(choose_tls_domain "Reality")" || return 0
         inbound="$(build_vless_reality_inbound "$port" "$sni" "$priv" "$sid")"
         uuid="$(echo "$inbound" | jq -r '.users[0].uuid // empty')"
         param_echo "UUID" "$uuid"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP ${port}")
         if [ -n "$pub" ]; then
           reality_meta_tags+=("$entry_key")
           reality_meta_pubs+=("$pub")
         fi
         ;;
       anytls)
-        install_pick_port anytls "AnyTLS 端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        sni="$(choose_tls_domain "AnyTLS")" || return 0
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" anytls 443)"
+          entry_key="$(entry_key_from_parts anytls "$port")"
+          sni="$(random_pick_tls_domain)"
+          pass=""
+          say "极速配置 AnyTLS：端口 ${port}，SNI ${sni}"
+        else
+          install_pick_port anytls "AnyTLS 端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          sni="$(choose_tls_domain "AnyTLS" "selfsigned")" || return 0
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        fi
         if ! inbound="$(build_anytls_inbound "$port" "$sni" "$pass")"; then
           err "生成 AnyTLS 配置失败：证书文件未能生成，已返回上一级。"
           pause
@@ -200,51 +318,67 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP ${port}")
         ;;
       hysteria2)
-        install_pick_port hysteria2 "Hysteria2 端口（默认443，可与TCP协议的443端口并存）: " "443" "已被其它 Hysteria2 占用" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        sni="$(choose_tls_domain "Hysteria2")" || return 0
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
-        # 混淆：默认 gecko，可切 salamander 或不启用；混淆密码与认证密码分开两个。
-        read -r -p "混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
-        case "${obfs_choice:-1}" in
-          2) obfs_type="salamander" ;;
-          3) obfs_type="" ;;
-          *) obfs_type="gecko" ;;
-        esac
-        obfs_pass=""
-        if [ -n "$obfs_type" ]; then
-          prompt_password_or_return "混淆密码（回车随机生成）: " obfs_pass || { pause; return 0; }
-          [ -n "$obfs_pass" ] || obfs_pass="$(random_b64_password 16)"
-          param_echo "混淆类型" "$obfs_type"
-          param_echo "混淆密码" "$obfs_pass"
-        fi
-        # 端口跳跃：默认开，范围默认 42310-45545；sing-box 只监听 UDP 443，跳跃靠防火墙重定向。
-        hop_enabled=1
-        hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
-        read -r -p "启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
-        if [[ "${hop_answer:-}" =~ ^[Nn]$ ]]; then
-          hop_enabled=0
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" hysteria2 443)"
+          entry_key="$(entry_key_from_parts hysteria2 "$port")"
+          sni="$(random_pick_tls_domain)"
+          pass=""
+          obfs_type="gecko"
+          obfs_pass="$(random_b64_password 16)"
+          hop_enabled=1
+          hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
+          if ! hy2_hop_range_valid "$hop_start" "$hop_end" "$port" || hy2_hop_range_in_use_by_meta "$_meta_snapshot" "$hop_start" "$hop_end" "$entry_key"; then
+            hop_enabled=0
+          fi
+          say "极速配置 Hysteria2：端口 UDP ${port}，SNI ${sni}，混淆 gecko"
         else
-          while true; do
-            read -r -p "端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
-            hop_range="${hop_range:-${hop_start}-${hop_end}}"
-            if ! hy2_parse_hop_range "$hop_range"; then
-              warn "范围格式不对，应为 起始-结束，如 42310-45545。"
-              continue
-            fi
-            hop_start="$_HOP_START"; hop_end="$_HOP_END"
-            if ! hy2_hop_range_valid "$hop_start" "$hop_end" "$port"; then
-              warn "范围无效：起始 ≥1024、结束 ≤65535、结束大于起始，且不能包含监听端口 ${port}。"
-              continue
-            fi
-            if hy2_hop_range_in_use_by_meta "$_meta_snapshot" "$hop_start" "$hop_end" "$entry_key"; then
-              warn "范围 ${hop_start}-${hop_end} 已被其它 Hysteria2 节点占用，请换一个范围。"
-              continue
-            fi
-            break
-          done
+          install_pick_port hysteria2 "Hysteria2 端口（默认443，可与TCP协议的443端口并存）: " "443" "已被其它 Hysteria2 占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          sni="$(choose_tls_domain "Hysteria2" "selfsigned")" || return 0
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+          # 混淆：默认 gecko，可切 salamander 或不启用；混淆密码与认证密码分开两个。
+          read -r -p "混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
+          case "${obfs_choice:-1}" in
+            2) obfs_type="salamander" ;;
+            3) obfs_type="" ;;
+            *) obfs_type="gecko" ;;
+          esac
+          obfs_pass=""
+          if [ -n "$obfs_type" ]; then
+            prompt_password_or_return "混淆密码（回车随机生成）: " obfs_pass || { pause; return 0; }
+            [ -n "$obfs_pass" ] || obfs_pass="$(random_b64_password 16)"
+            param_echo "混淆类型" "$obfs_type"
+            param_echo "混淆密码" "$obfs_pass"
+          fi
+          # 端口跳跃：默认开，范围默认 42310-45545；sing-box 只监听 UDP 443，跳跃靠防火墙重定向。
+          hop_enabled=1
+          hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
+          read -r -p "启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
+          if [[ "${hop_answer:-}" =~ ^[Nn]$ ]]; then
+            hop_enabled=0
+          else
+            while true; do
+              read -r -p "端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
+              hop_range="${hop_range:-${hop_start}-${hop_end}}"
+              if ! hy2_parse_hop_range "$hop_range"; then
+                warn "范围格式不对，应为 起始-结束，如 42310-45545。"
+                continue
+              fi
+              hop_start="$_HOP_START"; hop_end="$_HOP_END"
+              if ! hy2_hop_range_valid "$hop_start" "$hop_end" "$port"; then
+                warn "范围无效：起始 ≥1024、结束 ≤65535、结束大于起始，且不能包含监听端口 ${port}。"
+                continue
+              fi
+              if hy2_hop_range_in_use_by_meta "$_meta_snapshot" "$hop_start" "$hop_end" "$entry_key"; then
+                warn "范围 ${hop_start}-${hop_end} 已被其它 Hysteria2 节点占用，请换一个范围。"
+                continue
+              fi
+              break
+            done
+          fi
         fi
         if ! inbound="$(build_hysteria2_inbound "$port" "$sni" "$pass" "$obfs_type" "$obfs_pass")"; then
           err "生成 Hysteria2 配置失败：证书文件未能生成，已返回上一级。"
@@ -257,17 +391,26 @@ protocol_install_menu() {
         hy2_meta_tags+=("$entry_key")
         if [ "$hop_enabled" -eq 1 ]; then
           hy2_meta_ranges+=("${hop_start}-${hop_end}")
+          fw_hints+=("UDP ${port}" "UDP ${hop_start}-${hop_end}")
         else
           hy2_meta_ranges+=("")
+          fw_hints+=("UDP ${port}")
         fi
         hy2_old_ranges+=("$(hy2_hop_range_from_meta "$_meta_snapshot" "$entry_key")")
         ;;
       shadowsocks)
         # SS2022 对时间敏感，自动校准时间
         ensure_system_time_accurate_lightweight "Shadowsocks 2022" || true
-        install_pick_port shadowsocks "Shadowsocks 监听端口 (默认: 8080): " "8080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        prompt_ss2022_password_or_return pass || { pause; return 0; }
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" shadowsocks 8080)"
+          entry_key="$(entry_key_from_parts shadowsocks "$port")"
+          pass=""
+          say "极速配置 Shadowsocks 2022：端口 ${port}"
+        else
+          install_pick_port shadowsocks "Shadowsocks 监听端口 (默认: 8080): " "8080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          prompt_ss2022_password_or_return pass || { pause; return 0; }
+        fi
         if ! inbound="$(build_ss_inbound "$port" "$pass")"; then
           err "生成 Shadowsocks 配置失败，已返回上一级。"
           pause
@@ -284,12 +427,20 @@ protocol_install_menu() {
         param_echo "Method" "$method"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP/UDP ${port}")
         ;;
       socks)
-        install_pick_port socks "SOCKS 监听端口 (默认: 1080): " "1080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
-        [ -n "$pass" ] || pass="$(random_b64_password 12)"
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" socks 1080)"
+          entry_key="$(entry_key_from_parts socks "$port")"
+          pass="$(random_b64_password 12)"
+          say "极速配置 SOCKS5（落地机）：端口 ${port}"
+        else
+          install_pick_port socks "SOCKS 监听端口 (默认: 1080): " "1080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+          [ -n "$pass" ] || pass="$(random_b64_password 12)"
+        fi
         if ! inbound="$(build_socks_inbound "$port" "$pass")"; then
           err "生成 SOCKS 配置失败，已返回上一级。"
           pause
@@ -299,22 +450,22 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Username" "$username"
         param_echo "Password" "$pass"
-        # 生成 SOCKS5 对接串（供中转机使用）
-        local socks_uri server_ip
-        server_ip="${_CACHED_PUBLIC_IP:-请先获取公网IP}"
-        socks_uri="socks5://${username}:${pass}@${server_ip}:${port}"
-        echo ""
-        echo -e "${C}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-        echo -e "${W}中转对接串（供中转机粘贴使用）：${NC}"
-        echo -e "${G}${socks_uri}${NC}"
-        echo -e "${C}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP ${port}")
         ;;
       trojan)
-        install_pick_port trojan "Trojan 端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        sni="$(choose_tls_domain "Trojan")" || return 0
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" trojan 443)"
+          entry_key="$(entry_key_from_parts trojan "$port")"
+          sni="$(random_pick_tls_domain)"
+          pass=""
+          say "极速配置 Trojan：端口 ${port}，SNI ${sni}"
+        else
+          install_pick_port trojan "Trojan 端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          sni="$(choose_tls_domain "Trojan" "selfsigned")" || return 0
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        fi
         if ! inbound="$(build_trojan_inbound "$port" "$sni" "$pass")"; then
           err "生成 Trojan 配置失败：证书文件未能生成，已返回上一级。"
           pause
@@ -323,36 +474,61 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP ${port}")
         ;;
       vmess-ws)
         # VMess 对时间敏感，自动校准时间
         ensure_system_time_accurate_lightweight "VMess" || true
-        read -r -p "vmess-ws 监听地址 (默认: 127.0.0.1): " listen; listen="${listen:-127.0.0.1}"
-        install_pick_port vmess-ws "vmess-ws 监听端口 (默认: 8001): " "8001" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        read -r -p "WS Path (回车随机生成): " path; path="$(normalize_ws_path "${path:-}")"
-        param_echo "WS Path" "$path"
+        if [ "$install_mode" = "fast" ]; then
+          listen="127.0.0.1"
+          port="$(auto_pick_free_port "$_INSTALL_JSON" vmess-ws 8001)"
+          entry_key="$(entry_key_from_parts vmess-ws "$port")"
+          path="$(normalize_ws_path "")"
+          say "极速配置 vmess-ws：127.0.0.1:${port}，Path ${path}"
+        else
+          read -r -p "vmess-ws 监听地址 (默认: 127.0.0.1): " listen; listen="${listen:-127.0.0.1}"
+          install_pick_port vmess-ws "vmess-ws 监听端口 (默认: 8001): " "8001" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          read -r -p "WS Path (回车随机生成): " path; path="$(normalize_ws_path "${path:-}")"
+          param_echo "WS Path" "$path"
+        fi
         inbound="$(build_vmess_ws_inbound "$port" "$listen" "$path")"
         uuid="$(echo "$inbound" | jq -r '.users[0].uuid // empty')"
         param_echo "UUID" "$uuid"
         install_append_inbound "$entry_key" "$inbound"
         ;;
       vless-ws)
-        read -r -p "vless-ws 监听地址 (默认: 127.0.0.1): " listen; listen="${listen:-127.0.0.1}"
-        install_pick_port vless-ws "vless-ws 监听端口 (默认: 8002): " "8002" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        read -r -p "WS Path (回车随机生成): " path; path="$(normalize_ws_path "${path:-}")"
-        param_echo "WS Path" "$path"
+        if [ "$install_mode" = "fast" ]; then
+          listen="127.0.0.1"
+          port="$(auto_pick_free_port "$_INSTALL_JSON" vless-ws 8002)"
+          entry_key="$(entry_key_from_parts vless-ws "$port")"
+          path="$(normalize_ws_path "")"
+          say "极速配置 vless-ws：127.0.0.1:${port}，Path ${path}"
+        else
+          read -r -p "vless-ws 监听地址 (默认: 127.0.0.1): " listen; listen="${listen:-127.0.0.1}"
+          install_pick_port vless-ws "vless-ws 监听端口 (默认: 8002): " "8002" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          read -r -p "WS Path (回车随机生成): " path; path="$(normalize_ws_path "${path:-}")"
+          param_echo "WS Path" "$path"
+        fi
         inbound="$(build_vless_ws_inbound "$port" "$listen" "$path")"
         uuid="$(echo "$inbound" | jq -r '.users[0].uuid // empty')"
         param_echo "UUID" "$uuid"
         install_append_inbound "$entry_key" "$inbound"
         ;;
       tuic)
-        install_pick_port tuic "TUIC 端口（默认443，可与TCP协议的443端口并存）: " "443" "已被其它 TUIC 占用" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        sni="$(choose_tls_domain "TUIC")" || return 0
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" tuic 443)"
+          entry_key="$(entry_key_from_parts tuic "$port")"
+          sni="$(random_pick_tls_domain)"
+          pass=""
+          say "极速配置 TUIC：端口 UDP ${port}，SNI ${sni}"
+        else
+          install_pick_port tuic "TUIC 端口（默认443，可与TCP协议的443端口并存）: " "443" "已被其它 TUIC 占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          sni="$(choose_tls_domain "TUIC" "selfsigned")" || return 0
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        fi
         if ! inbound="$(build_tuic_inbound "$port" "$sni" "$pass")"; then
           err "生成 TUIC 配置失败：证书文件未能生成，已返回上一级。"
           pause
@@ -363,6 +539,7 @@ protocol_install_menu() {
         param_echo "UUID" "$uuid"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("UDP ${port}")
         ;;
     esac
   done
@@ -471,11 +648,22 @@ protocol_install_menu() {
     if [ ${#hy2_meta_tags[@]} -gt 0 ]; then
       hy2_hop_restore_sync || warn "开机自恢复服务同步失败：重启后跳跃规则可能丢失，请手动检查。"
     fi
-    echo ""
-    if ask_confirm_default_yes "是否立即导出节点配置？[Y/n]: "; then
-      export_configs || true
-      return 0
+
+    # 装完即用：直接展示本次新增节点的配置（通用链接 + Clash + QX + 二维码）与安全组放行清单
+    local _fresh_json _fresh_meta _added_k
+    _fresh_json="$(config_load 2>/dev/null || echo "$updated_json")"
+    _fresh_meta="$(meta_load 2>/dev/null || echo "$candidate_meta")"
+    for _added_k in "${added_node_keys[@]}"; do
+      export_single_node_after_install "$_fresh_json" "$_added_k" "$_fresh_meta" || true
+    done
+    if [ "${#fw_hints[@]}" -gt 0 ]; then
+      local _fw_list
+      _fw_list="$(printf '%s\n' "${fw_hints[@]}" | awk '!seen[$0]++' | paste -sd '、' -)"
+      echo ""
+      say "云厂商安全组请确保放行：${W}${_fw_list}${NC}"
     fi
+    echo ""
+    pause
     return 0
   fi
   pause
@@ -815,12 +1003,12 @@ singbox_restart() {
   clear
   print_rect_title "重启 sing-box"
   if run_with_spinner "正在重启 sing-box 并检查状态..." reload_or_restart_singbox_safe; then
-    ok "sing-box 已重启并运行正常。"
+    ui_flash_ok "sing-box 已重启并运行正常。"
   else
     err "重启失败，请查看实时日志排查原因。"
+    echo ""
+    pause
   fi
-  echo ""
-  pause
 }
 
 singbox_start() {
@@ -834,24 +1022,30 @@ singbox_start() {
   esac
   sleep 1
   if [ "$rc" -eq 0 ] && singbox_service_active; then
-    ok "sing-box 已启动并运行正常。"
+    ui_flash_ok "sing-box 已启动并运行正常。"
   else
     err "启动失败，请检查配置或查看日志。"
+    echo ""
+    pause
   fi
-  echo ""
-  pause
 }
 
 singbox_stop() {
   clear
   print_rect_title "停止 sing-box"
+  local ok_stop=0
   case "$INIT_SYSTEM" in
-    systemd) run_with_spinner "正在停止 sing-box..." systemctl stop sing-box && ok "sing-box 已停止。" || err "停止失败。" ;;
-    openrc)  run_with_spinner "正在停止 sing-box..." openrc_stop_service sing-box && ok "sing-box 已停止。" || err "停止失败。" ;;
-    *) err "未识别的系统服务管理器，无法停止。" ;;
+    systemd) run_with_spinner "正在停止 sing-box..." systemctl stop sing-box && ok_stop=1 || ok_stop=0 ;;
+    openrc)  run_with_spinner "正在停止 sing-box..." openrc_stop_service sing-box && ok_stop=1 || ok_stop=0 ;;
+    *) err "未识别的系统服务管理器，无法停止。"; pause; return 1 ;;
   esac
-  echo ""
-  pause
+  if [ "$ok_stop" -eq 1 ]; then
+    ui_flash_ok "sing-box 已停止。"
+  else
+    err "停止失败。"
+    echo ""
+    pause
+  fi
 }
 
 system_tools_menu() {

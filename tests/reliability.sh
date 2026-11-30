@@ -231,18 +231,47 @@ test_corrupt_json_backup() {
 }
 
 test_ui_helpers_and_split_rules() {
-  local out
-  out="$(run_with_spinner "test task" echo "hello-spinner" 2>&1)"
-  [ "$out" = "hello-spinner" ]
-  if run_with_spinner "fail task" false >/dev/null 2>&1; then return 1; fi
-  [ "$(ui_mini_bar 0 8)" = "░░░░░░░░" ]
-  [ "$(ui_mini_bar 50 8)" = "████░░░░" ]
-  [ "$(ui_mini_bar 120 8)" = "████████" ]
+  if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+    local out
+    out="$(run_with_spinner "test task" echo "hello-spinner" 2>&1)"
+    [ "$out" = "hello-spinner" ]
+    if run_with_spinner "fail task" false >/dev/null 2>&1; then return 1; fi
+    [ "$(ui_mini_bar 0 8)" = "░░░░░░░░" ]
+    [ "$(ui_mini_bar 50 8)" = "████░░░░" ]
+    [ "$(ui_mini_bar 120 8)" = "████████" ]
+    [ "$(text_display_width "abc")" = "3" ]
+    [ "$(text_display_width $'\033[1;32m正常\033[0m')" = "4" ]
+  fi
   source "$ROOT/lib/35_split_rule_conflict.sh"
   [ "$(split_rule_normalize_file "openai")" = "geosite-openai.srs" ]
   [ "$(split_rule_normalize_file "geosite-google.srs")" = "geosite-google.srs" ]
   if split_rule_normalize_file "https://example.com/a.srs" >/dev/null 2>&1; then return 1; fi
   if split_rule_normalize_file "bad;name" >/dev/null 2>&1; then return 1; fi
+}
+
+test_v71_fixes() {
+  # 1. HTTP Date 解析器（兼容 Alpine BusyBox，不依赖 GNU date -d）
+  local parsed
+  parsed="$(_http_date_to_ymd_and_epoch "Mon, 30 Nov 2026 09:10:11 GMT")"
+  [ "$parsed" = "$(printf '2026-11-30 09:10:11\t1796029811')" ]
+
+  # 2. 原生 WARP 配置投影：写入 endpoints 且与 route_rebuild 兼容
+  source "$ROOT/lib/64_warp.sh"
+  relay_list_table() { :; }
+  local base rules acc projected rebuilt
+  base='{"inbounds":[{"type":"socks","tag":"socks-1080","listen":"::","listen_port":1080,"users":[{"username":"socks-1080","password":"p"}]}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}'
+  rules='[{"tag":"relay-geosite-google","file":"geosite-google.srs","url":"https://example.com/geosite-google.srs"}]'
+  acc='{"private_key":"priv==","peer_public_key":"pub==","address":["172.16.0.2/32","2606:4700::2/128"],"reserved":[1,2,3],"endpoint_host":"engage.cloudflareclient.com","endpoint_port":2408}'
+  projected="$(warp_config_project_json "$base" "$rules" true 0 "$acc")"
+  assert_json "$projected" '.endpoints | length == 1 and .[0].type == "wireguard" and .[0].tag == "warp" and .[0].peers[0].reserved == [1,2,3]'
+  assert_json "$projected" '([.outbounds[] | select(.tag == "warp")] | length) == 0'
+  rebuilt="$(route_rebuild "$projected" '{"warp":{"mode":"rules","rules":[{"file":"geosite-google.srs"}]}}')"
+  assert_json "$rebuilt" '[.route.rules[] | select(.outbound == "warp")] | length == 1'
+
+  # 3. IPv6 host 格式化 & 冷启动目标函数存在
+  [ "$(format_host_for_uri "2001:db8::1")" = "[2001:db8::1]" ]
+  [ "$(format_host_for_uri "1.2.3.4")" = "1.2.3.4" ]
+  declare -F install_or_update_singbox >/dev/null
 }
 
 run test_routes
@@ -256,3 +285,4 @@ run test_linux_lock_and_process
 run test_openrc_restart
 run test_corrupt_json_backup
 run test_ui_helpers_and_split_rules
+run test_v71_fixes

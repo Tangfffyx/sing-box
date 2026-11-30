@@ -172,28 +172,49 @@ param_echo() {
 
 text_display_width() {
   local s="${1:-}"
-  # 优化：改用单次 awk 处理，提升多用户表渲染速度
-  printf '%s' "$s" | awk '
+  # 纯 awk 一次计算显示宽度（零子进程）：先剥离 ANSI 颜色码，再按 UTF-8 首字节区分 ASCII/多字节宽字符
+  # 注：常见窄符号（─█░▸•✓✗—）与中文区分处理，确保表格和进度条严格对齐
+  printf '%s' "$s" | LC_ALL=C awk '
     BEGIN { w = 0 }
     {
-      for (i = 1; i <= length($0); i++) {
+      gsub(/\033\[[0-9;]*[A-Za-z]/, "")
+      gsub(/\\033\[[0-9;]*[A-Za-z]/, "")
+      n = length($0)
+      i = 1
+      while (i <= n) {
         c = substr($0, i, 1)
-        ord = 0
-        if (c ~ /[[:print:]]/) {
-          cmd = "printf \"%d\" \"'\''" c "'\''\" 2>/dev/null"
-          cmd | getline ord
-          close(cmd)
-        }
-        if (ord >= 32 && ord <= 126) {
+        if (c >= " " && c <= "~") {
           w += 1
+          i += 1
         } else {
-          w += 2
+          # UTF-8 多字节字符：判断首字节字节数
+          b2 = substr($0, i, 2)
+          b3 = substr($0, i, 3)
+          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯") {
+            w += 1
+            i += 3
+          } else if (c >= "\360") {
+            w += 2
+            i += 4
+          } else if (c >= "\340") {
+            w += 2
+            i += 3
+          } else if (c >= "\300") {
+            w += 1
+            i += 2
+          } else {
+            i += 1
+          }
         }
       }
     }
     END { print w }
   '
 }
+
+ui_flash_ok()   { _UI_FLASH_MSG="${G}✓${NC} $*"; }
+ui_flash_warn() { _UI_FLASH_MSG="${Y}!${NC} $*"; }
+ui_flash_info() { _UI_FLASH_MSG="${C}•${NC} $*"; }
 
 pad_display_text() {
   local text="${1:-}"
@@ -234,15 +255,15 @@ print_rect_title() {
   local i
   for ((i=0; i<inner_width; i++)); do line+="─"; done
 
-  # 显示顶部状态条（如果有）
-  if [ -n "${_UI_FLASH_MSG:-}" ]; then
-    printf '%b\n' "$_UI_FLASH_MSG"
-    _UI_FLASH_MSG=""
-  fi
-
   printf "%b╭%s╮%b\n" "$C" "$line" "$NC"
   printf "%b│%b%*s%b%s%b%*s%b│%b\n" "$C" "$NC" "$left" "" "$W" "$title" "$NC" "$right" "" "$C" "$NC"
   printf "%b╰%s╯%b\n" "$C" "$line" "$NC"
+
+  # 显示顶部状态条（如果有，展示一次后自动清空）
+  if [ -n "${_UI_FLASH_MSG:-}" ]; then
+    printf '  %b\n' "$_UI_FLASH_MSG"
+    _UI_FLASH_MSG=""
+  fi
 }
 
 table_compute_widths() {
@@ -278,7 +299,7 @@ table_print_row() {
   for i in "${!cells[@]}"; do
     out+="$(pad_display_text "${cells[$i]}" "${widths[$i]}")"
   done
-  printf '%s\n' "$out"
+  printf '%b\n' "$out"
 }
 
 # ====================================================
@@ -739,19 +760,7 @@ normalize_ws_path() {
   echo "$p"
 }
 
-get_public_ip() {
-  if [ -n "${_CACHED_PUBLIC_IP:-}" ]; then
-    echo "$_CACHED_PUBLIC_IP"
-    return 0
-  fi
-  local ip=""
-  ip=$(curl -s4 --max-time 3 --connect-timeout 2 ifconfig.me 2>/dev/null || true)
-  [ -z "$ip" ] && ip=$(curl -s4 --max-time 3 --connect-timeout 2 api.ipify.org 2>/dev/null || true)
-  [ -z "$ip" ] && ip=$(curl -s4 --max-time 3 --connect-timeout 2 icanhazip.com 2>/dev/null | tr -d '\n' || true)
-  [ -z "$ip" ] && ip="IP"
-  _CACHED_PUBLIC_IP="$ip"
-  echo "$ip"
-}
+# （get_public_ip 已迁移至下方统一实现，支持并行竞速与 meta.json 缓存）
 
 local_warp_socks_proxy_url() {
   local proxy_file="/etc/wireguard/proxy.conf"
@@ -789,9 +798,11 @@ parse_plus_selections() {
   local -A seen=()
   local out=()
   local x
+  # 容错：同时支持 +、逗号、空格作为分隔符，自动去重与去空白
+  s="$(printf '%s' "$s" | tr ',， ' '+++')"
   IFS='+' read -ra parts <<< "$s"
   for x in "${parts[@]}"; do
-    x="$(echo "$x" | tr -d ' ')"
+    x="${x//[[:space:]]/}"
     [ -z "$x" ] && continue
     if [ -z "${seen[$x]:-}" ]; then
       out+=("$x")
@@ -799,6 +810,123 @@ parse_plus_selections() {
     fi
   done
   printf "%s\n" "${out[@]}"
+}
+
+trim_ws() {
+  local v="${1:-}"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+# 格式化主机地址供 URI 使用：IPv6 自动加中括号
+format_host_for_uri() {
+  local host="${1:-}"
+  if [[ "$host" == *:* ]] && [[ "$host" != \[*\] ]]; then
+    printf '[%s]' "$host"
+  else
+    printf '%s' "$host"
+  fi
+}
+
+# 统一公网 IP 获取：先读内存/meta.json 缓存，未命中则多源并行竞速（各自独立临时文件，无竞态）
+# 参数：$1=force（传 1 强制刷新）
+get_public_ip() {
+  local force="${1:-0}"
+  if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
+    echo "$_CACHED_PUBLIC_IP"
+    return 0
+  fi
+  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
+    local cached_ip
+    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
+    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
+      _CACHED_PUBLIC_IP="$cached_ip"
+      echo "$cached_ip"
+      return 0
+    fi
+  fi
+
+  local tmp_dir ip=""
+  tmp_dir="$(mktemp -d /tmp/sb-ip-race.XXXXXX 2>/dev/null || true)"
+  if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+    (curl -fsS4 --max-time 3 --connect-timeout 2 https://api.ipify.org 2>/dev/null > "${tmp_dir}/1" || true) &
+    local p1=$!
+    (curl -fsS4 --max-time 3 --connect-timeout 2 https://ifconfig.me 2>/dev/null > "${tmp_dir}/2" || true) &
+    local p2=$!
+    (curl -fsS4 --max-time 3 --connect-timeout 2 https://icanhazip.com 2>/dev/null > "${tmp_dir}/3" || true) &
+    local p3=$!
+
+    local waited=0 f cand
+    while [ "$waited" -lt 30 ]; do
+      for f in "${tmp_dir}/1" "${tmp_dir}/2" "${tmp_dir}/3"; do
+        if [ -s "$f" ]; then
+          cand="$(tr -d ' \t\r\n' < "$f" 2>/dev/null || true)"
+          if [[ "$cand" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            ip="$cand"
+            break 2
+          fi
+        fi
+      done
+      if ! kill -0 "$p1" 2>/dev/null && ! kill -0 "$p2" 2>/dev/null && ! kill -0 "$p3" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1 2>/dev/null || sleep 1
+      waited=$((waited + 1))
+    done
+    kill "$p1" "$p2" "$p3" 2>/dev/null || true
+    wait "$p1" "$p2" "$p3" 2>/dev/null || true
+    rm -rf "$tmp_dir" 2>/dev/null || true
+  fi
+
+  # 若 IPv4 全失败，再尝试一次 IPv6
+  if [ -z "$ip" ]; then
+    ip="$(curl -fsS --max-time 3 --connect-timeout 2 https://api64.ipify.org 2>/dev/null | tr -d ' \t\r\n' || true)"
+  fi
+
+  if [ -n "$ip" ]; then
+    _CACHED_PUBLIC_IP="$ip"
+    if declare -F meta_load >/dev/null 2>&1 && declare -F meta_save >/dev/null 2>&1 && has_cmd jq; then
+      local meta_json
+      meta_json="$(meta_load 2>/dev/null || echo '{}')"
+      meta_json="$(printf '%s' "$meta_json" | jq --arg ip "$ip" '.public_ip = $ip' 2>/dev/null || true)"
+      [ -n "$meta_json" ] && meta_save "$meta_json" >/dev/null 2>&1 || true
+    fi
+    echo "$ip"
+  else
+    echo "IP"
+  fi
+}
+
+# 带 spinner 获取公网 IP，并把结果写入父 shell 的 _CACHED_PUBLIC_IP
+ensure_public_ip_cached() {
+  local force="${1:-0}"
+  if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
+    return 0
+  fi
+  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
+    local cached_ip
+    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
+    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
+      _CACHED_PUBLIC_IP="$cached_ip"
+      return 0
+    fi
+  fi
+  local ip_out_file
+  ip_out_file="$(mktemp /tmp/sb-ip-out.XXXXXX)" || { _CACHED_PUBLIC_IP="$(get_public_ip "$force")"; return 0; }
+  # 写入临时文件再读回父 shell（避免 run_with_spinner 子进程丢变量）
+  _write_public_ip_to_file() {
+    get_public_ip "$1" > "$2"
+  }
+  if [ -t 1 ] && [ -t 2 ]; then
+    run_with_spinner "正在获取服务器公网 IP..." _write_public_ip_to_file "$force" "$ip_out_file" || true
+  else
+    _write_public_ip_to_file "$force" "$ip_out_file" || true
+  fi
+  local fetched
+  fetched="$(tr -d ' \t\r\n' < "$ip_out_file" 2>/dev/null || true)"
+  rm -f "$ip_out_file" 2>/dev/null || true
+  [ -n "$fetched" ] && _CACHED_PUBLIC_IP="$fetched" || _CACHED_PUBLIC_IP="IP"
 }
 
 ask_confirm_yes() {
@@ -1620,16 +1748,30 @@ benchmark_tls_domain_ms() {
   fi
 }
 
-auto_pick_tls_domain() {
-  local best_domain="" best_ms=999999 ms domain
+# 自签证书协议（AnyTLS/Hysteria2/TUIC/Trojan）无需真实握手，随机秒选一个主流大厂域名即可
+random_pick_tls_domain() {
   local -a candidates=()
   mapfile -t candidates < <(get_tls_domain_candidates)
-  # 随机抽取 10 个域名测速，避免全量串行等待过久
   local total=${#candidates[@]}
-  if [ "$total" -gt 10 ]; then
+  if [ "$total" -eq 0 ]; then
+    echo "www.icloud.com"
+    return 0
+  fi
+  echo "${candidates[$((RANDOM % total))]}"
+}
+
+# Reality 专用：并行测速挑选真实握手最快的推荐域名（~1.5s 出结果）
+auto_pick_tls_domain() {
+  local best_domain="" best_ms=999999 ms domain tmp_dir
+  local -a candidates=()
+  local -a pids=()
+  mapfile -t candidates < <(get_tls_domain_candidates)
+  # 随机抽取 8 个域名并行测速
+  local total=${#candidates[@]}
+  if [ "$total" -gt 8 ]; then
     local -a sampled=()
     local -a indices=()
-    while [ ${#sampled[@]} -lt 10 ]; do
+    while [ ${#sampled[@]} -lt 8 ]; do
       local r=$((RANDOM % total))
       local dup=0 idx
       for idx in "${indices[@]}"; do
@@ -1639,48 +1781,91 @@ auto_pick_tls_domain() {
     done
     candidates=("${sampled[@]}")
   fi
+
+  tmp_dir="$(mktemp -d /tmp/sb-sni-bench.XXXXXX)" || return 1
+  local i=0
   for domain in "${candidates[@]}"; do
     [ -n "$domain" ] || continue
-    ms="$(benchmark_tls_domain_ms "$domain" 2>/dev/null || true)"
-    if [ -n "$ms" ] && [[ "$ms" =~ ^[0-9]+$ ]] && [ "$ms" -lt "$best_ms" ]; then
+    i=$((i + 1))
+    (
+      local d_ms
+      d_ms="$(benchmark_tls_domain_ms "$domain" 2>/dev/null || true)"
+      if [ -n "$d_ms" ] && [[ "$d_ms" =~ ^[0-9]+$ ]]; then
+        printf '%s\t%s\n' "$d_ms" "$domain" > "${tmp_dir}/${i}"
+      fi
+    ) &
+    pids+=("$!")
+  done
+  for p in "${pids[@]}"; do
+    wait "$p" 2>/dev/null || true
+  done
+
+  local f line
+  for f in "${tmp_dir}"/*; do
+    [ -s "$f" ] || continue
+    IFS=$'\t' read -r ms domain < "$f" || continue
+    if [[ "$ms" =~ ^[0-9]+$ ]] && [ "$ms" -lt "$best_ms" ]; then
       best_ms="$ms"
       best_domain="$domain"
     fi
   done
+  rm -rf "$tmp_dir" 2>/dev/null || true
+
   [ -n "$best_domain" ] || return 1
   printf '%s\t%s\n' "$best_domain" "$best_ms"
 }
 
+# 参数：$1=proto_label，$2=mode（"reality" 需真实握手测速；其他自签协议秒选随机推荐域名）
 choose_tls_domain() {
-  local proto_label="$1" choice manual picked picked_ms
-  ui_echo "1. 手动输入"
-  ui_echo "2. 自动测速选择推荐域名"
-  read -r -p "请选择域名填写方式（回车默认2. 自动测速选择推荐域名）: " choice
-  case "${choice:-2}" in
-    1)
-      read -r -p "请输入${proto_label}域名（回车返回）: " manual
-      if [ -z "${manual:-}" ]; then
-        warn "输入无效，已返回上一级。"
-        pause >&2
-        return 1
-      fi
-      param_echo "SNI" "$manual"
-      echo "$manual"
-      ;;
-    *)
-      picked="$(auto_pick_tls_domain 2>/dev/null || true)"
-      if [ -n "$picked" ]; then
-        picked_ms="${picked#*$'\t'}"
-        picked="${picked%%$'\t'*}"
-        param_echo "SNI" "${picked} (${picked_ms} ms)"
-        echo "$picked"
-      else
-        warn "自动测速失败，已返回上一级。"
-        pause >&2
-        return 1
-      fi
-      ;;
-  esac
+  local proto_label="$1" mode="${2:-selfsigned}" choice manual picked picked_ms tmp_pick
+  if [ "$mode" = "reality" ]; then
+    ui_echo "  ${C}1.${NC} 自动测速选择推荐域名（推荐，真实握手测速）"
+    ui_echo "  ${C}2.${NC} 手动输入域名"
+    read -r -p "请选择域名填写方式（回车默认 1）: " choice
+    case "${choice:-1}" in
+      2)
+        read -r -p "请输入${proto_label}域名（回车返回）: " manual
+        manual="$(trim_ws "${manual:-}")"
+        if [ -z "$manual" ]; then
+          warn "输入无效，已返回上一级。"
+          pause >&2
+          return 1
+        fi
+        param_echo "SNI" "$manual"
+        echo "$manual"
+        ;;
+      *)
+        tmp_pick="$(mktemp /tmp/sb-sni-pick.XXXXXX)" || { warn "创建临时文件失败。"; return 1; }
+        _pick_sni_to_file() { auto_pick_tls_domain > "$1"; }
+        if [ -t 1 ] && [ -t 2 ]; then
+          run_with_spinner "正在并行测速挑选 Reality 推荐域名..." _pick_sni_to_file "$tmp_pick" || true
+        else
+          _pick_sni_to_file "$tmp_pick" || true
+        fi
+        picked="$(cat "$tmp_pick" 2>/dev/null || true)"
+        rm -f "$tmp_pick" 2>/dev/null || true
+        if [ -n "$picked" ]; then
+          picked_ms="${picked#*$'\t'}"
+          picked="${picked%%$'\t'*}"
+          param_echo "SNI" "${picked} (${picked_ms} ms)"
+          echo "$picked"
+        else
+          warn "自动测速失败，已返回上一级。"
+          pause >&2
+          return 1
+        fi
+        ;;
+    esac
+  else
+    # 自签证书协议无需真实握手，直接随机挑选一个推荐域名或允许手动输入
+    local suggested
+    suggested="$(random_pick_tls_domain)"
+    read -r -p "伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
+    manual="$(trim_ws "${manual:-}")"
+    [ -n "$manual" ] || manual="$suggested"
+    param_echo "SNI" "$manual"
+    echo "$manual"
+  fi
 }
 
 # ---------- SS 密码规范化 ----------
@@ -2452,7 +2637,7 @@ route_rebuild(){
       ] | unique
     ' 2>/dev/null || echo '[]')"
   fi
-  if ! echo "$normalized" | jq -e '.outbounds[]? | select((.tag // "") == "warp")' >/dev/null 2>&1; then
+  if ! echo "$normalized" | jq -e '((.outbounds // []) + (.endpoints // []))[]? | select((.tag // "") == "warp")' >/dev/null 2>&1; then
     warp_mode="off"
     warp_tags_json='[]'
   fi
@@ -3026,50 +3211,68 @@ relay_prompt_landing_details() {
   echo -e "${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
   echo -e "${D}或直接回车手动输入各项参数${NC}"
   read -r -p "> " input
+  input="$(trim_ws "${input:-}")"
 
-  # 尝试解析 SOCKS5 URI
-  if [[ "$input" =~ ^socks5://([^@]+)@(.+):([0-9]+)$ ]] || [[ "$input" =~ ^socks5://([^:]+):([^@]+)@(.+):([0-9]+)$ ]]; then
-    if [[ "$input" =~ ^socks5://([^:]+):([^@]+)@(.+):([0-9]+)$ ]]; then
-      # 格式：socks5://user:pass@host:port
-      _username="${BASH_REMATCH[1]}"
-      _password="${BASH_REMATCH[2]}"
-      _ip="${BASH_REMATCH[3]}"
-      _relay_port="${BASH_REMATCH[4]}"
-    elif [[ "$input" =~ ^socks5://([^@]+)@(.+):([0-9]+)$ ]]; then
-      # 格式：socks5://user@host:port（无密码）
-      _username="${BASH_REMATCH[1]}"
-      _password=""
-      _ip="${BASH_REMATCH[2]}"
-      _relay_port="${BASH_REMATCH[3]}"
+  # 尝试解析 SOCKS5 URI（支持有密码、无密码、以及无认证 socks5://host:port，兼容 IPv6 [::1]:port）
+  if [[ "$input" =~ ^socks5:// ]]; then
+    local rest="${input#socks5://}"
+    rest="${rest%%/*}"
+    local auth_part="" hostport=""
+    if [[ "$rest" == *"@"* ]]; then
+      auth_part="${rest%@*}"
+      hostport="${rest##*@}"
+    else
+      hostport="$rest"
     fi
-
-    # IPv6 地址格式：[::1] 需要去掉中括号
-    _ip="${_ip#[}"
-    _ip="${_ip%]}"
-
-    param_echo "解析成功" "IP=${_ip}, 端口=${_relay_port}, 用户=${_username:-无}"
-
-    # 简单连通性测试（可选，3秒超时）
-    if has_cmd curl; then
-      echo -n "正在测试连通性..."
-      local test_cmd="curl -s --socks5"
-      if [ -n "$_username" ]; then
-        test_cmd="$test_cmd ${_username}:${_password}@${_ip}:${_relay_port}"
-      else
-        test_cmd="$test_cmd ${_ip}:${_relay_port}"
-      fi
-      if timeout 3 $test_cmd --max-time 3 https://www.google.com >/dev/null 2>&1; then
-        echo -e " ${G}✓ 连通正常${NC}"
-      else
-        echo -e " ${Y}! 连接失败，请检查落地机防火墙或配置${NC}"
-      fi
+    if [[ "$hostport" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+      _ip="${BASH_REMATCH[1]}"
+      _relay_port="${BASH_REMATCH[2]}"
+    elif [[ "$hostport" =~ ^([^:]+):([0-9]+)$ ]]; then
+      _ip="${BASH_REMATCH[1]}"
+      _relay_port="${BASH_REMATCH[2]}"
+    else
+      _ip=""
+      _relay_port=""
     fi
+    if [ -n "$_ip" ] && is_valid_port "$_relay_port"; then
+      if [ -n "$auth_part" ]; then
+        if [[ "$auth_part" == *:* ]]; then
+          _username="${auth_part%%:*}"
+          _password="${auth_part#*:}"
+        else
+          _username="$auth_part"
+          _password=""
+        fi
+      else
+        _username=""
+        _password=""
+      fi
 
-    printf -v "$ip_var" '%s' "$_ip"
-    printf -v "$port_var" '%s' "$_relay_port"
-    printf -v "$username_var" '%s' "${_username:-}"
-    printf -v "$password_var" '%s' "${_password:-}"
-    return 0
+      param_echo "解析成功" "IP=${_ip}，端口=${_relay_port}，用户=${_username:-无}"
+
+      # 连通性测试（使用参数数组，防止特殊密码字符拆词；套 spinner，4 秒超时）
+      if has_cmd curl; then
+        local _test_host
+        _test_host="$(format_host_for_uri "$_ip")"
+        _relay_test_socks() {
+          local -a args=(curl -fsS --max-time 4 --connect-timeout 3 --socks5 "${_test_host}:${_relay_port}")
+          if [ -n "$_username" ]; then
+            args+=(--proxy-user "${_username}:${_password}")
+          fi
+          args+=(https://www.cloudflare.com/cdn-cgi/trace)
+          "${args[@]}" >/dev/null 2>&1
+        }
+        if ! run_with_spinner "正在测试落地机 SOCKS5 连通性..." _relay_test_socks; then
+          warn "连通性测试未通过（仍可保存，请检查落地机防火墙是否放行 TCP ${_relay_port}）。"
+        fi
+      fi
+
+      printf -v "$ip_var" '%s' "$_ip"
+      printf -v "$port_var" '%s' "$_relay_port"
+      printf -v "$username_var" '%s' "${_username:-}"
+      printf -v "$password_var" '%s' "${_password:-}"
+      return 0
+    fi
   fi
 
   # 未识别为 SOCKS5 URI 或用户直接回车，进入手动输入模式
@@ -7997,6 +8200,187 @@ warp_meta_normalize_obj() {
   '
 }
 
+# ---------- 原生 WARP（sing-box 内置 WireGuard endpoint） ----------
+
+WARP_DEFAULT_ENDPOINT_HOST="engage.cloudflareclient.com"
+WARP_DEFAULT_ENDPOINT_PORT=2408
+WARP_DEFAULT_PEER_PUBKEY="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+
+warp_account_from_meta() {
+  local meta_json="${1:-}"
+  [ -n "$meta_json" ] || meta_json="$(meta_load 2>/dev/null || echo '{}')"
+  printf '%s' "$meta_json" | jq -c '.warp.account // null' 2>/dev/null || echo "null"
+}
+
+warp_native_ready() {
+  local meta_json="${1:-}"
+  [ -n "$meta_json" ] || meta_json="$(meta_load 2>/dev/null || echo '{}')"
+  printf '%s' "$meta_json" | jq -e '
+    (.warp.account // null) as $a
+    | ($a | type == "object")
+    and (($a.private_key // "") != "")
+    and (($a.peer_public_key // "") != "")
+    and (($a.address // []) | length > 0)
+  ' >/dev/null 2>&1
+}
+
+warp_backend_ready() {
+  warp_native_ready || warp_wireproxy_ready
+}
+
+# 生成 WireGuard X25519 密钥对（输出: priv<TAB>pub）
+warp_generate_wg_keypair() {
+  local out priv pub
+  if has_cmd sing-box; then
+    out="$(sing-box generate wg-keypair 2>/dev/null || true)"
+    priv="$(printf '%s\n' "$out" | awk -F': *' '/PrivateKey/ {print $2; exit}')"
+    pub="$(printf '%s\n' "$out" | awk -F': *' '/PublicKey/ {print $2; exit}')"
+    if [ -n "$priv" ] && [ -n "$pub" ]; then
+      printf '%s\t%s\n' "$priv" "$pub"
+      return 0
+    fi
+  fi
+  if has_cmd wg; then
+    priv="$(wg genkey 2>/dev/null || true)"
+    [ -n "$priv" ] && pub="$(printf '%s' "$priv" | wg pubkey 2>/dev/null || true)"
+    if [ -n "$priv" ] && [ -n "$pub" ]; then
+      printf '%s\t%s\n' "$priv" "$pub"
+      return 0
+    fi
+  fi
+  if has_cmd openssl; then
+    local pem
+    pem="$(openssl genpkey -algorithm X25519 2>/dev/null || true)"
+    if [ -n "$pem" ]; then
+      priv="$(printf '%s' "$pem" | openssl pkey -outform DER 2>/dev/null | tail -c 32 | openssl base64 -A 2>/dev/null || true)"
+      pub="$(printf '%s' "$pem" | openssl pkey -pubout -outform DER 2>/dev/null | tail -c 32 | openssl base64 -A 2>/dev/null || true)"
+      if [ -n "$priv" ] && [ -n "$pub" ]; then
+        printf '%s\t%s\n' "$priv" "$pub"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+# 从 Cloudflare client_id (base64 3字节) 解码成 [b0, b1, b2] JSON 数组
+warp_client_id_to_reserved_json() {
+  local cid="${1:-}"
+  [ -n "$cid" ] || { echo '[]'; return 0; }
+  printf '%s' "$cid" | openssl base64 -d -A 2>/dev/null | od -An -tu1 -N 3 2>/dev/null \
+    | awk '{ if (NF >= 3) printf "[%d,%d,%d]", $1, $2, $3; else print "[]" }'
+}
+
+# 向 Cloudflare 注册免费 WARP 账号并返回 account JSON
+warp_register_account_json() {
+  local pair priv pub ts resp v4 v6 cid reserved peer_pub
+  pair="$(warp_generate_wg_keypair)" || {
+    err "无法生成 WireGuard 密钥对（请确认已安装 sing-box 或 openssl）。"
+    return 1
+  }
+  priv="${pair%%$'\t'*}"
+  pub="${pair#*$'\t'}"
+  ts="$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')"
+
+  resp="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+    -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
+    -H "Content-Type: application/json; charset=UTF-8" \
+    -H "CF-Client-Version: a-6.11-2223" \
+    -H "User-Agent: okhttp/3.12.1" \
+    -d "$(jq -nc --arg k "$pub" --arg t "$ts" '{key:$k,install_id:"",fcm_token:"",tos:$t,type:"Android",locale:"en_US"}')" 2>/dev/null || true)"
+  if [ -z "$resp" ] || ! printf '%s' "$resp" | jq -e '.config.interface.addresses.v4' >/dev/null 2>&1; then
+    return 1
+  fi
+
+  v4="$(printf '%s' "$resp" | jq -r '.config.interface.addresses.v4 // ""')"
+  v6="$(printf '%s' "$resp" | jq -r '.config.interface.addresses.v6 // ""')"
+  cid="$(printf '%s' "$resp" | jq -r '.config.client_id // ""')"
+  peer_pub="$(printf '%s' "$resp" | jq -r '.config.peers[0].public_key // ""')"
+  [ -n "$peer_pub" ] || peer_pub="$WARP_DEFAULT_PEER_PUBKEY"
+  reserved="$(warp_client_id_to_reserved_json "$cid")"
+  [[ "$reserved" =~ ^\[.*\]$ ]] || reserved='[]'
+
+  jq -nc \
+    --arg priv "$priv" \
+    --arg pub "$pub" \
+    --arg peer_pub "$peer_pub" \
+    --arg v4 "${v4}/32" \
+    --arg v6 "${v6:+${v6}/128}" \
+    --arg host "$WARP_DEFAULT_ENDPOINT_HOST" \
+    --argjson port "$WARP_DEFAULT_ENDPOINT_PORT" \
+    --argjson reserved "$reserved" '
+    {
+      private_key: $priv,
+      public_key: $pub,
+      peer_public_key: $peer_pub,
+      address: ([$v4] + (if $v6 != "" then [$v6] else [] end)),
+      reserved: $reserved,
+      endpoint_host: $host,
+      endpoint_port: $port
+    }
+  '
+}
+
+warp_enable_native_account() {
+  local tmp_acc acc_json meta_json warp_json
+  tmp_acc="$(mktemp /tmp/sb-warp-reg.XXXXXX)" || return 1
+  _do_warp_reg() { warp_register_account_json > "$1"; }
+  if ! run_with_spinner "正在向 Cloudflare 注册免费 WARP 凭证..." _do_warp_reg "$tmp_acc"; then
+    rm -f "$tmp_acc" 2>/dev/null || true
+    err "注册 WARP 失败：可能是当前机器无法连接 api.cloudflareclient.com 或请求被限频，请稍后重试。"
+    return 1
+  fi
+  acc_json="$(cat "$tmp_acc" 2>/dev/null || true)"
+  rm -f "$tmp_acc" 2>/dev/null || true
+  if ! printf '%s' "$acc_json" | jq -e '.private_key and .peer_public_key' >/dev/null 2>&1; then
+    err "WARP 返回数据无效，注册失败。"
+    return 1
+  fi
+  meta_json="$(meta_load 2>/dev/null || echo '{}')"
+  warp_json="$(warp_meta_json)"
+  warp_json="$(printf '%s' "$warp_json" | jq --argjson acc "$acc_json" '.account = $acc')" || return 1
+  meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+  # 若已有分流规则，立即把出站切换并应用到 sing-box；否则先保存凭证
+  local r_cnt
+  r_cnt="$(printf '%s' "$warp_json" | jq '(.rules // []) | length')"
+  if [ "${r_cnt:-0}" -gt 0 ]; then
+    warp_apply_meta_json_state "$meta_json" || return 1
+  else
+    meta_save "$meta_json" || return 1
+  fi
+  return 0
+}
+
+warp_set_custom_endpoint_menu() {
+  warp_native_ready || { warn "请先启用内置 WARP。"; pause; return 1; }
+  local cur_host cur_port raw host port meta_json warp_json
+  cur_host="$(meta_load | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
+  cur_port="$(meta_load | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
+  echo -e "  当前 Endpoint：${C}${cur_host}:${cur_port}${NC}"
+  read -r -p "请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
+  raw="$(trim_ws "${raw:-}")"
+  [ -n "$raw" ] || return 0
+  if [[ "$raw" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+  elif [[ "$raw" =~ ^([^:]+):([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+  else
+    warn "格式无效，应为 host:port。"
+    pause
+    return 1
+  fi
+  if ! is_valid_port "$port"; then
+    warn "端口无效：$port"
+    pause
+    return 1
+  fi
+  meta_json="$(meta_load)"
+  warp_json="$(warp_meta_json | jq --arg h "$host" --argjson p "$port" '.account.endpoint_host = $h | .account.endpoint_port = $p')" || return 1
+  meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+  warp_apply_meta_json_state "$meta_json" || return 1
+  ui_flash_ok "WARP Endpoint 已更新为 ${host}:${port}。"
+}
+
 warp_meta_replace_in_meta_json() {
   local meta_json="$1" warp_json="$2" normalized
   normalized="$(warp_meta_normalize_obj "$warp_json")" || return 1
@@ -8188,13 +8572,20 @@ warp_rules_print_numbered() {
 }
 
 warp_config_project_json() {
-  local json="$1" rules_json="$2" ready="$3" port="$4"
+  local json="$1" rules_json="$2" ready="$3" port="${4:-0}" account_json="${5:-null}"
+  [ -n "$account_json" ] || account_json="null"
   echo "$json" | jq \
     --argjson rules "$rules_json" \
     --argjson ready "$ready" \
-    --argjson port "$port" '
+    --argjson port "$port" \
+    --argjson acc "$account_json" '
     def rule_set_array:
       ((.rule_set // []) | if type == "array" then . else [.] end);
+    def has_native_acc:
+      ($acc | type == "object")
+      and (($acc.private_key // "") != "")
+      and (($acc.peer_public_key // "") != "")
+      and (($acc.address // []) | length > 0);
     ($rules | map(.tag // "") | unique) as $managed_tags
     |
     .route = (.route // {"rules":[],"final":"reject"})
@@ -8219,13 +8610,45 @@ warp_config_project_json() {
       )
     | .outbounds = (
         ((.outbounds // []) | map(select((.tag // "") != "warp")))
-        + (if $ready then [{type:"socks", tag:"warp", server:"127.0.0.1", server_port:$port}] else [] end)
+        + (if ($ready and (has_native_acc | not) and ($port > 0)) then
+            [{type:"socks", tag:"warp", server:"127.0.0.1", server_port:$port}]
+          else [] end)
       )
+    | if ($ready and has_native_acc) then
+        .endpoints = (
+          ((.endpoints // []) | map(select((.tag // "") != "warp")))
+          + [
+              {
+                type: "wireguard",
+                tag: "warp",
+                mtu: 1280,
+                address: $acc.address,
+                private_key: $acc.private_key,
+                peers: [
+                  (
+                    {
+                      address: ($acc.endpoint_host // "engage.cloudflareclient.com"),
+                      port: ($acc.endpoint_port // 2408),
+                      public_key: $acc.peer_public_key,
+                      allowed_ips: ["0.0.0.0/0", "::/0"]
+                    }
+                    + (if (($acc.reserved // []) | length) == 3 then {reserved: $acc.reserved} else {} end)
+                  )
+                ]
+              }
+            ]
+        )
+      else
+        if .endpoints? != null then
+          .endpoints |= map(select((.tag // "") != "warp"))
+          | if (.endpoints | length) == 0 then del(.endpoints) else . end
+        else . end
+      end
   '
 }
 
 warp_apply_meta_json_state() {
-  local meta_json="$1" json warp_json rules_json ready port projected rebuilt
+  local meta_json="$1" json warp_json rules_json ready port acc_json projected rebuilt
   warp_require_singbox || return 1
   warp_json="$(echo "$meta_json" | jq -c '
     (.warp // {mode:"off", rules:[]})
@@ -8241,11 +8664,15 @@ warp_apply_meta_json_state() {
   rules_json="$(echo "$warp_json" | jq -c '[.rules[]? | select((.tag // "") != "" and (.file // "") != "")] | unique_by(.tag)')" || return 1
   ready=false
   port=0
-  if warp_wireproxy_ready; then
+  acc_json="$(warp_account_from_meta "$meta_json")"
+  if warp_native_ready "$meta_json"; then
+    ready=true
+  elif warp_wireproxy_ready; then
     ready=true
     port="$(warp_wireproxy_port)" || return 1
+    acc_json="null"
   fi
-  projected="$(warp_config_project_json "$json" "$rules_json" "$ready" "$port")" || return 1
+  projected="$(warp_config_project_json "$json" "$rules_json" "$ready" "$port" "$acc_json")" || return 1
   rebuilt="$(route_rebuild "$projected" "$meta_json")" || return 1
   _CONFIG_APPLY_QUIET_OK=1 _CONFIG_SKIP_USAGE_SYNC=1 config_and_meta_apply "$rebuilt" "$meta_json"
 }
@@ -8255,11 +8682,16 @@ warp_apply_current_state() {
 }
 
 warp_require_wireproxy_ready() {
-  if warp_wireproxy_ready; then
+  if warp_backend_ready; then
     return 0
   fi
-  err "还没检测到本地 WARP 代理（WireProxy），暂时无法开启分流。"
-  warn "请先按页面提示安装 WireProxy 后再试。"
+  # 若未就绪，允许在添加规则时直接一键注册内置 WARP
+  say "检测到尚未启用内置 WARP，正在自动注册免费凭证..."
+  if warp_enable_native_account; then
+    ok "内置 WARP 已启用。"
+    return 0
+  fi
+  err "WARP 未就绪，请稍后重试。"
   pause
   return 1
 }
@@ -8372,10 +8804,10 @@ warp_rules_delete_menu() {
       return 1
     fi
     ask_confirm_yn "确认删除全部 WARP 分流？(y/N): " || return 0
-    meta_json="$(warp_meta_replace_in_meta_json "$(meta_load)" '{"mode":"off","rules":[]}')" || return 1
+    warp_json="$(warp_meta_json | jq '.mode = "off" | .rules = []')" || return 1
+    meta_json="$(warp_meta_replace_in_meta_json "$(meta_load)" "$warp_json")" || return 1
     warp_apply_meta_json_state "$meta_json" || return 1
-    ok "已删除全部 WARP 分流。"
-    pause
+    ui_flash_ok "已删除全部 WARP 分流。"
     return 0
   fi
 
@@ -8392,38 +8824,33 @@ warp_rules_delete_menu() {
   warp_json="$(warp_rule_remove_meta_by_tags_json_from "$(warp_meta_json)" "$tags_json")" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$(meta_load)" "$warp_json")" || return 1
   warp_apply_meta_json_state "$meta_json" || return 1
-  ok "已删除指定 WARP 分流。"
-  pause
+  ui_flash_ok "已删除指定 WARP 分流。"
 }
 
 warp_print_header() {
   print_rect_title "WARP 分流管理"
-  echo -e "${C}说明：${NC}让指定网站（如 ChatGPT、Netflix）改走 Cloudflare IP，其他流量不受影响"
-  echo -e "${D}      依赖 fscarmen WARP 脚本的 WireProxy 方案${NC}"
-  echo -e "${D}      详情：${WARP_SCRIPT_DOC_URL}${NC}"
+  echo -e "  ${C}说明：${NC}让指定网站（如 ChatGPT、Netflix）改走 Cloudflare IP，其他流量不受影响。"
+  echo -e "  ${D}      使用 sing-box 原生内置 WireGuard 出站，无需安装第三方脚本。${NC}"
   warp_hr
 }
 
 warp_print_status() {
-  if warp_wireproxy_ready; then
-    echo "WireProxy SOCKS：已就绪"
+  if warp_native_ready; then
+    local ep_host ep_port
+    ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
+    ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
+    echo -e "  ${D}WARP 状态：${NC}${G}● 内置原生 WARP 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    if warp_wireproxy_ready; then
+      echo -e "  ${Y}! 提示：已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
+    fi
+  elif warp_wireproxy_ready; then
+    echo -e "  ${D}WARP 状态：${NC}${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display)) — 可按 9 一键切换为内置 WARP${NC}"
   else
-    echo "WireProxy SOCKS：未就绪"
+    echo -e "  ${D}WARP 状态：${NC}${D}○ 未启用（选择下方网站将自动注册，或按 9 手动启用）${NC}"
   fi
-  echo "本地 SOCKS：$(warp_wireproxy_display)"
-  echo
+  echo ""
   split_rule_overview_lines
   warp_hr
-}
-
-warp_print_install_hint() {
-  echo "请先安装 WireProxy 方案："
-  echo
-  echo "wget -N $WARP_SCRIPT_RAW_URL"
-  echo "bash menu.sh w"
-  echo
-  echo "安装完成后重新进入本菜单即可。"
-  echo
 }
 
 warp_manager_menu() {
@@ -8434,39 +8861,65 @@ warp_manager_menu() {
     warp_print_header
     warp_print_status
     count="$(warp_rules_count)"
-    if ! warp_wireproxy_ready; then
-      warp_print_install_hint
-      if [ "$count" -gt 0 ]; then
-        echo -e "  ${C}8.${NC} 删除分流"
-      fi
-      echo -e "  ${R}0.${NC} 返回上一级"
-      read -r -p "请选择操作: " act
-      case "${act:-}" in
-        0|q|Q|"") return 0 ;;
-        8) [ "$count" -gt 0 ] && warp_rules_delete_menu || { warn "无效输入：$act"; sleep 1; } ;;
-        *) warn "无效输入：$act"; sleep 1 ;;
-      esac
-      continue
-    fi
 
-    echo -e "  ${C}1.${NC} AI 服务"
+    echo -e "  ${C}1.${NC} AI 服务 ${D}(ChatGPT / Claude / Gemini)${NC}"
     echo -e "  ${C}2.${NC} Google"
     echo -e "  ${C}3.${NC} Netflix"
     echo -e "  ${C}4.${NC} Disney+"
     echo -e "  ${C}5.${NC} YouTube"
     echo -e "  ${C}6.${NC} TikTok"
     echo -e "  ${C}7.${NC} 自定义网站规则"
-    echo -e "  ${C}8.${NC} 删除分流"
-    echo -e "  ${R}0.${NC} 返回上一级"
-    echo
-    echo "1-6支持用+连接，例如：1+3+6"
-    read -r -p "请选择操作: " act
-    case "${act:-}" in
+    if [ "$count" -gt 0 ]; then
+      echo -e "  ${R}8.${NC} 删除分流规则"
+    fi
+    if warp_native_ready; then
+      echo -e "  ${C}9.${NC} 修改 WARP Endpoint / 重新注册凭证"
+    else
+      echo -e "  ${G}9.${NC} 一键启用内置 WARP（自动向 Cloudflare 注册免费凭证）"
+    fi
+    echo -e "  ${D}0. 返回主菜单${NC}"
+    ui_hr
+    echo -e "  ${D}提示：1-6 支持多选（支持 +、逗号或空格，如 1+3 或 1 3）${NC}"
+    read -r -p "请选择操作（回车返回）: " act
+    act="$(trim_ws "${act:-}")"
+    case "$act" in
       0|q|Q|"") return 0 ;;
       7) warp_custom_rule_menu || true ;;
-      8) warp_rules_delete_menu || true ;;
-      *+*|[1-6]) warp_add_preset_rules "$act" || true ;;
-      *) warn "无效输入：$act"; sleep 1 ;;
+      8) [ "$count" -gt 0 ] && warp_rules_delete_menu || { warn "当前没有可删除的分流规则。"; sleep 1; } ;;
+      9)
+        if warp_native_ready; then
+          echo ""
+          echo -e "  ${C}1.${NC} 自定义 Endpoint 地址（优选 IP:端口）"
+          echo -e "  ${C}2.${NC} 重新注册新的免费 WARP 凭证"
+          echo -e "  ${D}0. 返回${NC}"
+          local w_sub
+          read -r -p "请选择（回车返回）: " w_sub
+          case "$(trim_ws "${w_sub:-}")" in
+            1) warp_set_custom_endpoint_menu || true ;;
+            2)
+              if warp_enable_native_account; then
+                ui_flash_ok "已重新注册内置 WARP 凭证。"
+              else
+                pause
+              fi
+              ;;
+          esac
+        else
+          if warp_enable_native_account; then
+            ui_flash_ok "内置 WARP 已启用，现在可直接选择要分流的网站。"
+          else
+            pause
+          fi
+        fi
+        ;;
+      *)
+        if [[ "$act" =~ ^[1-6]([+,\ ]+[1-6])*$ ]]; then
+          warp_add_preset_rules "$act" || true
+        else
+          warn "无效输入：$act"
+          sleep 1
+        fi
+        ;;
     esac
   done
 }
@@ -8593,90 +9046,40 @@ hy2_export_hop_range() {
   hy2_hop_range_from_meta "$meta_json" "$tag"
 }
 
-# ---------- 公网 IP 获取（并行竞速 + 缓存） ----------
+# ---------- 终端二维码 ----------
 
-get_public_ip_fast() {
-  # 尝试从 meta.json 缓存读取
-  if [ -s "$META_FILE" ]; then
-    local cached_ip
-    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
-    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ]; then
-      _CACHED_PUBLIC_IP="$cached_ip"
-      echo "$cached_ip"
-      return 0
+print_terminal_qr() {
+  local uri="${1:-}"
+  [ -n "$uri" ] || return 1
+  if ! has_cmd qrencode; then
+    if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "${PKG_MANAGER:-unknown}" != "unknown" ]; then
+      local _PKG_INSTALL_QUIET=1
+      run_with_spinner "正在安装二维码工具 (qrencode)..." install_pkg qrencode >/dev/null 2>&1 || true
     fi
   fi
-
-  # 并行竞速获取 IP（多源同时请求，首个返回即用）
-  local ip_tmp
-  ip_tmp="$(mktemp /tmp/sb-ip-race.XXXXXX)" || return 1
-
-  (curl -s4 --max-time 2 --connect-timeout 1 ifconfig.me 2>/dev/null || true) > "$ip_tmp" &
-  local pid1=$!
-  (curl -s4 --max-time 2 --connect-timeout 1 api.ipify.org 2>/dev/null || true) >> "$ip_tmp" &
-  local pid2=$!
-  (curl -s4 --max-time 2 --connect-timeout 1 icanhazip.com 2>/dev/null | tr -d '\n' || true) >> "$ip_tmp" &
-  local pid3=$!
-
-  # 等待任意一个完成（最多等 3 秒）
-  local waited=0
-  while [ $waited -lt 30 ]; do
-    if [ -s "$ip_tmp" ]; then
-      kill $pid1 $pid2 $pid3 2>/dev/null || true
-      wait $pid1 $pid2 $pid3 2>/dev/null || true
-      break
-    fi
-    sleep 0.1
-    waited=$((waited + 1))
-  done
-
-  local ip
-  ip="$(head -n1 "$ip_tmp" 2>/dev/null | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n1 || true)"
-  rm -f "$ip_tmp" 2>/dev/null || true
-
-  if [ -z "$ip" ]; then
-    # 兜底：串行尝试
-    ip="$(curl -s4 --max-time 3 ifconfig.me 2>/dev/null || true)"
+  if has_cmd qrencode; then
+    qrencode -t ANSIUTF8 -m 1 "$uri" 2>/dev/null || qrencode -t UTF8 -m 1 "$uri" 2>/dev/null
+    return $?
   fi
-
-  if [ -n "$ip" ]; then
-    _CACHED_PUBLIC_IP="$ip"
-    # 写入缓存
-    local meta_json
-    meta_json="$(meta_load 2>/dev/null || echo '{}')"
-    meta_json="$(echo "$meta_json" | jq --arg ip "$ip" '.public_ip = $ip')"
-    meta_save "$meta_json" 2>/dev/null || true
-    echo "$ip"
-  else
-    echo "IP"
-  fi
+  warn "未安装 qrencode，无法显示二维码（可手动安装：apt/apk install qrencode）。"
+  return 1
 }
 
-get_public_ip() {
-  if [ -n "${_CACHED_PUBLIC_IP:-}" ]; then
-    echo "$_CACHED_PUBLIC_IP"
-    return 0
-  fi
-  get_public_ip_fast
+build_socks_pairing_uri() {
+  local server="$1" port="$2" username="$3" password="$4"
+  local host_fmt
+  host_fmt="$(format_host_for_uri "$server")"
+  printf 'socks5://%s:%s@%s:%s' "$username" "$password" "$host_fmt" "$port"
 }
 
 # ---------- 导出上下文收集 ----------
 
 export_collect_context() {
-  local json="$1"
+  local json="$1" force_ip="${2:-0}"
   local ip ws_domain vm_domain inventory
 
-  # 使用快速 IP 获取（并行竞速 + 缓存）
-  if [ -z "${_CACHED_PUBLIC_IP:-}" ]; then
-    if [ -t 1 ] && [ -t 2 ]; then
-      run_with_spinner "正在获取服务器公网 IP..." get_public_ip_fast >/dev/null
-      ip="${_CACHED_PUBLIC_IP:-IP}"
-    else
-      ip="$(get_public_ip_fast)"
-    fi
-  else
-    ip="$_CACHED_PUBLIC_IP"
-  fi
+  ensure_public_ip_cached "$force_ip"
+  ip="${_CACHED_PUBLIC_IP:-IP}"
 
   ws_domain="example.com"
   vm_domain="example.com"
@@ -8684,14 +9087,114 @@ export_collect_context() {
 
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vless-ws" {found=1} END{exit !found}'; then
     read -r -p "请输入 vless-ws 域名（默认: example.com）: " ws_domain
+    ws_domain="$(trim_ws "${ws_domain:-}")"
     ws_domain="${ws_domain:-example.com}"
   fi
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vmess-ws" {found=1} END{exit !found}'; then
     read -r -p "请输入 vmess-ws 域名（默认: example.com）: " vm_domain
+    vm_domain="$(trim_ws "${vm_domain:-}")"
     vm_domain="${vm_domain:-example.com}"
   fi
 
   jq -n --arg ip "$ip" --arg wsd "$ws_domain" --arg vmd "$vm_domain" '{ip:$ip,ws_domain:$wsd,vm_domain:$vmd}'
+}
+
+# 渲染单个节点卡片（供刚安装完节点时立即输出：通用链接 + Clash + QX + 二维码）
+export_single_node_after_install() {
+  local json="$1" entry_key="$2" meta_json="${3:-}"
+  [ -n "$meta_json" ] || meta_json="$(meta_load 2>/dev/null || echo '{}')"
+  ensure_public_ip_cached 0
+  local ip="${_CACHED_PUBLIC_IP:-IP}"
+  local host_fmt
+  host_fmt="$(format_host_for_uri "$ip")"
+  local row tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow
+  row="$(printf '%s\n' "$json" | jq -r --arg ek "$entry_key" "${JQ_SHARED}"'
+    .inbounds[]? | select((.tag // "") == $ek)
+    | . as $in | ($in | detect_protocol) as $proto
+    | ($in.users // [])[0]? // {}
+    | [
+        ($in.tag // ""), $proto, (($in.listen_port // 0) | tostring),
+        ($in.tls.server_name // "www.icloud.com"), ($in.transport.path // "/"),
+        ($in.tls.reality.short_id[0] // ""), ($in.method // "2022-blake3-aes-128-gcm"),
+        ($in.password // ""), ($in.obfs.type // ""), ($in.obfs.password // ""),
+        (.name // .username // ""), (.uuid // ""), (.password // ""), (.flow // "xtls-rprx-vision")
+      ] | join("\u0001")
+  ' | head -n1)"
+  [ -n "$row" ] || return 0
+  IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow <<< "$row"
+
+  local v2rayn_link="" clash_line="" qx_line="" pw_out="" hop_range="" reality_public_key=""
+  case "$proto" in
+    anytls)
+      v2rayn_link="$(build_v2rayn_anytls_link "$host_fmt" "$port" "$pass" "$sni" "$name")"
+      clash_line="- {name: ${name}, type: anytls, server: $ip, port: $port, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
+      qx_line="anytls=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, udp-relay=true, tag=${name}"
+      ;;
+    hysteria2)
+      hop_range="$(hy2_export_hop_range "$tag" "$meta_json")"
+      if [ -n "$hop_range" ]; then
+        v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$hop_range" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$name")"
+      else
+        v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$name")"
+      fi
+      clash_line="- {name: ${name}, type: hysteria2, server: $ip, port: $port, password: $pass, sni: $sni, skip-cert-verify: true"
+      [ -n "$obfs_type" ] && clash_line="${clash_line}, obfs: ${obfs_type}, obfs-password: ${obfs_pass}"
+      [ -n "$hop_range" ] && clash_line="${clash_line}, ports: \"${hop_range}\", hop-interval: 30"
+      clash_line="${clash_line}}"
+      qx_line="hysteria2=${ip}:${port}, password=${pass}, tls-host=${sni}, tls-verification=false, udp-relay=true"
+      [ -n "$hop_range" ] && qx_line="${qx_line}, port-hopping=${hop_range}, port-hopping-interval=30"
+      [ "$obfs_type" = "gecko" ] && qx_line="${qx_line}, gecko-password=${obfs_pass}"
+      [ "$obfs_type" = "salamander" ] && qx_line="${qx_line}, salamander-password=${obfs_pass}"
+      qx_line="${qx_line}, tag=${name}"
+      ;;
+    vless-reality)
+      reality_public_key="$(printf '%s\n' "$meta_json" | jq -r --arg t "$tag" '.[$t].public_key // ""')"
+      [ -n "$reality_public_key" ] || reality_public_key="PUBLIC_KEY_MISSING"
+      v2rayn_link="$(build_v2rayn_vless_reality_link "$host_fmt" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$name")"
+      clash_line="- {name: ${name}, type: vless, server: $ip, port: $port, uuid: $uuid, network: tcp, udp: true, tls: true, flow: ${flow}, servername: $sni, reality-opts: {public-key: $reality_public_key, short-id: '$sid'}, client-fingerprint: chrome}"
+      qx_line="vless=$ip:$port, method=none, password=$uuid, obfs=over-tls, obfs-host=$sni, reality-base64-pubkey=$reality_public_key, reality-hex-shortid=$sid, vless-flow=${flow}, udp-relay=true, tag=${name}"
+      ;;
+    shadowsocks)
+      if [ -n "$server_p" ]; then pw_out="${server_p}:${pass}"; else pw_out="$pass"; fi
+      v2rayn_link="$(build_v2rayn_ss_link "$host_fmt" "$port" "$method" "$pw_out" "$name")"
+      clash_line="- {name: \"${name}\", type: ss, server: $ip, port: ${port}, cipher: ${method}, password: \"${pw_out}\", udp: true}"
+      qx_line="shadowsocks=$ip:${port}, method=${method}, password=${pw_out}, udp-relay=true, tag=${name}"
+      ;;
+    tuic)
+      v2rayn_link="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$name")"
+      clash_line="- {name: ${name}, type: tuic, server: $ip, port: $port, uuid: $uuid, password: $pass, alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: $sni}"
+      ;;
+    trojan)
+      v2rayn_link="$(build_v2rayn_trojan_link "$host_fmt" "$port" "$pass" "$sni" "$name")"
+      clash_line="- {name: \"${name}\", type: trojan, server: $ip, port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
+      qx_line="trojan=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, fast-open=false, udp-relay=true, tag=${name}"
+      ;;
+    socks)
+      v2rayn_link="$(build_socks_pairing_uri "$ip" "$port" "$name" "$pass")"
+      echo -e "\n${C}▸ ${name}${NC} ${D}（落地机中转对接串，直接复制粘贴到中转机）${NC}"
+      echo -e "  ${G}${v2rayn_link}${NC}"
+      return 0
+      ;;
+    vmess-ws)
+      v2rayn_link="$(build_v2rayn_vmess_ws_link "$ip" "$uuid" "example.com" "${path}?ed=2048" "$name")"
+      clash_line="- {name: ${name}, type: vmess, server: $ip, port: 443, uuid: ${uuid}, alterId: 0, cipher: auto, udp: true, tls: true, network: ws, servername: example.com, ws-opts: {path: \"${path}\", headers: {Host: example.com}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
+      qx_line="vmess=$ip:443, method=chacha20-poly1305, password=${uuid}, obfs=wss, obfs-host=example.com, obfs-uri=${path}?ed=2048, fast-open=false, udp-relay=true, tag=${name}"
+      ;;
+    vless-ws)
+      v2rayn_link="$(build_v2rayn_vless_ws_link "$ip" "$uuid" "example.com" "${path}?ed=2048" "$name")"
+      clash_line="- {name: ${name}, type: vless, server: $ip, port: 443, uuid: ${uuid}, udp: true, tls: true, network: ws, servername: example.com, ws-opts: {path: \"${path}\", headers: {Host: example.com}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
+      qx_line="vless=$ip:443,method=none,password=${uuid},obfs=wss,obfs-host=example.com,obfs-uri=${path}?ed=2048,fast-open=false,udp-relay=true,tag=${name}"
+      ;;
+  esac
+
+  echo -e "\n${C}▸ ${name}${NC}"
+  [ -n "$v2rayn_link" ] && echo -e "  ${D}通用${NC}  ${v2rayn_link}"
+  [ -n "$clash_line" ]  && echo -e "  ${D}Clash${NC} ${clash_line}"
+  [ -n "$qx_line" ]     && echo -e "  ${D}QX${NC}    ${qx_line}"
+  if [ -n "$v2rayn_link" ] && [ -t 1 ]; then
+    echo ""
+    print_terminal_qr "$v2rayn_link" || true
+  fi
 }
 
 # ---------- 主导出函数 ----------
@@ -8746,15 +9249,24 @@ export_configs() {
   )
   relay_users_nl="$(relay_list_table "$json" | awk -F '\x01' 'NF >= 2 {print $2}' | awk 'NF' | sort -u)"
 
-  local direct_tmp relay_tmp user_dir
+  local direct_tmp relay_tmp user_dir qr_idx_file
   direct_tmp="$(mktemp)"
   relay_tmp="$(mktemp)"
   user_dir="$(mktemp -d)"
+  qr_idx_file="$(mktemp)"
   _export_cleanup() {
     rm -rf "$user_dir" >/dev/null 2>&1 || true
-    rm -f "$direct_tmp" "$relay_tmp" >/dev/null 2>&1 || true
+    rm -f "$direct_tmp" "$relay_tmp" "$qr_idx_file" >/dev/null 2>&1 || true
   }
   trap '_export_cleanup; trap - RETURN' RETURN
+
+  local qr_seq=0 host_fmt
+  host_fmt="$(format_host_for_uri "$ip")"
+  _register_qr_entry() {
+    local label="$1" uri="$2"
+    qr_seq=$((qr_seq + 1))
+    printf '%s\x01%s\x01%s\n' "$qr_seq" "$label" "$uri" >> "$qr_idx_file"
+  }
 
   # 单次 jq 展开全部 inbound × user，减少高频子进程 fork
   while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do
@@ -8784,20 +9296,22 @@ export_configs() {
         [ -z "$uuid" ] && continue
         reality_public_key="$(printf '%s\n' "$meta_json" | jq -r --arg t "$tag" '.[$t].public_key // ""')"
         [ -n "$reality_public_key" ] || reality_public_key="PUBLIC_KEY_MISSING"
-        v2rayn_link="$(build_v2rayn_vless_reality_link "$ip" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$out_name")"
+        v2rayn_link="$(build_v2rayn_vless_reality_link "$host_fmt" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: vless, server: $ip, port: $port, uuid: $uuid, network: tcp, udp: true, tls: true, flow: ${flow}, servername: $sni, reality-opts: {public-key: $reality_public_key, short-id: '$sid'}, client-fingerprint: chrome}"
           echo -e "  ${D}QX${NC}    vless=$ip:$port, method=none, password=$uuid, obfs=over-tls, obfs-host=$sni, reality-base64-pubkey=$reality_public_key, reality-hex-shortid=$sid, vless-flow=${flow}, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
         ;;
       anytls)
         [ -z "$pass" ] && continue
-        v2rayn_link="$(build_v2rayn_anytls_link "$ip" "$port" "$pass" "$sni" "$out_name")"
+        v2rayn_link="$(build_v2rayn_anytls_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: anytls, server: $ip, port: $port, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
           echo -e "  ${D}QX${NC}    anytls=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
@@ -8805,20 +9319,22 @@ export_configs() {
       shadowsocks)
         [ -z "$pass" ] && continue
         if [ -n "$server_p" ]; then pw_out="${server_p}:${pass}"; else pw_out="$pass"; fi
-        v2rayn_link="$(build_v2rayn_ss_link "$ip" "$port" "$method" "$pw_out" "$out_name")"
+        v2rayn_link="$(build_v2rayn_ss_link "$host_fmt" "$port" "$method" "$pw_out" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: \"${out_name}\", type: ss, server: $ip, port: ${port}, cipher: ${method}, password: \"${pw_out}\", udp: true}"
           echo -e "  ${D}QX${NC}    shadowsocks=$ip:${port}, method=${method}, password=${pw_out}, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
         ;;
       trojan)
         [ -z "$pass" ] && continue
-        v2rayn_link="$(build_v2rayn_trojan_link "$ip" "$port" "$pass" "$sni" "$out_name")"
+        v2rayn_link="$(build_v2rayn_trojan_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: \"${out_name}\", type: trojan, server: $ip, port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
           echo -e "  ${D}QX${NC}    trojan=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, fast-open=false, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
@@ -8826,9 +9342,10 @@ export_configs() {
       vmess-ws)
         [ -z "$uuid" ] && continue
         v2rayn_link="$(build_v2rayn_vmess_ws_link "$ip" "$uuid" "$vm_domain" "${path}?ed=2048" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: vmess, server: $ip, port: 443, uuid: ${uuid}, alterId: 0, cipher: auto, udp: true, tls: true, network: ws, servername: ${vm_domain}, ws-opts: {path: \"${path}\", headers: {Host: ${vm_domain}}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
           echo -e "  ${D}QX${NC}    vmess=$ip:443, method=chacha20-poly1305, password=${uuid}, obfs=wss, obfs-host=${vm_domain}, obfs-uri=${path}?ed=2048, fast-open=false, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
@@ -8836,9 +9353,10 @@ export_configs() {
       vless-ws)
         [ -z "$uuid" ] && continue
         v2rayn_link="$(build_v2rayn_vless_ws_link "$ip" "$uuid" "$ws_domain" "${path}?ed=2048" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: vless, server: $ip, port: 443, uuid: ${uuid}, udp: true, tls: true, network: ws, servername: ${ws_domain}, ws-opts: {path: \"${path}\", headers: {Host: ${ws_domain}}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
           echo -e "  ${D}QX${NC}    vless=$ip:443,method=none,password=${uuid},obfs=wss,obfs-host=${ws_domain},obfs-uri=${path}?ed=2048,fast-open=false,udp-relay=true,tag=${out_name}"
         } >> "$target_file"
@@ -8847,13 +9365,14 @@ export_configs() {
         [ -z "$pass" ] && continue
         hop_range="$(hy2_export_hop_range "$tag" "$meta_json")"
         if [ -n "$hop_range" ]; then
-          v2rayn_link="$(build_v2rayn_hysteria2_link "$ip" "$hop_range" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
+          v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$hop_range" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
         else
-          v2rayn_link="$(build_v2rayn_hysteria2_link "$ip" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
+          v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
         fi
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           clash_line="  ${D}Clash${NC} - {name: ${out_name}, type: hysteria2, server: $ip, port: $port, password: $pass, sni: $sni, skip-cert-verify: true"
           if [ -n "$obfs_type" ]; then
             clash_line="${clash_line}, obfs: ${obfs_type}, obfs-password: ${obfs_pass}"
@@ -8879,19 +9398,21 @@ export_configs() {
       tuic)
         [ -z "$uuid" ] && continue
         [ -z "$pass" ] && continue
-        v2rayn_link="$(build_v2rayn_tuic_link "$ip" "$port" "$uuid" "$pass" "$sni" "$out_name")"
+        v2rayn_link="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: tuic, server: $ip, port: $port, uuid: $uuid, password: $pass, alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: $sni}"
         } >> "$target_file"
         ;;
       socks)
         [ -z "$name" ] && continue
         [ -z "$pass" ] && continue
+        v2rayn_link="$(build_socks_pairing_uri "$ip" "$port" "$name" "$pass")"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}参数${NC}  server=${ip}  port=${port}  username=${name}  password=${pass}"
+          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串）${NC}"
+          echo -e "  ${D}对接串${NC} ${v2rayn_link}"
         } >> "$target_file"
         ;;
     esac
@@ -8958,7 +9479,41 @@ export_configs() {
   fi
 
   echo ""
-  pause
+  # 交互模式提供二维码查看与刷新公网 IP
+  if [ -t 0 ] && [ -t 1 ]; then
+    local qr_act qr_line qr_id qr_label qr_uri
+    while true; do
+      ui_hr
+      if [ "$qr_seq" -gt 0 ]; then
+        read -r -p "输入编号 [1-${qr_seq}] 查看二维码（r 刷新公网 IP，回车返回）: " qr_act || break
+      else
+        read -r -p "输入 r 刷新公网 IP，回车返回: " qr_act || break
+      fi
+      qr_act="$(trim_ws "${qr_act:-}")"
+      case "$qr_act" in
+        ""|0|q|Q) break ;;
+        r|R)
+          _CACHED_PUBLIC_IP=""
+          ensure_public_ip_cached 1
+          export_configs "$filter_user"
+          return 0
+          ;;
+        *)
+          if [[ "$qr_act" =~ ^[0-9]+$ ]] && [ "$qr_act" -ge 1 ] && [ "$qr_act" -le "$qr_seq" ]; then
+            qr_line="$(awk -F '\x01' -v id="$qr_act" '$1 == id {print; exit}' "$qr_idx_file")"
+            IFS=$'\x01' read -r qr_id qr_label qr_uri <<< "$qr_line"
+            echo -e "\n${C}▸ ${qr_label}${NC}"
+            print_terminal_qr "$qr_uri" || true
+            echo ""
+          else
+            warn "无效编号：$qr_act"
+          fi
+          ;;
+      esac
+    done
+  else
+    pause
+  fi
 }
 
 # >>>>>>>>> END MODULE: 70_export.sh <<<<<<<<<<<
@@ -9717,77 +10272,114 @@ install_candidate_singbox() {
 
 # ---------- 轻量自动校时（仅在安装 SS2022/VMess 时调用） ----------
 
+# 将 RFC 2822 HTTP Date（如 "Mon, 30 Nov 2026 09:10:11 GMT"）转成 "YYYY-MM-DD HH:MM:SS" 和 UTC epoch
+# 兼容 GNU coreutils、Alpine BusyBox 和 macOS，不依赖 GNU date -d 解析英文月份
+_http_date_to_ymd_and_epoch() {
+  local raw="$1"
+  awk -v d="$raw" '
+    function leap(y) { return (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) }
+    BEGIN {
+      split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", mn, " ")
+      for (i = 1; i <= 12; i++) mon[mn[i]] = i
+      # 去掉星期前缀 "Mon, "
+      sub(/^[A-Za-z]+,[[:space:]]*/, "", d)
+      n = split(d, p, /[[:space:]]+/)
+      if (n < 4) exit 1
+      day = p[1] + 0
+      m = mon[p[2]]
+      y = p[3] + 0
+      split(p[4], t, ":")
+      hh = t[1] + 0; mm = t[2] + 0; ss = t[3] + 0
+      if (!m || y < 1970 || day < 1 || day > 31) exit 1
+      # 计算自 1970-01-01 00:00:00 UTC 起的秒数
+      days = 0
+      for (yy = 1970; yy < y; yy++) days += leap(yy) ? 366 : 365
+      split("31 28 31 30 31 30 31 31 30 31 30 31", dm, " ")
+      if (leap(y)) dm[2] = 29
+      for (mi = 1; mi < m; mi++) days += dm[mi]
+      days += (day - 1)
+      epoch = days * 86400 + hh * 3600 + mm * 60 + ss
+      printf "%04d-%02d-%02d %02d:%02d:%02d\t%d\n", y, m, day, hh, mm, ss, epoch
+    }
+  '
+}
+
 ensure_system_time_accurate_lightweight() {
   local proto_name="${1:-}"
+  local http_date parsed ymd_utc http_epoch sys_epoch drift
 
-  # 步骤 1：通过 HTTP 头获取标准时间并计算误差
-  local http_date sys_time http_epoch sys_epoch drift
-  http_date="$(curl -sI --max-time 3 --connect-timeout 2 https://www.cloudflare.com 2>/dev/null | awk -F': ' 'tolower($1) == "date" {print $2; exit}' | tr -d '\r')"
+  http_date="$(curl -sI --max-time 3 --connect-timeout 2 https://www.cloudflare.com 2>/dev/null \
+    | awk -F': ' 'tolower($1) == "date" {print $2; exit}' | tr -d '\r')"
+  if [ -z "$http_date" ]; then
+    http_date="$(curl -sI --max-time 3 --connect-timeout 2 https://www.google.com 2>/dev/null \
+      | awk -F': ' 'tolower($1) == "date" {print $2; exit}' | tr -d '\r')"
+  fi
 
   if [ -z "$http_date" ]; then
-    warn "无法获取网络时间，跳过时间校准（${proto_name} 对时间敏感，连接可能受影响）"
+    warn "无法获取网络时间，跳过时间校准（${proto_name} 对时间敏感，请确保系统时间准确）"
     return 0
   fi
 
-  sys_time="$(date -u '+%a, %d %b %Y %H:%M:%S GMT' 2>/dev/null || true)"
-  if [ -z "$sys_time" ]; then
+  parsed="$(_http_date_to_ymd_and_epoch "$http_date" 2>/dev/null || true)"
+  if [ -z "$parsed" ]; then
     return 0
   fi
-
-  # 转换为 epoch 秒数进行比较
-  http_epoch="$(date -d "$http_date" +%s 2>/dev/null || date -j -f '%a, %d %b %Y %H:%M:%S %Z' "$http_date" +%s 2>/dev/null || echo 0)"
-  sys_epoch="$(date +%s)"
-
-  if [ "$http_epoch" -eq 0 ] || [ "$sys_epoch" -eq 0 ]; then
+  ymd_utc="${parsed%%$'\t'*}"
+  http_epoch="${parsed#*$'\t'}"
+  sys_epoch="$(date +%s 2>/dev/null || echo 0)"
+  if ! [[ "$http_epoch" =~ ^[0-9]+$ ]] || ! [[ "$sys_epoch" =~ ^[0-9]+$ ]] || [ "$http_epoch" -eq 0 ] || [ "$sys_epoch" -eq 0 ]; then
     return 0
   fi
 
   drift=$((sys_epoch - http_epoch))
   [ "$drift" -lt 0 ] && drift=$((-drift))
 
-  # 步骤 2：误差 < 15 秒，静默通过
+  # 误差 < 15 秒，静默通过
   if [ "$drift" -lt 15 ]; then
     return 0
   fi
 
-  say "检测到系统时间偏差 ${drift} 秒，正在自动校准..."
-
-  # 步骤 3：按优先级尝试校时
+  say "检测到系统时间偏差 ${drift} 秒，正在为 ${proto_name} 自动校准..."
   local adjusted=0
 
-  # 尝试 1：chronyc（如果已安装）
+  # 1. chronyc（如果已安装）
   if has_cmd chronyc && chronyc tracking >/dev/null 2>&1; then
-    if chronyc -a makestep >/dev/null 2>&1; then
+    if run_with_timeout 5 chronyc -a makestep >/dev/null 2>&1; then
       adjusted=1
-      ok "时间已通过 chrony 校准"
+      ok "系统时间已通过 chrony 校准。"
     fi
   fi
 
-  # 尝试 2：timedatectl（systemd 系统）
+  # 2. systemd timedatectl
   if [ "$adjusted" -eq 0 ] && has_cmd timedatectl; then
     if timedatectl set-ntp true >/dev/null 2>&1; then
       sleep 2
-      adjusted=1
-      ok "时间已通过 systemd-timesyncd 校准"
+      sys_epoch="$(date +%s 2>/dev/null || echo 0)"
+      local new_drift=$((sys_epoch - http_epoch))
+      [ "$new_drift" -lt 0 ] && new_drift=$((-new_drift))
+      if [ "$new_drift" -lt 15 ]; then
+        adjusted=1
+        ok "系统时间已通过 NTP 校准。"
+      fi
     fi
   fi
 
-  # 尝试 3：busybox ntpd（Alpine 等嵌入式系统）
-  if [ "$adjusted" -eq 0 ] && has_cmd ntpd && ntpd --help 2>&1 | grep -q busybox; then
-    if timeout 10 ntpd -n -q -p pool.ntp.org >/dev/null 2>&1; then
+  # 3. busybox ntpd（Alpine 原生支持）
+  if [ "$adjusted" -eq 0 ] && has_cmd ntpd; then
+    if run_with_timeout 8 ntpd -n -q -p pool.ntp.org >/dev/null 2>&1; then
       adjusted=1
-      ok "时间已通过 ntpd 校准"
+      ok "系统时间已通过 ntpd 校准。"
     fi
   fi
 
-  # 尝试 4：直接设置时间（终极兜底）
+  # 4. 终极兜底：使用通用 YYYY-MM-DD HH:MM:SS UTC 格式直接设置（GNU date 与 BusyBox date 均支持）
   if [ "$adjusted" -eq 0 ]; then
-    if date -s "$http_date" >/dev/null 2>&1; then
+    if date -u -s "$ymd_utc" >/dev/null 2>&1; then
       adjusted=1
-      ok "时间已直接设置为标准时间"
+      ok "系统时间已校准为标准 UTC 时间（${ymd_utc}）。"
     else
-      warn "当前环境无权修改系统时间（误差 ${drift} 秒）"
-      warn "LXC/OpenVZ 容器请在宿主机校准时间，否则 ${proto_name} 可能连接失败"
+      warn "当前环境无权修改系统时间（偏差 ${drift} 秒）。"
+      warn "若为 LXC/OpenVZ 容器请在宿主机校准时间，否则 ${proto_name} 可能无法连接。"
     fi
   fi
 
@@ -10136,17 +10728,89 @@ prompt_ss2022_password_or_return() {
 #   _INSTALL_PORT        install_pick_port 选出的端口
 #   _INSTALL_ENTRY_KEY   install_pick_port 算出的节点 key
 
-# 选端口并做冲突检查：成功设置 _INSTALL_PORT/_INSTALL_ENTRY_KEY，返回 0；
-# 用户中途返回返回 1。调用方用 || { warn ...; pause; return 0; } 处理。
+# 检测某端口是否被系统其他进程占用，若被占返回占用进程名
+system_port_owner() {
+  local port="$1" layer="${2:-tcp}"
+  has_cmd ss || return 1
+  local flag="-nlpt"
+  [ "$layer" = "udp" ] && flag="-nlpu"
+  local line proc
+  line="$(ss "$flag" 2>/dev/null | awk -v p=":${port}" '$4 ~ (p "$") {print; exit}')"
+  [ -n "$line" ] || return 1
+  proc="$(printf '%s' "$line" | sed -nE 's/.*users:\(\("([^"]+)".*/\1/p')"
+  echo "${proc:-其他进程}"
+}
+
+# 判断某端口是否对指定协议完全空闲（既不在 sing-box 配置中冲突，也没被外部进程占用）
+port_is_free_for_protocol() {
+  local json="$1" proto="$2" port="$3" exclude_tag="${4:-}"
+  if port_conflict_for_protocol "$json" "$proto" "$port" "$exclude_tag"; then
+    return 1
+  fi
+  local layer t owner
+  layer="$(protocol_transport_layer "$proto")"
+  for t in $layer; do
+    owner="$(system_port_owner "$port" "$t" 2>/dev/null || true)"
+    if [ -n "$owner" ] && [ "$owner" != "sing-box" ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# 自动挑选可用端口：优先默认端口，被占用则在 10000-50000 之间随机挑空闲端口
+auto_pick_free_port() {
+  local json="$1" proto="$2" preferred="$3"
+  local entry_key candidate tries=0
+  entry_key="$(entry_key_from_parts "$proto" "$preferred")" || return 1
+  if port_is_free_for_protocol "$json" "$proto" "$preferred" "$entry_key"; then
+    echo "$preferred"
+    return 0
+  fi
+  while [ "$tries" -lt 40 ]; do
+    candidate=$(( 10000 + (RANDOM * 32768 + RANDOM) % 40000 ))
+    entry_key="$(entry_key_from_parts "$proto" "$candidate")" || return 1
+    if port_is_free_for_protocol "$json" "$proto" "$candidate" "$entry_key"; then
+      echo "$candidate"
+      return 0
+    fi
+    tries=$((tries + 1))
+  done
+  echo "$preferred"
+}
+
+# 选端口并做冲突检查（含外部进程占用诊断与自动推荐端口）：
+# 成功设置 _INSTALL_PORT/_INSTALL_ENTRY_KEY，返回 0；用户中途返回返回 1。
 install_pick_port() {
   local proto="$1" prompt="$2" default="$3" conflict_desc="${4:-已被占用}"
-  local port entry_key
-  ask_port_or_return "$prompt" "$default" port || return 1
-  entry_key="$(entry_key_from_parts "$proto" "$port")" || return 1
-  while port_conflict_for_protocol "$_INSTALL_JSON" "$proto" "$port" "$entry_key"; do
-    warn "端口 ${port} ${conflict_desc}，请更换。"
-    ask_port_or_return "$prompt" "$default" port || return 1
+  local port entry_key suggested owner layer t cur_prompt="$prompt" cur_default="$default"
+  while true; do
+    ask_port_or_return "$cur_prompt" "$cur_default" port || return 1
     entry_key="$(entry_key_from_parts "$proto" "$port")" || return 1
+    if port_conflict_for_protocol "$_INSTALL_JSON" "$proto" "$port" "$entry_key"; then
+      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port")"
+      warn "端口 ${port} ${conflict_desc}，已为你推荐空闲端口 ${suggested}。"
+      cur_default="$suggested"
+      cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      continue
+    fi
+    owner=""
+    layer="$(protocol_transport_layer "$proto")"
+    for t in $layer; do
+      owner="$(system_port_owner "$port" "$t" 2>/dev/null || true)"
+      if [ -n "$owner" ] && [ "$owner" != "sing-box" ]; then
+        break
+      fi
+      owner=""
+    done
+    if [ -n "$owner" ]; then
+      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port")"
+      warn "端口 ${port} 正被系统进程 ${owner} 占用，已为你推荐空闲端口 ${suggested}。"
+      cur_default="$suggested"
+      cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      continue
+    fi
+    break
   done
   _INSTALL_PORT="$port"
   _INSTALL_ENTRY_KEY="$entry_key"
@@ -10223,15 +10887,23 @@ protocol_install_menu() {
   _meta_snapshot="$(meta_load 2>/dev/null)" || _meta_snapshot='{}'
   [ -n "$_meta_snapshot" ] || _meta_snapshot='{}'
 
+  local install_mode="fast" mode_ans
+  echo ""
+  read -r -p "直接回车 = 极速配置（全自动选端口/密钥/推荐域名），输入 c = 自定义参数: " mode_ans
+  mode_ans="$(trim_ws "${mode_ans:-}")"
+  if [[ "${mode_ans,,}" == "c" ]]; then
+    install_mode="custom"
+  fi
+
+  local -a fw_hints=()
+
   for c in "${choice_arr[@]}"; do
     proto="${SUPPORTED_PROTOCOLS[$((c-1))]}"
     case "$proto" in
       vless-reality)
-        install_pick_port vless-reality "Reality 监听端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        read -r -p "Private Key（回车自动生成）: " priv
-        pub=""
-        if [ -z "$priv" ]; then
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" vless-reality 443)"
+          entry_key="$(entry_key_from_parts vless-reality "$port")"
           generated_pair="$(generate_reality_keypair_auto 2>/dev/null || true)"
           priv="${generated_pair%%$'\t'*}"
           pub="${generated_pair#*$'\t'}"
@@ -10240,37 +10912,75 @@ protocol_install_menu() {
             pause
             return 0
           fi
-          param_echo "Private Key" "$priv"
-          param_echo "Public Key" "$pub"
-        else
-          read -r -p "Public Key（必填，与 Private Key 配对，回车返回）: " pub
-          if [ -z "$pub" ]; then
-            warn "手动输入 Private Key 时必须同时提供 Public Key，已返回上一级。"
-            pause
-            return 0
+          sid="$(openssl rand -hex 4 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"
+          local _r_tmp _r_picked
+          _r_tmp="$(mktemp /tmp/sb-sni-fast.XXXXXX)" || { warn "创建临时文件失败。"; pause; return 0; }
+          _pick_r_sni() { auto_pick_tls_domain > "$1"; }
+          if [ -t 1 ] && [ -t 2 ]; then
+            run_with_spinner "正在并行测速挑选 Reality 推荐域名..." _pick_r_sni "$_r_tmp" || true
+          else
+            _pick_r_sni "$_r_tmp" || true
           fi
+          _r_picked="$(cat "$_r_tmp" 2>/dev/null || true)"
+          rm -f "$_r_tmp" 2>/dev/null || true
+          sni="${_r_picked%%$'\t'*}"
+          [ -n "$sni" ] || sni="www.microsoft.com"
+          say "极速配置 Reality：端口 ${port}，SNI ${sni}"
+        else
+          install_pick_port vless-reality "Reality 监听端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          read -r -p "Private Key（回车自动生成）: " priv
+          pub=""
+          if [ -z "$priv" ]; then
+            generated_pair="$(generate_reality_keypair_auto 2>/dev/null || true)"
+            priv="${generated_pair%%$'\t'*}"
+            pub="${generated_pair#*$'\t'}"
+            if [ -z "$priv" ] || [ -z "$pub" ]; then
+              warn "自动生成 Reality 密钥对失败，已返回上一级。"
+              pause
+              return 0
+            fi
+            param_echo "Private Key" "$priv"
+            param_echo "Public Key" "$pub"
+          else
+            read -r -p "Public Key（必填，与 Private Key 配对，回车返回）: " pub
+            if [ -z "$pub" ]; then
+              warn "手动输入 Private Key 时必须同时提供 Public Key，已返回上一级。"
+              pause
+              return 0
+            fi
+          fi
+          read -r -p "Short ID (回车随机生成8位hex): " sid
+          if [ -z "$sid" ]; then
+            sid="$(openssl rand -hex 4 2>/dev/null || true)"
+            if [ -z "$sid" ]; then sid="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"; fi
+            param_echo "Short ID" "$sid"
+          fi
+          sni="$(choose_tls_domain "Reality" "reality")" || return 0
         fi
-        read -r -p "Short ID (回车随机生成8位hex): " sid
-        if [ -z "$sid" ]; then
-          sid="$(openssl rand -hex 4 2>/dev/null || true)"
-          if [ -z "$sid" ]; then sid="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"; fi
-          param_echo "Short ID" "$sid"
-        fi
-        sni="$(choose_tls_domain "Reality")" || return 0
         inbound="$(build_vless_reality_inbound "$port" "$sni" "$priv" "$sid")"
         uuid="$(echo "$inbound" | jq -r '.users[0].uuid // empty')"
         param_echo "UUID" "$uuid"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP ${port}")
         if [ -n "$pub" ]; then
           reality_meta_tags+=("$entry_key")
           reality_meta_pubs+=("$pub")
         fi
         ;;
       anytls)
-        install_pick_port anytls "AnyTLS 端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        sni="$(choose_tls_domain "AnyTLS")" || return 0
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" anytls 443)"
+          entry_key="$(entry_key_from_parts anytls "$port")"
+          sni="$(random_pick_tls_domain)"
+          pass=""
+          say "极速配置 AnyTLS：端口 ${port}，SNI ${sni}"
+        else
+          install_pick_port anytls "AnyTLS 端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          sni="$(choose_tls_domain "AnyTLS" "selfsigned")" || return 0
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        fi
         if ! inbound="$(build_anytls_inbound "$port" "$sni" "$pass")"; then
           err "生成 AnyTLS 配置失败：证书文件未能生成，已返回上一级。"
           pause
@@ -10279,51 +10989,67 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP ${port}")
         ;;
       hysteria2)
-        install_pick_port hysteria2 "Hysteria2 端口（默认443，可与TCP协议的443端口并存）: " "443" "已被其它 Hysteria2 占用" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        sni="$(choose_tls_domain "Hysteria2")" || return 0
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
-        # 混淆：默认 gecko，可切 salamander 或不启用；混淆密码与认证密码分开两个。
-        read -r -p "混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
-        case "${obfs_choice:-1}" in
-          2) obfs_type="salamander" ;;
-          3) obfs_type="" ;;
-          *) obfs_type="gecko" ;;
-        esac
-        obfs_pass=""
-        if [ -n "$obfs_type" ]; then
-          prompt_password_or_return "混淆密码（回车随机生成）: " obfs_pass || { pause; return 0; }
-          [ -n "$obfs_pass" ] || obfs_pass="$(random_b64_password 16)"
-          param_echo "混淆类型" "$obfs_type"
-          param_echo "混淆密码" "$obfs_pass"
-        fi
-        # 端口跳跃：默认开，范围默认 42310-45545；sing-box 只监听 UDP 443，跳跃靠防火墙重定向。
-        hop_enabled=1
-        hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
-        read -r -p "启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
-        if [[ "${hop_answer:-}" =~ ^[Nn]$ ]]; then
-          hop_enabled=0
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" hysteria2 443)"
+          entry_key="$(entry_key_from_parts hysteria2 "$port")"
+          sni="$(random_pick_tls_domain)"
+          pass=""
+          obfs_type="gecko"
+          obfs_pass="$(random_b64_password 16)"
+          hop_enabled=1
+          hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
+          if ! hy2_hop_range_valid "$hop_start" "$hop_end" "$port" || hy2_hop_range_in_use_by_meta "$_meta_snapshot" "$hop_start" "$hop_end" "$entry_key"; then
+            hop_enabled=0
+          fi
+          say "极速配置 Hysteria2：端口 UDP ${port}，SNI ${sni}，混淆 gecko"
         else
-          while true; do
-            read -r -p "端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
-            hop_range="${hop_range:-${hop_start}-${hop_end}}"
-            if ! hy2_parse_hop_range "$hop_range"; then
-              warn "范围格式不对，应为 起始-结束，如 42310-45545。"
-              continue
-            fi
-            hop_start="$_HOP_START"; hop_end="$_HOP_END"
-            if ! hy2_hop_range_valid "$hop_start" "$hop_end" "$port"; then
-              warn "范围无效：起始 ≥1024、结束 ≤65535、结束大于起始，且不能包含监听端口 ${port}。"
-              continue
-            fi
-            if hy2_hop_range_in_use_by_meta "$_meta_snapshot" "$hop_start" "$hop_end" "$entry_key"; then
-              warn "范围 ${hop_start}-${hop_end} 已被其它 Hysteria2 节点占用，请换一个范围。"
-              continue
-            fi
-            break
-          done
+          install_pick_port hysteria2 "Hysteria2 端口（默认443，可与TCP协议的443端口并存）: " "443" "已被其它 Hysteria2 占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          sni="$(choose_tls_domain "Hysteria2" "selfsigned")" || return 0
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+          # 混淆：默认 gecko，可切 salamander 或不启用；混淆密码与认证密码分开两个。
+          read -r -p "混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
+          case "${obfs_choice:-1}" in
+            2) obfs_type="salamander" ;;
+            3) obfs_type="" ;;
+            *) obfs_type="gecko" ;;
+          esac
+          obfs_pass=""
+          if [ -n "$obfs_type" ]; then
+            prompt_password_or_return "混淆密码（回车随机生成）: " obfs_pass || { pause; return 0; }
+            [ -n "$obfs_pass" ] || obfs_pass="$(random_b64_password 16)"
+            param_echo "混淆类型" "$obfs_type"
+            param_echo "混淆密码" "$obfs_pass"
+          fi
+          # 端口跳跃：默认开，范围默认 42310-45545；sing-box 只监听 UDP 443，跳跃靠防火墙重定向。
+          hop_enabled=1
+          hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
+          read -r -p "启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
+          if [[ "${hop_answer:-}" =~ ^[Nn]$ ]]; then
+            hop_enabled=0
+          else
+            while true; do
+              read -r -p "端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
+              hop_range="${hop_range:-${hop_start}-${hop_end}}"
+              if ! hy2_parse_hop_range "$hop_range"; then
+                warn "范围格式不对，应为 起始-结束，如 42310-45545。"
+                continue
+              fi
+              hop_start="$_HOP_START"; hop_end="$_HOP_END"
+              if ! hy2_hop_range_valid "$hop_start" "$hop_end" "$port"; then
+                warn "范围无效：起始 ≥1024、结束 ≤65535、结束大于起始，且不能包含监听端口 ${port}。"
+                continue
+              fi
+              if hy2_hop_range_in_use_by_meta "$_meta_snapshot" "$hop_start" "$hop_end" "$entry_key"; then
+                warn "范围 ${hop_start}-${hop_end} 已被其它 Hysteria2 节点占用，请换一个范围。"
+                continue
+              fi
+              break
+            done
+          fi
         fi
         if ! inbound="$(build_hysteria2_inbound "$port" "$sni" "$pass" "$obfs_type" "$obfs_pass")"; then
           err "生成 Hysteria2 配置失败：证书文件未能生成，已返回上一级。"
@@ -10336,17 +11062,26 @@ protocol_install_menu() {
         hy2_meta_tags+=("$entry_key")
         if [ "$hop_enabled" -eq 1 ]; then
           hy2_meta_ranges+=("${hop_start}-${hop_end}")
+          fw_hints+=("UDP ${port}" "UDP ${hop_start}-${hop_end}")
         else
           hy2_meta_ranges+=("")
+          fw_hints+=("UDP ${port}")
         fi
         hy2_old_ranges+=("$(hy2_hop_range_from_meta "$_meta_snapshot" "$entry_key")")
         ;;
       shadowsocks)
         # SS2022 对时间敏感，自动校准时间
         ensure_system_time_accurate_lightweight "Shadowsocks 2022" || true
-        install_pick_port shadowsocks "Shadowsocks 监听端口 (默认: 8080): " "8080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        prompt_ss2022_password_or_return pass || { pause; return 0; }
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" shadowsocks 8080)"
+          entry_key="$(entry_key_from_parts shadowsocks "$port")"
+          pass=""
+          say "极速配置 Shadowsocks 2022：端口 ${port}"
+        else
+          install_pick_port shadowsocks "Shadowsocks 监听端口 (默认: 8080): " "8080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          prompt_ss2022_password_or_return pass || { pause; return 0; }
+        fi
         if ! inbound="$(build_ss_inbound "$port" "$pass")"; then
           err "生成 Shadowsocks 配置失败，已返回上一级。"
           pause
@@ -10363,12 +11098,20 @@ protocol_install_menu() {
         param_echo "Method" "$method"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP/UDP ${port}")
         ;;
       socks)
-        install_pick_port socks "SOCKS 监听端口 (默认: 1080): " "1080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
-        [ -n "$pass" ] || pass="$(random_b64_password 12)"
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" socks 1080)"
+          entry_key="$(entry_key_from_parts socks "$port")"
+          pass="$(random_b64_password 12)"
+          say "极速配置 SOCKS5（落地机）：端口 ${port}"
+        else
+          install_pick_port socks "SOCKS 监听端口 (默认: 1080): " "1080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+          [ -n "$pass" ] || pass="$(random_b64_password 12)"
+        fi
         if ! inbound="$(build_socks_inbound "$port" "$pass")"; then
           err "生成 SOCKS 配置失败，已返回上一级。"
           pause
@@ -10378,22 +11121,22 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Username" "$username"
         param_echo "Password" "$pass"
-        # 生成 SOCKS5 对接串（供中转机使用）
-        local socks_uri server_ip
-        server_ip="${_CACHED_PUBLIC_IP:-请先获取公网IP}"
-        socks_uri="socks5://${username}:${pass}@${server_ip}:${port}"
-        echo ""
-        echo -e "${C}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-        echo -e "${W}中转对接串（供中转机粘贴使用）：${NC}"
-        echo -e "${G}${socks_uri}${NC}"
-        echo -e "${C}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP ${port}")
         ;;
       trojan)
-        install_pick_port trojan "Trojan 端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        sni="$(choose_tls_domain "Trojan")" || return 0
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" trojan 443)"
+          entry_key="$(entry_key_from_parts trojan "$port")"
+          sni="$(random_pick_tls_domain)"
+          pass=""
+          say "极速配置 Trojan：端口 ${port}，SNI ${sni}"
+        else
+          install_pick_port trojan "Trojan 端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          sni="$(choose_tls_domain "Trojan" "selfsigned")" || return 0
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        fi
         if ! inbound="$(build_trojan_inbound "$port" "$sni" "$pass")"; then
           err "生成 Trojan 配置失败：证书文件未能生成，已返回上一级。"
           pause
@@ -10402,36 +11145,61 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("TCP ${port}")
         ;;
       vmess-ws)
         # VMess 对时间敏感，自动校准时间
         ensure_system_time_accurate_lightweight "VMess" || true
-        read -r -p "vmess-ws 监听地址 (默认: 127.0.0.1): " listen; listen="${listen:-127.0.0.1}"
-        install_pick_port vmess-ws "vmess-ws 监听端口 (默认: 8001): " "8001" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        read -r -p "WS Path (回车随机生成): " path; path="$(normalize_ws_path "${path:-}")"
-        param_echo "WS Path" "$path"
+        if [ "$install_mode" = "fast" ]; then
+          listen="127.0.0.1"
+          port="$(auto_pick_free_port "$_INSTALL_JSON" vmess-ws 8001)"
+          entry_key="$(entry_key_from_parts vmess-ws "$port")"
+          path="$(normalize_ws_path "")"
+          say "极速配置 vmess-ws：127.0.0.1:${port}，Path ${path}"
+        else
+          read -r -p "vmess-ws 监听地址 (默认: 127.0.0.1): " listen; listen="${listen:-127.0.0.1}"
+          install_pick_port vmess-ws "vmess-ws 监听端口 (默认: 8001): " "8001" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          read -r -p "WS Path (回车随机生成): " path; path="$(normalize_ws_path "${path:-}")"
+          param_echo "WS Path" "$path"
+        fi
         inbound="$(build_vmess_ws_inbound "$port" "$listen" "$path")"
         uuid="$(echo "$inbound" | jq -r '.users[0].uuid // empty')"
         param_echo "UUID" "$uuid"
         install_append_inbound "$entry_key" "$inbound"
         ;;
       vless-ws)
-        read -r -p "vless-ws 监听地址 (默认: 127.0.0.1): " listen; listen="${listen:-127.0.0.1}"
-        install_pick_port vless-ws "vless-ws 监听端口 (默认: 8002): " "8002" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        read -r -p "WS Path (回车随机生成): " path; path="$(normalize_ws_path "${path:-}")"
-        param_echo "WS Path" "$path"
+        if [ "$install_mode" = "fast" ]; then
+          listen="127.0.0.1"
+          port="$(auto_pick_free_port "$_INSTALL_JSON" vless-ws 8002)"
+          entry_key="$(entry_key_from_parts vless-ws "$port")"
+          path="$(normalize_ws_path "")"
+          say "极速配置 vless-ws：127.0.0.1:${port}，Path ${path}"
+        else
+          read -r -p "vless-ws 监听地址 (默认: 127.0.0.1): " listen; listen="${listen:-127.0.0.1}"
+          install_pick_port vless-ws "vless-ws 监听端口 (默认: 8002): " "8002" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          read -r -p "WS Path (回车随机生成): " path; path="$(normalize_ws_path "${path:-}")"
+          param_echo "WS Path" "$path"
+        fi
         inbound="$(build_vless_ws_inbound "$port" "$listen" "$path")"
         uuid="$(echo "$inbound" | jq -r '.users[0].uuid // empty')"
         param_echo "UUID" "$uuid"
         install_append_inbound "$entry_key" "$inbound"
         ;;
       tuic)
-        install_pick_port tuic "TUIC 端口（默认443，可与TCP协议的443端口并存）: " "443" "已被其它 TUIC 占用" || { warn "已返回上一级。"; pause; return 0; }
-        port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-        sni="$(choose_tls_domain "TUIC")" || return 0
-        prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        if [ "$install_mode" = "fast" ]; then
+          port="$(auto_pick_free_port "$_INSTALL_JSON" tuic 443)"
+          entry_key="$(entry_key_from_parts tuic "$port")"
+          sni="$(random_pick_tls_domain)"
+          pass=""
+          say "极速配置 TUIC：端口 UDP ${port}，SNI ${sni}"
+        else
+          install_pick_port tuic "TUIC 端口（默认443，可与TCP协议的443端口并存）: " "443" "已被其它 TUIC 占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          sni="$(choose_tls_domain "TUIC" "selfsigned")" || return 0
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        fi
         if ! inbound="$(build_tuic_inbound "$port" "$sni" "$pass")"; then
           err "生成 TUIC 配置失败：证书文件未能生成，已返回上一级。"
           pause
@@ -10442,6 +11210,7 @@ protocol_install_menu() {
         param_echo "UUID" "$uuid"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
+        fw_hints+=("UDP ${port}")
         ;;
     esac
   done
@@ -10550,11 +11319,22 @@ protocol_install_menu() {
     if [ ${#hy2_meta_tags[@]} -gt 0 ]; then
       hy2_hop_restore_sync || warn "开机自恢复服务同步失败：重启后跳跃规则可能丢失，请手动检查。"
     fi
-    echo ""
-    if ask_confirm_default_yes "是否立即导出节点配置？[Y/n]: "; then
-      export_configs || true
-      return 0
+
+    # 装完即用：直接展示本次新增节点的配置（通用链接 + Clash + QX + 二维码）与安全组放行清单
+    local _fresh_json _fresh_meta _added_k
+    _fresh_json="$(config_load 2>/dev/null || echo "$updated_json")"
+    _fresh_meta="$(meta_load 2>/dev/null || echo "$candidate_meta")"
+    for _added_k in "${added_node_keys[@]}"; do
+      export_single_node_after_install "$_fresh_json" "$_added_k" "$_fresh_meta" || true
+    done
+    if [ "${#fw_hints[@]}" -gt 0 ]; then
+      local _fw_list
+      _fw_list="$(printf '%s\n' "${fw_hints[@]}" | awk '!seen[$0]++' | paste -sd '、' -)"
+      echo ""
+      say "云厂商安全组请确保放行：${W}${_fw_list}${NC}"
     fi
+    echo ""
+    pause
     return 0
   fi
   pause
@@ -10894,12 +11674,12 @@ singbox_restart() {
   clear
   print_rect_title "重启 sing-box"
   if run_with_spinner "正在重启 sing-box 并检查状态..." reload_or_restart_singbox_safe; then
-    ok "sing-box 已重启并运行正常。"
+    ui_flash_ok "sing-box 已重启并运行正常。"
   else
     err "重启失败，请查看实时日志排查原因。"
+    echo ""
+    pause
   fi
-  echo ""
-  pause
 }
 
 singbox_start() {
@@ -10913,24 +11693,30 @@ singbox_start() {
   esac
   sleep 1
   if [ "$rc" -eq 0 ] && singbox_service_active; then
-    ok "sing-box 已启动并运行正常。"
+    ui_flash_ok "sing-box 已启动并运行正常。"
   else
     err "启动失败，请检查配置或查看日志。"
+    echo ""
+    pause
   fi
-  echo ""
-  pause
 }
 
 singbox_stop() {
   clear
   print_rect_title "停止 sing-box"
+  local ok_stop=0
   case "$INIT_SYSTEM" in
-    systemd) run_with_spinner "正在停止 sing-box..." systemctl stop sing-box && ok "sing-box 已停止。" || err "停止失败。" ;;
-    openrc)  run_with_spinner "正在停止 sing-box..." openrc_stop_service sing-box && ok "sing-box 已停止。" || err "停止失败。" ;;
-    *) err "未识别的系统服务管理器，无法停止。" ;;
+    systemd) run_with_spinner "正在停止 sing-box..." systemctl stop sing-box && ok_stop=1 || ok_stop=0 ;;
+    openrc)  run_with_spinner "正在停止 sing-box..." openrc_stop_service sing-box && ok_stop=1 || ok_stop=0 ;;
+    *) err "未识别的系统服务管理器，无法停止。"; pause; return 1 ;;
   esac
-  echo ""
-  pause
+  if [ "$ok_stop" -eq 1 ]; then
+    ui_flash_ok "sing-box 已停止。"
+  else
+    err "停止失败。"
+    echo ""
+    pause
+  fi
 }
 
 system_tools_menu() {
@@ -10987,25 +11773,24 @@ main_menu() {
   ensure_local_script_entrypoint_once
 
   # 首次运行冷启动引导：检测到未安装内核时提供快速入口
-  if ! singbox_command_exists || ! is_script_managed_environment; then
+  if [ -t 0 ] && [ -t 1 ] && { ! singbox_command_exists || ! is_script_managed_environment; }; then
     clear
-    print_rect_title "欢迎使用 Sing-box 管理脚本"
+    print_rect_title "欢迎使用 Sing-box 管理面板  v${SCRIPT_VERSION}"
     echo ""
     echo -e "  ${Y}检测到本机尚未安装 sing-box 内核${NC}"
+    echo -e "  ${D}安装完成后将自动引导你添加第一个节点${NC}"
     echo ""
-    read -r -p "  按回车立即安装（输入 m 进入完整菜单）: " choice
-    if [ "${choice:-}" != "m" ] && [ "${choice:-}" != "M" ]; then
-      install_singbox_menu || true
-      # 安装完成后询问是否添加节点
-      if singbox_command_exists && is_script_managed_environment; then
-        echo ""
-        read -r -p "是否现在添加一个节点？[Y/n]: " add_node
-        if [ "${add_node:-y}" != "n" ] && [ "${add_node:-y}" != "N" ]; then
-          protocol_manager || true
-        fi
-      fi
-      return 0
-    fi
+    local choice
+    read -r -p "  按回车立即安装（输入 m 进入完整菜单，q 退出）: " choice
+    choice="$(trim_ws "${choice:-}")"
+    case "$choice" in
+      q|Q) exit 0 ;;
+      m|M) ;;
+      *)
+        install_or_update_singbox || true
+        # 安装流程内部已引导添加第一个节点；完成后继续进入主菜单，不直接退出
+        ;;
+    esac
   fi
 
   while true; do
@@ -11037,14 +11822,14 @@ main_menu() {
     echo -e "    ${C}1.${NC} 节点管理       ${D}安装 / 查看 / 删除协议节点${NC}"
     echo -e "    ${C}2.${NC} 中转管理       ${D}全流量转发 / 按网站分流中转${NC}"
     echo -e "    ${C}3.${NC} 用户管理       ${D}多用户管理 / 套餐限额 / 流量统计${NC}${user_badge}"
-    echo -e "    ${C}4.${NC} 导出配置       ${D}Clash / QX / Surge / 通用链接${NC}"
+    echo -e "    ${C}4.${NC} 导出配置       ${D}通用链接 / Clash / QX / 二维码${NC}"
 
     ui_section "系统维护"
     echo -e "    ${C}5.${NC} 安装与卸载     ${D}安装内核 / 检查更新 / 一键卸载${NC}${install_badge}"
     echo -e "    ${C}6.${NC} 系统工具       ${D}重启服务 / 实时日志 / 配置管理${NC}${service_badge}"
 
     ui_section "扩展功能（可选）"
-    echo -e "    ${C}7.${NC} WARP 分流      ${D}通过本地 WireProxy 分流指定网站${NC}"
+    echo -e "    ${C}7.${NC} WARP 分流      ${D}内置 Cloudflare WARP 指定网站分流${NC}"
     echo -e "    ${C}8.${NC} Telegram Bot   ${D}查流量 / 到期提醒 / 远程管理${NC}"
     echo ""
     echo -e "    ${D}0. 退出${NC}"

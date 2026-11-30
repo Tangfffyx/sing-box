@@ -10,6 +10,7 @@ config_load() {
   jq -nc --arg key "$key" '{inbounds:[{type:"shadowsocks",tag:"ss-443",listen_port:443,method:"2022-blake3-aes-128-gcm",password:$key,users:[{name:"ss-443",password:$key}]}],route:{rules:[]},outbounds:[]}'
 }
 result=$(export_configs)
-link=$(printf '%s\n' "$result"|sed -n 's/.*通用链接: ss:\/\/\([^@]*\)@.*/\1/p')
+link=$(printf '%s\n' "$result"|sed -n 's/.*ss:\/\/\([^@]*\)@.*/\1/p')
 [ "$(printf '%s' "$link"|openssl base64 -d -A)" = "2022-blake3-aes-128-gcm:$key:$key" ]
-echo 'PASS SS2022 equal server/user keys export both password components'
+! printf '%s\n' "$result" | grep -q 'Surge:'
+echo 'PASS SS2022 equal server/user keys export both password components (no Surge)'

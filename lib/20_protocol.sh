@@ -118,16 +118,30 @@ benchmark_tls_domain_ms() {
   fi
 }
 
-auto_pick_tls_domain() {
-  local best_domain="" best_ms=999999 ms domain
+# 自签证书协议（AnyTLS/Hysteria2/TUIC/Trojan）无需真实握手，随机秒选一个主流大厂域名即可
+random_pick_tls_domain() {
   local -a candidates=()
   mapfile -t candidates < <(get_tls_domain_candidates)
-  # 随机抽取 10 个域名测速，避免全量串行等待过久
   local total=${#candidates[@]}
-  if [ "$total" -gt 10 ]; then
+  if [ "$total" -eq 0 ]; then
+    echo "www.icloud.com"
+    return 0
+  fi
+  echo "${candidates[$((RANDOM % total))]}"
+}
+
+# Reality 专用：并行测速挑选真实握手最快的推荐域名（~1.5s 出结果）
+auto_pick_tls_domain() {
+  local best_domain="" best_ms=999999 ms domain tmp_dir
+  local -a candidates=()
+  local -a pids=()
+  mapfile -t candidates < <(get_tls_domain_candidates)
+  # 随机抽取 8 个域名并行测速
+  local total=${#candidates[@]}
+  if [ "$total" -gt 8 ]; then
     local -a sampled=()
     local -a indices=()
-    while [ ${#sampled[@]} -lt 10 ]; do
+    while [ ${#sampled[@]} -lt 8 ]; do
       local r=$((RANDOM % total))
       local dup=0 idx
       for idx in "${indices[@]}"; do
@@ -137,48 +151,91 @@ auto_pick_tls_domain() {
     done
     candidates=("${sampled[@]}")
   fi
+
+  tmp_dir="$(mktemp -d /tmp/sb-sni-bench.XXXXXX)" || return 1
+  local i=0
   for domain in "${candidates[@]}"; do
     [ -n "$domain" ] || continue
-    ms="$(benchmark_tls_domain_ms "$domain" 2>/dev/null || true)"
-    if [ -n "$ms" ] && [[ "$ms" =~ ^[0-9]+$ ]] && [ "$ms" -lt "$best_ms" ]; then
+    i=$((i + 1))
+    (
+      local d_ms
+      d_ms="$(benchmark_tls_domain_ms "$domain" 2>/dev/null || true)"
+      if [ -n "$d_ms" ] && [[ "$d_ms" =~ ^[0-9]+$ ]]; then
+        printf '%s\t%s\n' "$d_ms" "$domain" > "${tmp_dir}/${i}"
+      fi
+    ) &
+    pids+=("$!")
+  done
+  for p in "${pids[@]}"; do
+    wait "$p" 2>/dev/null || true
+  done
+
+  local f line
+  for f in "${tmp_dir}"/*; do
+    [ -s "$f" ] || continue
+    IFS=$'\t' read -r ms domain < "$f" || continue
+    if [[ "$ms" =~ ^[0-9]+$ ]] && [ "$ms" -lt "$best_ms" ]; then
       best_ms="$ms"
       best_domain="$domain"
     fi
   done
+  rm -rf "$tmp_dir" 2>/dev/null || true
+
   [ -n "$best_domain" ] || return 1
   printf '%s\t%s\n' "$best_domain" "$best_ms"
 }
 
+# 参数：$1=proto_label，$2=mode（"reality" 需真实握手测速；其他自签协议秒选随机推荐域名）
 choose_tls_domain() {
-  local proto_label="$1" choice manual picked picked_ms
-  ui_echo "1. 手动输入"
-  ui_echo "2. 自动测速选择推荐域名"
-  read -r -p "请选择域名填写方式（回车默认2. 自动测速选择推荐域名）: " choice
-  case "${choice:-2}" in
-    1)
-      read -r -p "请输入${proto_label}域名（回车返回）: " manual
-      if [ -z "${manual:-}" ]; then
-        warn "输入无效，已返回上一级。"
-        pause >&2
-        return 1
-      fi
-      param_echo "SNI" "$manual"
-      echo "$manual"
-      ;;
-    *)
-      picked="$(auto_pick_tls_domain 2>/dev/null || true)"
-      if [ -n "$picked" ]; then
-        picked_ms="${picked#*$'\t'}"
-        picked="${picked%%$'\t'*}"
-        param_echo "SNI" "${picked} (${picked_ms} ms)"
-        echo "$picked"
-      else
-        warn "自动测速失败，已返回上一级。"
-        pause >&2
-        return 1
-      fi
-      ;;
-  esac
+  local proto_label="$1" mode="${2:-selfsigned}" choice manual picked picked_ms tmp_pick
+  if [ "$mode" = "reality" ]; then
+    ui_echo "  ${C}1.${NC} 自动测速选择推荐域名（推荐，真实握手测速）"
+    ui_echo "  ${C}2.${NC} 手动输入域名"
+    read -r -p "请选择域名填写方式（回车默认 1）: " choice
+    case "${choice:-1}" in
+      2)
+        read -r -p "请输入${proto_label}域名（回车返回）: " manual
+        manual="$(trim_ws "${manual:-}")"
+        if [ -z "$manual" ]; then
+          warn "输入无效，已返回上一级。"
+          pause >&2
+          return 1
+        fi
+        param_echo "SNI" "$manual"
+        echo "$manual"
+        ;;
+      *)
+        tmp_pick="$(mktemp /tmp/sb-sni-pick.XXXXXX)" || { warn "创建临时文件失败。"; return 1; }
+        _pick_sni_to_file() { auto_pick_tls_domain > "$1"; }
+        if [ -t 1 ] && [ -t 2 ]; then
+          run_with_spinner "正在并行测速挑选 Reality 推荐域名..." _pick_sni_to_file "$tmp_pick" || true
+        else
+          _pick_sni_to_file "$tmp_pick" || true
+        fi
+        picked="$(cat "$tmp_pick" 2>/dev/null || true)"
+        rm -f "$tmp_pick" 2>/dev/null || true
+        if [ -n "$picked" ]; then
+          picked_ms="${picked#*$'\t'}"
+          picked="${picked%%$'\t'*}"
+          param_echo "SNI" "${picked} (${picked_ms} ms)"
+          echo "$picked"
+        else
+          warn "自动测速失败，已返回上一级。"
+          pause >&2
+          return 1
+        fi
+        ;;
+    esac
+  else
+    # 自签证书协议无需真实握手，直接随机挑选一个推荐域名或允许手动输入
+    local suggested
+    suggested="$(random_pick_tls_domain)"
+    read -r -p "伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
+    manual="$(trim_ws "${manual:-}")"
+    [ -n "$manual" ] || manual="$suggested"
+    param_echo "SNI" "$manual"
+    echo "$manual"
+  fi
 }
 
 # ---------- SS 密码规范化 ----------

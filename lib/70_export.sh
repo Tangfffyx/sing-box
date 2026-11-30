@@ -118,90 +118,40 @@ hy2_export_hop_range() {
   hy2_hop_range_from_meta "$meta_json" "$tag"
 }
 
-# ---------- 公网 IP 获取（并行竞速 + 缓存） ----------
+# ---------- 终端二维码 ----------
 
-get_public_ip_fast() {
-  # 尝试从 meta.json 缓存读取
-  if [ -s "$META_FILE" ]; then
-    local cached_ip
-    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
-    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ]; then
-      _CACHED_PUBLIC_IP="$cached_ip"
-      echo "$cached_ip"
-      return 0
+print_terminal_qr() {
+  local uri="${1:-}"
+  [ -n "$uri" ] || return 1
+  if ! has_cmd qrencode; then
+    if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "${PKG_MANAGER:-unknown}" != "unknown" ]; then
+      local _PKG_INSTALL_QUIET=1
+      run_with_spinner "正在安装二维码工具 (qrencode)..." install_pkg qrencode >/dev/null 2>&1 || true
     fi
   fi
-
-  # 并行竞速获取 IP（多源同时请求，首个返回即用）
-  local ip_tmp
-  ip_tmp="$(mktemp /tmp/sb-ip-race.XXXXXX)" || return 1
-
-  (curl -s4 --max-time 2 --connect-timeout 1 ifconfig.me 2>/dev/null || true) > "$ip_tmp" &
-  local pid1=$!
-  (curl -s4 --max-time 2 --connect-timeout 1 api.ipify.org 2>/dev/null || true) >> "$ip_tmp" &
-  local pid2=$!
-  (curl -s4 --max-time 2 --connect-timeout 1 icanhazip.com 2>/dev/null | tr -d '\n' || true) >> "$ip_tmp" &
-  local pid3=$!
-
-  # 等待任意一个完成（最多等 3 秒）
-  local waited=0
-  while [ $waited -lt 30 ]; do
-    if [ -s "$ip_tmp" ]; then
-      kill $pid1 $pid2 $pid3 2>/dev/null || true
-      wait $pid1 $pid2 $pid3 2>/dev/null || true
-      break
-    fi
-    sleep 0.1
-    waited=$((waited + 1))
-  done
-
-  local ip
-  ip="$(head -n1 "$ip_tmp" 2>/dev/null | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n1 || true)"
-  rm -f "$ip_tmp" 2>/dev/null || true
-
-  if [ -z "$ip" ]; then
-    # 兜底：串行尝试
-    ip="$(curl -s4 --max-time 3 ifconfig.me 2>/dev/null || true)"
+  if has_cmd qrencode; then
+    qrencode -t ANSIUTF8 -m 1 "$uri" 2>/dev/null || qrencode -t UTF8 -m 1 "$uri" 2>/dev/null
+    return $?
   fi
-
-  if [ -n "$ip" ]; then
-    _CACHED_PUBLIC_IP="$ip"
-    # 写入缓存
-    local meta_json
-    meta_json="$(meta_load 2>/dev/null || echo '{}')"
-    meta_json="$(echo "$meta_json" | jq --arg ip "$ip" '.public_ip = $ip')"
-    meta_save "$meta_json" 2>/dev/null || true
-    echo "$ip"
-  else
-    echo "IP"
-  fi
+  warn "未安装 qrencode，无法显示二维码（可手动安装：apt/apk install qrencode）。"
+  return 1
 }
 
-get_public_ip() {
-  if [ -n "${_CACHED_PUBLIC_IP:-}" ]; then
-    echo "$_CACHED_PUBLIC_IP"
-    return 0
-  fi
-  get_public_ip_fast
+build_socks_pairing_uri() {
+  local server="$1" port="$2" username="$3" password="$4"
+  local host_fmt
+  host_fmt="$(format_host_for_uri "$server")"
+  printf 'socks5://%s:%s@%s:%s' "$username" "$password" "$host_fmt" "$port"
 }
 
 # ---------- 导出上下文收集 ----------
 
 export_collect_context() {
-  local json="$1"
+  local json="$1" force_ip="${2:-0}"
   local ip ws_domain vm_domain inventory
 
-  # 使用快速 IP 获取（并行竞速 + 缓存）
-  if [ -z "${_CACHED_PUBLIC_IP:-}" ]; then
-    if [ -t 1 ] && [ -t 2 ]; then
-      run_with_spinner "正在获取服务器公网 IP..." get_public_ip_fast >/dev/null
-      ip="${_CACHED_PUBLIC_IP:-IP}"
-    else
-      ip="$(get_public_ip_fast)"
-    fi
-  else
-    ip="$_CACHED_PUBLIC_IP"
-  fi
+  ensure_public_ip_cached "$force_ip"
+  ip="${_CACHED_PUBLIC_IP:-IP}"
 
   ws_domain="example.com"
   vm_domain="example.com"
@@ -209,14 +159,114 @@ export_collect_context() {
 
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vless-ws" {found=1} END{exit !found}'; then
     read -r -p "请输入 vless-ws 域名（默认: example.com）: " ws_domain
+    ws_domain="$(trim_ws "${ws_domain:-}")"
     ws_domain="${ws_domain:-example.com}"
   fi
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vmess-ws" {found=1} END{exit !found}'; then
     read -r -p "请输入 vmess-ws 域名（默认: example.com）: " vm_domain
+    vm_domain="$(trim_ws "${vm_domain:-}")"
     vm_domain="${vm_domain:-example.com}"
   fi
 
   jq -n --arg ip "$ip" --arg wsd "$ws_domain" --arg vmd "$vm_domain" '{ip:$ip,ws_domain:$wsd,vm_domain:$vmd}'
+}
+
+# 渲染单个节点卡片（供刚安装完节点时立即输出：通用链接 + Clash + QX + 二维码）
+export_single_node_after_install() {
+  local json="$1" entry_key="$2" meta_json="${3:-}"
+  [ -n "$meta_json" ] || meta_json="$(meta_load 2>/dev/null || echo '{}')"
+  ensure_public_ip_cached 0
+  local ip="${_CACHED_PUBLIC_IP:-IP}"
+  local host_fmt
+  host_fmt="$(format_host_for_uri "$ip")"
+  local row tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow
+  row="$(printf '%s\n' "$json" | jq -r --arg ek "$entry_key" "${JQ_SHARED}"'
+    .inbounds[]? | select((.tag // "") == $ek)
+    | . as $in | ($in | detect_protocol) as $proto
+    | ($in.users // [])[0]? // {}
+    | [
+        ($in.tag // ""), $proto, (($in.listen_port // 0) | tostring),
+        ($in.tls.server_name // "www.icloud.com"), ($in.transport.path // "/"),
+        ($in.tls.reality.short_id[0] // ""), ($in.method // "2022-blake3-aes-128-gcm"),
+        ($in.password // ""), ($in.obfs.type // ""), ($in.obfs.password // ""),
+        (.name // .username // ""), (.uuid // ""), (.password // ""), (.flow // "xtls-rprx-vision")
+      ] | join("\u0001")
+  ' | head -n1)"
+  [ -n "$row" ] || return 0
+  IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow <<< "$row"
+
+  local v2rayn_link="" clash_line="" qx_line="" pw_out="" hop_range="" reality_public_key=""
+  case "$proto" in
+    anytls)
+      v2rayn_link="$(build_v2rayn_anytls_link "$host_fmt" "$port" "$pass" "$sni" "$name")"
+      clash_line="- {name: ${name}, type: anytls, server: $ip, port: $port, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
+      qx_line="anytls=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, udp-relay=true, tag=${name}"
+      ;;
+    hysteria2)
+      hop_range="$(hy2_export_hop_range "$tag" "$meta_json")"
+      if [ -n "$hop_range" ]; then
+        v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$hop_range" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$name")"
+      else
+        v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$name")"
+      fi
+      clash_line="- {name: ${name}, type: hysteria2, server: $ip, port: $port, password: $pass, sni: $sni, skip-cert-verify: true"
+      [ -n "$obfs_type" ] && clash_line="${clash_line}, obfs: ${obfs_type}, obfs-password: ${obfs_pass}"
+      [ -n "$hop_range" ] && clash_line="${clash_line}, ports: \"${hop_range}\", hop-interval: 30"
+      clash_line="${clash_line}}"
+      qx_line="hysteria2=${ip}:${port}, password=${pass}, tls-host=${sni}, tls-verification=false, udp-relay=true"
+      [ -n "$hop_range" ] && qx_line="${qx_line}, port-hopping=${hop_range}, port-hopping-interval=30"
+      [ "$obfs_type" = "gecko" ] && qx_line="${qx_line}, gecko-password=${obfs_pass}"
+      [ "$obfs_type" = "salamander" ] && qx_line="${qx_line}, salamander-password=${obfs_pass}"
+      qx_line="${qx_line}, tag=${name}"
+      ;;
+    vless-reality)
+      reality_public_key="$(printf '%s\n' "$meta_json" | jq -r --arg t "$tag" '.[$t].public_key // ""')"
+      [ -n "$reality_public_key" ] || reality_public_key="PUBLIC_KEY_MISSING"
+      v2rayn_link="$(build_v2rayn_vless_reality_link "$host_fmt" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$name")"
+      clash_line="- {name: ${name}, type: vless, server: $ip, port: $port, uuid: $uuid, network: tcp, udp: true, tls: true, flow: ${flow}, servername: $sni, reality-opts: {public-key: $reality_public_key, short-id: '$sid'}, client-fingerprint: chrome}"
+      qx_line="vless=$ip:$port, method=none, password=$uuid, obfs=over-tls, obfs-host=$sni, reality-base64-pubkey=$reality_public_key, reality-hex-shortid=$sid, vless-flow=${flow}, udp-relay=true, tag=${name}"
+      ;;
+    shadowsocks)
+      if [ -n "$server_p" ]; then pw_out="${server_p}:${pass}"; else pw_out="$pass"; fi
+      v2rayn_link="$(build_v2rayn_ss_link "$host_fmt" "$port" "$method" "$pw_out" "$name")"
+      clash_line="- {name: \"${name}\", type: ss, server: $ip, port: ${port}, cipher: ${method}, password: \"${pw_out}\", udp: true}"
+      qx_line="shadowsocks=$ip:${port}, method=${method}, password=${pw_out}, udp-relay=true, tag=${name}"
+      ;;
+    tuic)
+      v2rayn_link="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$name")"
+      clash_line="- {name: ${name}, type: tuic, server: $ip, port: $port, uuid: $uuid, password: $pass, alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: $sni}"
+      ;;
+    trojan)
+      v2rayn_link="$(build_v2rayn_trojan_link "$host_fmt" "$port" "$pass" "$sni" "$name")"
+      clash_line="- {name: \"${name}\", type: trojan, server: $ip, port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
+      qx_line="trojan=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, fast-open=false, udp-relay=true, tag=${name}"
+      ;;
+    socks)
+      v2rayn_link="$(build_socks_pairing_uri "$ip" "$port" "$name" "$pass")"
+      echo -e "\n${C}▸ ${name}${NC} ${D}（落地机中转对接串，直接复制粘贴到中转机）${NC}"
+      echo -e "  ${G}${v2rayn_link}${NC}"
+      return 0
+      ;;
+    vmess-ws)
+      v2rayn_link="$(build_v2rayn_vmess_ws_link "$ip" "$uuid" "example.com" "${path}?ed=2048" "$name")"
+      clash_line="- {name: ${name}, type: vmess, server: $ip, port: 443, uuid: ${uuid}, alterId: 0, cipher: auto, udp: true, tls: true, network: ws, servername: example.com, ws-opts: {path: \"${path}\", headers: {Host: example.com}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
+      qx_line="vmess=$ip:443, method=chacha20-poly1305, password=${uuid}, obfs=wss, obfs-host=example.com, obfs-uri=${path}?ed=2048, fast-open=false, udp-relay=true, tag=${name}"
+      ;;
+    vless-ws)
+      v2rayn_link="$(build_v2rayn_vless_ws_link "$ip" "$uuid" "example.com" "${path}?ed=2048" "$name")"
+      clash_line="- {name: ${name}, type: vless, server: $ip, port: 443, uuid: ${uuid}, udp: true, tls: true, network: ws, servername: example.com, ws-opts: {path: \"${path}\", headers: {Host: example.com}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
+      qx_line="vless=$ip:443,method=none,password=${uuid},obfs=wss,obfs-host=example.com,obfs-uri=${path}?ed=2048,fast-open=false,udp-relay=true,tag=${name}"
+      ;;
+  esac
+
+  echo -e "\n${C}▸ ${name}${NC}"
+  [ -n "$v2rayn_link" ] && echo -e "  ${D}通用${NC}  ${v2rayn_link}"
+  [ -n "$clash_line" ]  && echo -e "  ${D}Clash${NC} ${clash_line}"
+  [ -n "$qx_line" ]     && echo -e "  ${D}QX${NC}    ${qx_line}"
+  if [ -n "$v2rayn_link" ] && [ -t 1 ]; then
+    echo ""
+    print_terminal_qr "$v2rayn_link" || true
+  fi
 }
 
 # ---------- 主导出函数 ----------
@@ -271,15 +321,24 @@ export_configs() {
   )
   relay_users_nl="$(relay_list_table "$json" | awk -F '\x01' 'NF >= 2 {print $2}' | awk 'NF' | sort -u)"
 
-  local direct_tmp relay_tmp user_dir
+  local direct_tmp relay_tmp user_dir qr_idx_file
   direct_tmp="$(mktemp)"
   relay_tmp="$(mktemp)"
   user_dir="$(mktemp -d)"
+  qr_idx_file="$(mktemp)"
   _export_cleanup() {
     rm -rf "$user_dir" >/dev/null 2>&1 || true
-    rm -f "$direct_tmp" "$relay_tmp" >/dev/null 2>&1 || true
+    rm -f "$direct_tmp" "$relay_tmp" "$qr_idx_file" >/dev/null 2>&1 || true
   }
   trap '_export_cleanup; trap - RETURN' RETURN
+
+  local qr_seq=0 host_fmt
+  host_fmt="$(format_host_for_uri "$ip")"
+  _register_qr_entry() {
+    local label="$1" uri="$2"
+    qr_seq=$((qr_seq + 1))
+    printf '%s\x01%s\x01%s\n' "$qr_seq" "$label" "$uri" >> "$qr_idx_file"
+  }
 
   # 单次 jq 展开全部 inbound × user，减少高频子进程 fork
   while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do
@@ -309,20 +368,22 @@ export_configs() {
         [ -z "$uuid" ] && continue
         reality_public_key="$(printf '%s\n' "$meta_json" | jq -r --arg t "$tag" '.[$t].public_key // ""')"
         [ -n "$reality_public_key" ] || reality_public_key="PUBLIC_KEY_MISSING"
-        v2rayn_link="$(build_v2rayn_vless_reality_link "$ip" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$out_name")"
+        v2rayn_link="$(build_v2rayn_vless_reality_link "$host_fmt" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: vless, server: $ip, port: $port, uuid: $uuid, network: tcp, udp: true, tls: true, flow: ${flow}, servername: $sni, reality-opts: {public-key: $reality_public_key, short-id: '$sid'}, client-fingerprint: chrome}"
           echo -e "  ${D}QX${NC}    vless=$ip:$port, method=none, password=$uuid, obfs=over-tls, obfs-host=$sni, reality-base64-pubkey=$reality_public_key, reality-hex-shortid=$sid, vless-flow=${flow}, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
         ;;
       anytls)
         [ -z "$pass" ] && continue
-        v2rayn_link="$(build_v2rayn_anytls_link "$ip" "$port" "$pass" "$sni" "$out_name")"
+        v2rayn_link="$(build_v2rayn_anytls_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: anytls, server: $ip, port: $port, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
           echo -e "  ${D}QX${NC}    anytls=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
@@ -330,20 +391,22 @@ export_configs() {
       shadowsocks)
         [ -z "$pass" ] && continue
         if [ -n "$server_p" ]; then pw_out="${server_p}:${pass}"; else pw_out="$pass"; fi
-        v2rayn_link="$(build_v2rayn_ss_link "$ip" "$port" "$method" "$pw_out" "$out_name")"
+        v2rayn_link="$(build_v2rayn_ss_link "$host_fmt" "$port" "$method" "$pw_out" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: \"${out_name}\", type: ss, server: $ip, port: ${port}, cipher: ${method}, password: \"${pw_out}\", udp: true}"
           echo -e "  ${D}QX${NC}    shadowsocks=$ip:${port}, method=${method}, password=${pw_out}, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
         ;;
       trojan)
         [ -z "$pass" ] && continue
-        v2rayn_link="$(build_v2rayn_trojan_link "$ip" "$port" "$pass" "$sni" "$out_name")"
+        v2rayn_link="$(build_v2rayn_trojan_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: \"${out_name}\", type: trojan, server: $ip, port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
           echo -e "  ${D}QX${NC}    trojan=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, fast-open=false, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
@@ -351,9 +414,10 @@ export_configs() {
       vmess-ws)
         [ -z "$uuid" ] && continue
         v2rayn_link="$(build_v2rayn_vmess_ws_link "$ip" "$uuid" "$vm_domain" "${path}?ed=2048" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: vmess, server: $ip, port: 443, uuid: ${uuid}, alterId: 0, cipher: auto, udp: true, tls: true, network: ws, servername: ${vm_domain}, ws-opts: {path: \"${path}\", headers: {Host: ${vm_domain}}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
           echo -e "  ${D}QX${NC}    vmess=$ip:443, method=chacha20-poly1305, password=${uuid}, obfs=wss, obfs-host=${vm_domain}, obfs-uri=${path}?ed=2048, fast-open=false, udp-relay=true, tag=${out_name}"
         } >> "$target_file"
@@ -361,9 +425,10 @@ export_configs() {
       vless-ws)
         [ -z "$uuid" ] && continue
         v2rayn_link="$(build_v2rayn_vless_ws_link "$ip" "$uuid" "$ws_domain" "${path}?ed=2048" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: vless, server: $ip, port: 443, uuid: ${uuid}, udp: true, tls: true, network: ws, servername: ${ws_domain}, ws-opts: {path: \"${path}\", headers: {Host: ${ws_domain}}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
           echo -e "  ${D}QX${NC}    vless=$ip:443,method=none,password=${uuid},obfs=wss,obfs-host=${ws_domain},obfs-uri=${path}?ed=2048,fast-open=false,udp-relay=true,tag=${out_name}"
         } >> "$target_file"
@@ -372,13 +437,14 @@ export_configs() {
         [ -z "$pass" ] && continue
         hop_range="$(hy2_export_hop_range "$tag" "$meta_json")"
         if [ -n "$hop_range" ]; then
-          v2rayn_link="$(build_v2rayn_hysteria2_link "$ip" "$hop_range" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
+          v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$hop_range" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
         else
-          v2rayn_link="$(build_v2rayn_hysteria2_link "$ip" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
+          v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
         fi
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           clash_line="  ${D}Clash${NC} - {name: ${out_name}, type: hysteria2, server: $ip, port: $port, password: $pass, sni: $sni, skip-cert-verify: true"
           if [ -n "$obfs_type" ]; then
             clash_line="${clash_line}, obfs: ${obfs_type}, obfs-password: ${obfs_pass}"
@@ -404,19 +470,21 @@ export_configs() {
       tuic)
         [ -z "$uuid" ] && continue
         [ -z "$pass" ] && continue
-        v2rayn_link="$(build_v2rayn_tuic_link "$ip" "$port" "$uuid" "$pass" "$sni" "$out_name")"
+        v2rayn_link="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$out_name")"
+        _register_qr_entry "$out_name" "$v2rayn_link"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}URI${NC}   ${v2rayn_link}"
+          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
+          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
           echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: tuic, server: $ip, port: $port, uuid: $uuid, password: $pass, alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: $sni}"
         } >> "$target_file"
         ;;
       socks)
         [ -z "$name" ] && continue
         [ -z "$pass" ] && continue
+        v2rayn_link="$(build_socks_pairing_uri "$ip" "$port" "$name" "$pass")"
         {
-          echo -e "\n${C}▸ ${out_name}${NC}"
-          echo -e "  ${D}参数${NC}  server=${ip}  port=${port}  username=${name}  password=${pass}"
+          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串）${NC}"
+          echo -e "  ${D}对接串${NC} ${v2rayn_link}"
         } >> "$target_file"
         ;;
     esac
@@ -483,5 +551,39 @@ export_configs() {
   fi
 
   echo ""
-  pause
+  # 交互模式提供二维码查看与刷新公网 IP
+  if [ -t 0 ] && [ -t 1 ]; then
+    local qr_act qr_line qr_id qr_label qr_uri
+    while true; do
+      ui_hr
+      if [ "$qr_seq" -gt 0 ]; then
+        read -r -p "输入编号 [1-${qr_seq}] 查看二维码（r 刷新公网 IP，回车返回）: " qr_act || break
+      else
+        read -r -p "输入 r 刷新公网 IP，回车返回: " qr_act || break
+      fi
+      qr_act="$(trim_ws "${qr_act:-}")"
+      case "$qr_act" in
+        ""|0|q|Q) break ;;
+        r|R)
+          _CACHED_PUBLIC_IP=""
+          ensure_public_ip_cached 1
+          export_configs "$filter_user"
+          return 0
+          ;;
+        *)
+          if [[ "$qr_act" =~ ^[0-9]+$ ]] && [ "$qr_act" -ge 1 ] && [ "$qr_act" -le "$qr_seq" ]; then
+            qr_line="$(awk -F '\x01' -v id="$qr_act" '$1 == id {print; exit}' "$qr_idx_file")"
+            IFS=$'\x01' read -r qr_id qr_label qr_uri <<< "$qr_line"
+            echo -e "\n${C}▸ ${qr_label}${NC}"
+            print_terminal_qr "$qr_uri" || true
+            echo ""
+          else
+            warn "无效编号：$qr_act"
+          fi
+          ;;
+      esac
+    done
+  else
+    pause
+  fi
 }

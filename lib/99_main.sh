@@ -9,25 +9,24 @@ main_menu() {
   ensure_local_script_entrypoint_once
 
   # 首次运行冷启动引导：检测到未安装内核时提供快速入口
-  if ! singbox_command_exists || ! is_script_managed_environment; then
+  if [ -t 0 ] && [ -t 1 ] && { ! singbox_command_exists || ! is_script_managed_environment; }; then
     clear
-    print_rect_title "欢迎使用 Sing-box 管理脚本"
+    print_rect_title "欢迎使用 Sing-box 管理面板  v${SCRIPT_VERSION}"
     echo ""
     echo -e "  ${Y}检测到本机尚未安装 sing-box 内核${NC}"
+    echo -e "  ${D}安装完成后将自动引导你添加第一个节点${NC}"
     echo ""
-    read -r -p "  按回车立即安装（输入 m 进入完整菜单）: " choice
-    if [ "${choice:-}" != "m" ] && [ "${choice:-}" != "M" ]; then
-      install_singbox_menu || true
-      # 安装完成后询问是否添加节点
-      if singbox_command_exists && is_script_managed_environment; then
-        echo ""
-        read -r -p "是否现在添加一个节点？[Y/n]: " add_node
-        if [ "${add_node:-y}" != "n" ] && [ "${add_node:-y}" != "N" ]; then
-          protocol_manager || true
-        fi
-      fi
-      return 0
-    fi
+    local choice
+    read -r -p "  按回车立即安装（输入 m 进入完整菜单，q 退出）: " choice
+    choice="$(trim_ws "${choice:-}")"
+    case "$choice" in
+      q|Q) exit 0 ;;
+      m|M) ;;
+      *)
+        install_or_update_singbox || true
+        # 安装流程内部已引导添加第一个节点；完成后继续进入主菜单，不直接退出
+        ;;
+    esac
   fi
 
   while true; do
@@ -59,14 +58,14 @@ main_menu() {
     echo -e "    ${C}1.${NC} 节点管理       ${D}安装 / 查看 / 删除协议节点${NC}"
     echo -e "    ${C}2.${NC} 中转管理       ${D}全流量转发 / 按网站分流中转${NC}"
     echo -e "    ${C}3.${NC} 用户管理       ${D}多用户管理 / 套餐限额 / 流量统计${NC}${user_badge}"
-    echo -e "    ${C}4.${NC} 导出配置       ${D}Clash / QX / Surge / 通用链接${NC}"
+    echo -e "    ${C}4.${NC} 导出配置       ${D}通用链接 / Clash / QX / 二维码${NC}"
 
     ui_section "系统维护"
     echo -e "    ${C}5.${NC} 安装与卸载     ${D}安装内核 / 检查更新 / 一键卸载${NC}${install_badge}"
     echo -e "    ${C}6.${NC} 系统工具       ${D}重启服务 / 实时日志 / 配置管理${NC}${service_badge}"
 
     ui_section "扩展功能（可选）"
-    echo -e "    ${C}7.${NC} WARP 分流      ${D}通过本地 WireProxy 分流指定网站${NC}"
+    echo -e "    ${C}7.${NC} WARP 分流      ${D}内置 Cloudflare WARP 指定网站分流${NC}"
     echo -e "    ${C}8.${NC} Telegram Bot   ${D}查流量 / 到期提醒 / 远程管理${NC}"
     echo ""
     echo -e "    ${D}0. 退出${NC}"
