@@ -7,7 +7,7 @@
 set -Eeuo pipefail
 
 # -------------------- 版本 --------------------
-SCRIPT_VERSION="7.1.0"
+SCRIPT_VERSION="7.2.0"
 
 # -------------------- 路径常量 --------------------
 CONFIG_FILE="/etc/sing-box/config.json"
@@ -19,6 +19,7 @@ SINGBOX_INSTALL_DIR="/usr/local/bin"
 SINGBOX_BIN="${SINGBOX_INSTALL_DIR}/sing-box"
 SINGBOX_VERSION_STAMP="/etc/sing-box/.installed_release"
 GRPCURL_BIN="/usr/local/bin/grpcurl"
+GRPCURL_PINNED_VERSION="1.9.3"
 V2RAY_API_LISTEN="127.0.0.1:18080"
 V2RAY_PROTO_V2RAY="/etc/sing-box/v2rayapi-v2ray.proto"
 USER_WATCH_CRON_MARK="sb.sh --user-watch"
@@ -59,6 +60,14 @@ say()  { echo -e "${C}•${NC} $*"; }
 ok()   { echo -e "${G}✓${NC} $*"; }
 warn() { echo -e "${Y}!${NC} $*" >&2; }
 err()  { echo -e "${R}✗${NC} $*" >&2; }
+ui_error_friendly() {
+  local summary="$1" advice="${2:-}" detail="${3:-}"
+  err "$summary"
+  [ -n "$advice" ] && echo -e "  ${Y}建议：${NC}${advice}" >&2
+  if [ -n "$detail" ]; then
+    echo -e "  ${D}技术详情：${detail}${NC}" >&2
+  fi
+}
 pause(){ read -r -n 1 -p "按任意键继续..." || true; echo ""; }
 ui_echo(){ printf '%b\n' "$*" >&2; }
 

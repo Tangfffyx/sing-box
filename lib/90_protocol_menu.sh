@@ -87,40 +87,43 @@ port_is_free_for_protocol() {
   return 0
 }
 
-# 自动挑选可用端口：优先默认端口，被占用则在 10000-50000 之间随机挑空闲端口
+# 自动挑选真正空闲的端口：优先默认端口，被占用则在 10000-50000 之间随机挑空闲端口
+# 不排除已有同协议节点，绝不静默占回旧端口；候选耗尽返回 1。
 auto_pick_free_port() {
   local json="$1" proto="$2" preferred="$3"
-  local entry_key candidate tries=0
-  entry_key="$(entry_key_from_parts "$proto" "$preferred")" || return 1
-  if port_is_free_for_protocol "$json" "$proto" "$preferred" "$entry_key"; then
+  local candidate tries=0
+  if port_is_free_for_protocol "$json" "$proto" "$preferred" ""; then
     echo "$preferred"
     return 0
   fi
   while [ "$tries" -lt 40 ]; do
     candidate=$(( 10000 + (RANDOM * 32768 + RANDOM) % 40000 ))
-    entry_key="$(entry_key_from_parts "$proto" "$candidate")" || return 1
-    if port_is_free_for_protocol "$json" "$proto" "$candidate" "$entry_key"; then
+    if port_is_free_for_protocol "$json" "$proto" "$candidate" ""; then
       echo "$candidate"
       return 0
     fi
     tries=$((tries + 1))
   done
-  echo "$preferred"
+  return 1
 }
 
 # 选端口并做冲突检查（含外部进程占用诊断与自动推荐端口）：
-# 成功设置 _INSTALL_PORT/_INSTALL_ENTRY_KEY，返回 0；用户中途返回返回 1。
+# 仅允许真正空闲的端口，避免意外覆盖已有节点；成功设置 _INSTALL_PORT/_INSTALL_ENTRY_KEY，返回 0。
 install_pick_port() {
   local proto="$1" prompt="$2" default="$3" conflict_desc="${4:-已被占用}"
   local port entry_key suggested owner layer t cur_prompt="$prompt" cur_default="$default"
   while true; do
     ask_port_or_return "$cur_prompt" "$cur_default" port || return 1
     entry_key="$(entry_key_from_parts "$proto" "$port")" || return 1
-    if port_conflict_for_protocol "$_INSTALL_JSON" "$proto" "$port" "$entry_key"; then
-      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port")"
-      warn "端口 ${port} ${conflict_desc}，已为你推荐空闲端口 ${suggested}。"
-      cur_default="$suggested"
-      cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+    if port_conflict_for_protocol "$_INSTALL_JSON" "$proto" "$port" ""; then
+      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port" 2>/dev/null || true)"
+      if [ -n "$suggested" ]; then
+        warn "端口 ${port} ${conflict_desc}（已有节点正在使用），已为你推荐空闲端口 ${suggested}。"
+        cur_default="$suggested"
+        cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      else
+        warn "端口 ${port} ${conflict_desc}，请手动输入其他空闲端口（输入 0 返回）。"
+      fi
       continue
     fi
     owner=""
@@ -133,10 +136,14 @@ install_pick_port() {
       owner=""
     done
     if [ -n "$owner" ]; then
-      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port")"
-      warn "端口 ${port} 正被系统进程 ${owner} 占用，已为你推荐空闲端口 ${suggested}。"
-      cur_default="$suggested"
-      cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port" 2>/dev/null || true)"
+      if [ -n "$suggested" ]; then
+        warn "端口 ${port} 正被系统进程 ${owner} 占用，已为你推荐空闲端口 ${suggested}。"
+        cur_default="$suggested"
+        cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      else
+        warn "端口 ${port} 正被系统进程 ${owner} 占用，请手动输入其他空闲端口（输入 0 返回）。"
+      fi
       continue
     fi
     break
@@ -231,7 +238,10 @@ protocol_install_menu() {
     case "$proto" in
       vless-reality)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" vless-reality 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" vless-reality 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts vless-reality "$port")"
           generated_pair="$(generate_reality_keypair_auto 2>/dev/null || true)"
           priv="${generated_pair%%$'\t'*}"
@@ -299,7 +309,10 @@ protocol_install_menu() {
         ;;
       anytls)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" anytls 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" anytls 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts anytls "$port")"
           sni="$(random_pick_tls_domain)"
           pass=""
@@ -322,12 +335,15 @@ protocol_install_menu() {
         ;;
       hysteria2)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" hysteria2 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" hysteria2 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts hysteria2 "$port")"
           sni="$(random_pick_tls_domain)"
           pass=""
           obfs_type="gecko"
-          obfs_pass="$(random_b64_password 16)"
+          obfs_pass="$(random_url_safe_password 16)"
           hop_enabled=1
           hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
           if ! hy2_hop_range_valid "$hop_start" "$hop_end" "$port" || hy2_hop_range_in_use_by_meta "$_meta_snapshot" "$hop_start" "$hop_end" "$entry_key"; then
@@ -349,7 +365,7 @@ protocol_install_menu() {
           obfs_pass=""
           if [ -n "$obfs_type" ]; then
             prompt_password_or_return "混淆密码（回车随机生成）: " obfs_pass || { pause; return 0; }
-            [ -n "$obfs_pass" ] || obfs_pass="$(random_b64_password 16)"
+            [ -n "$obfs_pass" ] || obfs_pass="$(random_url_safe_password 16)"
             param_echo "混淆类型" "$obfs_type"
             param_echo "混淆密码" "$obfs_pass"
           fi
@@ -402,7 +418,10 @@ protocol_install_menu() {
         # SS2022 对时间敏感，自动校准时间
         ensure_system_time_accurate_lightweight "Shadowsocks 2022" || true
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" shadowsocks 8080)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" shadowsocks 8080)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts shadowsocks "$port")"
           pass=""
           say "极速配置 Shadowsocks 2022：端口 ${port}"
@@ -431,15 +450,18 @@ protocol_install_menu() {
         ;;
       socks)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" socks 1080)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" socks 1080)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts socks "$port")"
-          pass="$(random_b64_password 12)"
+          pass="$(random_url_safe_password 16)"
           say "极速配置 SOCKS5（落地机）：端口 ${port}"
         else
           install_pick_port socks "SOCKS 监听端口 (默认: 1080): " "1080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
           port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
           prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
-          [ -n "$pass" ] || pass="$(random_b64_password 12)"
+          [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
         fi
         if ! inbound="$(build_socks_inbound "$port" "$pass")"; then
           err "生成 SOCKS 配置失败，已返回上一级。"
@@ -455,7 +477,10 @@ protocol_install_menu() {
         ;;
       trojan)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" trojan 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" trojan 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts trojan "$port")"
           sni="$(random_pick_tls_domain)"
           pass=""
@@ -481,7 +506,10 @@ protocol_install_menu() {
         ensure_system_time_accurate_lightweight "VMess" || true
         if [ "$install_mode" = "fast" ]; then
           listen="127.0.0.1"
-          port="$(auto_pick_free_port "$_INSTALL_JSON" vmess-ws 8001)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" vmess-ws 8001)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts vmess-ws "$port")"
           path="$(normalize_ws_path "")"
           say "极速配置 vmess-ws：127.0.0.1:${port}，Path ${path}"
@@ -500,7 +528,10 @@ protocol_install_menu() {
       vless-ws)
         if [ "$install_mode" = "fast" ]; then
           listen="127.0.0.1"
-          port="$(auto_pick_free_port "$_INSTALL_JSON" vless-ws 8002)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" vless-ws 8002)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts vless-ws "$port")"
           path="$(normalize_ws_path "")"
           say "极速配置 vless-ws：127.0.0.1:${port}，Path ${path}"
@@ -518,7 +549,10 @@ protocol_install_menu() {
         ;;
       tuic)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" tuic 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" tuic 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts tuic "$port")"
           sni="$(random_pick_tls_domain)"
           pass=""
@@ -807,7 +841,7 @@ protocol_manager() {
         fi
       done < "$_proto_tmp"
     else
-      echo -e "${Y}当前没有任何协议。${NC}"
+      echo -e "  ${Y}这台机器还没有节点，输入 1 即可快速添加第一个。${NC}"
     fi
     rm -f "$_proto_tmp" >/dev/null 2>&1 || true
     echo -e "${B}--------------------------------------------------------${NC}"
@@ -1002,6 +1036,9 @@ singbox_dashboard_summary() {
 singbox_restart() {
   clear
   print_rect_title "重启 sing-box"
+  if singbox_service_active && declare -F user_db_exists >/dev/null 2>&1 && user_db_exists; then
+    run_with_spinner "重启前结算当前流量..." sync_user_usage_counters || true
+  fi
   if run_with_spinner "正在重启 sing-box 并检查状态..." reload_or_restart_singbox_safe; then
     ui_flash_ok "sing-box 已重启并运行正常。"
   else
@@ -1033,6 +1070,9 @@ singbox_start() {
 singbox_stop() {
   clear
   print_rect_title "停止 sing-box"
+  if singbox_service_active && declare -F user_db_exists >/dev/null 2>&1 && user_db_exists; then
+    run_with_spinner "停止前结算当前流量..." sync_user_usage_counters || true
+  fi
   local ok_stop=0
   case "$INIT_SYSTEM" in
     systemd) run_with_spinner "正在停止 sing-box..." systemctl stop sing-box && ok_stop=1 || ok_stop=0 ;;
@@ -1046,6 +1086,84 @@ singbox_stop() {
     echo ""
     pause
   fi
+}
+
+# 精简只读诊断页（零网络请求、天然脱敏：不含链接/密码/UUID/IP/密钥/私钥）
+show_system_diagnostics() {
+  clear
+  print_rect_title "运行诊断与反馈摘要"
+  echo -e "  ${D}说明：以下摘要已自动去除 IP、密码、UUID、节点链接和密钥，可直接复制反馈问题。${NC}"
+  ui_hr
+
+  local core_ver="未安装" svc_state="已停止" cfg_state="未找到"
+  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0
+  local sync_ok_at="暂无记录" sync_err="无" warp_state="未开启" tg_state="未启用"
+  local cron_sync="未安装" cron_daily="未安装"
+
+  if [ -x "$SINGBOX_BIN" ]; then
+    core_ver="$("$SINGBOX_BIN" version 2>/dev/null | awk '/^sing-box version / {print $3; exit}')"
+    [ -n "$core_ver" ] || core_ver="未知"
+  fi
+  if singbox_service_active 2>/dev/null; then
+    svc_state="运行中"
+  fi
+  if [ -s "$CONFIG_FILE" ] && has_cmd sing-box; then
+    if sing-box check -c "$CONFIG_FILE" >/dev/null 2>&1; then
+      cfg_state="校验通过"
+    else
+      cfg_state="校验失败"
+    fi
+  elif [ -e "$CONFIG_FILE" ]; then
+    cfg_state="文件异常或为空"
+  fi
+  if [ -s "$CONFIG_FILE" ] && has_cmd jq; then
+    read -r node_cnt relay_cnt < <(
+      jq -r '[((.inbounds // []) | length), ([.outbounds[]? | select((.tag // "") | startswith("to-"))] | length)] | @tsv' \
+        "$CONFIG_FILE" 2>/dev/null || printf '0\t0\n'
+    )
+  fi
+  if [ -s "$USER_DB_FILE" ] && has_cmd jq; then
+    if jq -e '.enabled == true and (.users.admin != null)' "$USER_DB_FILE" >/dev/null 2>&1; then
+      IFS=$'\x01' read -r user_cnt disabled_cnt sync_ok_at sync_err < <(
+        jq -r '[
+          ((.users // {}) | length | tostring),
+          ([.users // {} | .[] | select(.enabled != true)] | length | tostring),
+          (.meta.last_sync_ok_at // .meta.data_updated_at_text // "暂无记录"),
+          (.meta.last_sync_error // "")
+        ] | join("\u0001")' "$USER_DB_FILE" 2>/dev/null || printf '0\x010\x01暂无记录\x01\n'
+      )
+      [ -n "$sync_ok_at" ] || sync_ok_at="暂无记录"
+      [ -n "$sync_err" ] || sync_err="无"
+    else
+      sync_err="用户数据库格式异常（$USER_DB_FILE）"
+    fi
+  fi
+  if [ -s "$META_FILE" ] && has_cmd jq; then
+    local w_cnt
+    w_cnt="$(jq -r 'if (.warp.mode // "off") == "rules" then ((.warp.rules // []) | length) else 0 end' "$META_FILE" 2>/dev/null || echo 0)"
+    [ "${w_cnt:-0}" -gt 0 ] && warp_state="已配置（${w_cnt} 条规则）"
+  fi
+  if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
+    local tg_en tg_role
+    read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
+    [ "$tg_en" = "true" ] && tg_state="已启用（${tg_role:-未知}）"
+  fi
+  cron_job_installed "$PERIODIC_SYNC_CRON_MARK" 2>/dev/null && cron_sync="已安装"
+  cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" 2>/dev/null && cron_daily="已安装"
+
+  echo "===== Sing-box 诊断摘要（已脱敏）====="
+  echo "脚本版本: v${SCRIPT_VERSION}"
+  echo "内核版本: ${core_ver}"
+  echo "系统环境: $(uname -s)/$(uname -m) | init=${INIT_SYSTEM:-unknown} | pkg=${PKG_MANAGER:-unknown}"
+  echo "服务状态: ${svc_state} | 配置检查: ${cfg_state}"
+  echo "定时任务: 实时同步=${cron_sync} | 日常维护=${cron_daily}"
+  echo "最近同步: ${sync_ok_at}"
+  echo "同步异常: ${sync_err}"
+  echo "节点概况: 节点=${node_cnt} | 中转=${relay_cnt} | 用户=${user_cnt}（停用 ${disabled_cnt}）"
+  echo "扩展功能: WARP=${warp_state} | Telegram=${tg_state}"
+  echo "======================================"
+  echo ""
+  pause
 }
 
 system_tools_menu() {
@@ -1066,7 +1184,8 @@ system_tools_menu() {
     echo -e "  ${C}2.${NC} ${toggle_label}"
     echo -e "  ${C}3.${NC} 查看实时运行日志"
     echo -e "  ${C}4.${NC} 查看当前配置文件"
-    echo -e "  ${Y}5.${NC} 重置全部节点配置 ${D}(清空 config.json)${NC}"
+    echo -e "  ${C}5.${NC} 运行诊断与反馈摘要 ${D}(只读脱敏，方便排查)${NC}"
+    echo -e "  ${Y}6.${NC} 重置全部节点配置 ${D}(清空 config.json)${NC}"
     echo -e "  ${D}0. 返回主菜单${NC}"
     ui_hr
     local act
@@ -1082,7 +1201,8 @@ system_tools_menu() {
         ;;
       3) view_realtime_log ;;
       4) view_config_formatted ;;
-      5) clear_config_json ;;
+      5) show_system_diagnostics ;;
+      6) clear_config_json ;;
       0|q|Q|"") return 0 ;;
       *) warn "无效输入：$act"; sleep 1 ;;
     esac

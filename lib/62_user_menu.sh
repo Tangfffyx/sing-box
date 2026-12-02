@@ -10,113 +10,222 @@ user_package_invalid_return() {
 }
 
 show_user_status_table() {
-  local db_json="$1"
-  local sep=$'\t'
-  local header widths_line row_line
-  local -a rows=()
-  local -a cols=()
+  local db_json="$1" page="${2:-1}" page_size="${3:-0}"
+  local term_cols=80 narrow=0
+  if [ -n "${COLUMNS:-}" ] && [[ "${COLUMNS}" =~ ^[0-9]+$ ]]; then
+    term_cols="$COLUMNS"
+  elif [ -t 1 ] && command -v tput >/dev/null 2>&1; then
+    term_cols="$(tput cols 2>/dev/null || echo 80)"
+  fi
+  [ "$term_cols" -lt 70 ] && narrow=1
 
-  header="用户名${sep}状态${sep}已用 / 套餐${sep}进度${sep}重置日${sep}到期"
-  rows+=("$header")
+  # 单次 jq + 单次 awk 完成整张表的格式化、宽度计算与分页（零逐行子进程）
+  printf '%s\n' "$db_json" | jq -r '
+    .users
+    | to_entries
+    | .[]
+    | (.value.enabled == true) as $en
+    | (.value.disabled_reason // "") as $reason
+    | (if $en then "正常"
+       elif $reason == "quota_exceeded" or $reason == "quota" then "超流量"
+       elif $reason == "expired" then "已过期"
+       else "已停用" end) as $st
+    | ((.value.used_up_bytes // 0) + (.value.used_down_bytes // 0) + (.value.manual_added_bytes // 0)) as $used
+    | (.value.quota_gb // 0) as $qgb
+    | [
+        .key,
+        $st,
+        ($used | tostring),
+        ($qgb | tostring),
+        (if (.value.reset_day // 0) == 0 then "不重置" elif (.value.reset_day // 0) == 32 then "月底" else ((.value.reset_day|tostring) + "号") end),
+        (if (.value.expire_at // "0") == "0" then "永久" else (.value.expire_at // "0") end)
+      ] | join("\u0001")
+  ' | LC_ALL=C awk -F $'\x01' \
+    -v narrow="$narrow" \
+    -v page="$page" \
+    -v page_size="$page_size" \
+    -v c_w="$W" -v c_g="$G" -v c_y="$Y" -v c_r="$R" -v c_d="$D" -v c_nc="$NC" '
+    function dwidth(s,    t, n, i, c, b3, w) {
+      t = s
+      gsub(/\033\[[0-9;]*[A-Za-z]/, "", t)
+      gsub(/\\033\[[0-9;]*[A-Za-z]/, "", t)
+      n = length(t); i = 1; w = 0
+      while (i <= n) {
+        c = substr(t, i, 1)
+        if (c >= " " && c <= "~") { w += 1; i += 1 }
+        else {
+          b3 = substr(t, i, 3)
+          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—") {
+            w += 1; i += 3
+          } else if (c >= "\360") { w += 2; i += 4 }
+          else if (c >= "\340") { w += 2; i += 3 }
+          else if (c >= "\300") { w += 1; i += 2 }
+          else { i += 1 }
+        }
+      }
+      return w
+    }
+    function fmt_bytes(b) {
+      if (b < 1073741824) return sprintf("%.1f MB", b / 1048576.0)
+      if (b < 1099511627776) return sprintf("%.1f GB", b / 1073741824.0)
+      return sprintf("%.1f TB", b / 1099511627776.0)
+    }
+    function mini_bar(pct, width,    filled, i, out) {
+      if (pct < 0) pct = 0
+      if (pct > 100) pct = 100
+      filled = int((pct * width + 50) / 100)
+      if (filled > width) filled = width
+      out = ""
+      for (i = 0; i < filled; i++) out = out "█"
+      for (i = filled; i < width; i++) out = out "░"
+      return out
+    }
+    function pad_cell(text, target,    cur, p) {
+      cur = dwidth(text)
+      if (cur >= target) return text
+      p = target - cur
+      return text sprintf("%*s", p, "")
+    }
+    BEGIN {
+      if (narrow) {
+        ncols = 3
+        h[1] = "用户名"; h[2] = "状态"; h[3] = "已用/额度"
+      } else {
+        ncols = 6
+        h[1] = "用户名"; h[2] = "状态"; h[3] = "已用 / 套餐"; h[4] = "进度"; h[5] = "重置日"; h[6] = "到期"
+      }
+      for (k = 1; k <= ncols; k++) maxw[k] = dwidth(h[k])
+      total = 0
+    }
+    NF >= 6 {
+      total++
+      raw_name[total] = $1
+      raw_st[total] = $2
+      raw_used[total] = $3 + 0
+      raw_qgb[total] = $4 + 0
+      raw_reset[total] = $5
+      raw_expire[total] = $6
+    }
+    END {
+      if (page_size > 0 && total > page_size) {
+        total_pages = int((total + page_size - 1) / page_size)
+        if (page < 1) page = 1
+        if (page > total_pages) page = total_pages
+        start_i = (page - 1) * page_size + 1
+        end_i = start_i + page_size - 1
+        if (end_i > total) end_i = total
+      } else {
+        total_pages = 1
+        page = 1
+        start_i = 1
+        end_i = total
+      }
 
-  while IFS= read -r row_line; do
-    [ -n "$row_line" ] && rows+=("$row_line")
-  done < <(
-    printf '%s\n' "$db_json" | jq -r '
-      .users
-      | to_entries
-      | .[]
-      | (.value.enabled == true) as $en
-      | (.value.disabled_reason // "") as $reason
-      | (if $en then "正常"
-         elif $reason == "quota_exceeded" or $reason == "quota" then "超流量"
-         elif $reason == "expired" then "已过期"
-         else "已停用" end) as $st
-      | ((.value.used_up_bytes // 0) + (.value.used_down_bytes // 0) + (.value.manual_added_bytes // 0)) as $used
-      | (.value.quota_gb // 0) as $qgb
-      | [
-          .key,
-          $st,
-          ($used | tostring),
-          ($qgb | tostring),
-          (if (.value.reset_day // 0) == 0 then "不重置" elif (.value.reset_day // 0) == 32 then "月底" else ((.value.reset_day|tostring) + "号") end),
-          (if (.value.expire_at // "0") == "0" then "永久" else (.value.expire_at // "0") end)
-        ] | join("\u0001")
-    ' | while IFS=$'\x01' read -r c_name c_status c_used c_qgb c_reset c_expire; do
-          local used_txt usage_col bar_col pct status_colored
-          used_txt="$(format_bytes_human "$c_used")"
+      shown = 0
+      for (idx = start_i; idx <= end_i; idx++) {
+        shown++
+        name = raw_name[idx]
+        st = raw_st[idx]
+        used = raw_used[idx]
+        qgb = raw_qgb[idx]
 
-          # 状态列语义配色
-          if [ "$c_status" = "正常" ]; then
-            status_colored="${G}正常${NC}"
-          elif [ "$c_status" = "超流量" ]; then
-            status_colored="${R}超流量${NC}"
-          elif [ "$c_status" = "已过期" ]; then
-            status_colored="${R}已过期${NC}"
-          else
-            status_colored="${D}${c_status}${NC}"
-          fi
+        if (st == "正常") st_col = c_g st c_nc
+        else if (st == "超流量" || st == "已过期") st_col = c_r st c_nc
+        else st_col = c_d st c_nc
 
-          if [ "${c_qgb:-0}" -gt 0 ] 2>/dev/null; then
-            usage_col="${used_txt} / ${c_qgb}GB"
-            pct="$(awk -v u="$c_used" -v q="$c_qgb" 'BEGIN {
-              p = (u * 100.0) / (q * 1073741824.0);
-              if (p < 0) p = 0;
-              if (p > 100) p = 100;
-              printf "%d", p + 0.5;
-            }')"
-            # 进度条语义配色：<80% 绿，80-99% 黄，≥100% 红
-            if [ "$pct" -ge 100 ]; then
-              bar_col="${R}$(ui_mini_bar "$pct" 8) ${pct}%${NC}"
-            elif [ "$pct" -ge 80 ]; then
-              bar_col="${Y}$(ui_mini_bar "$pct" 8) ${pct}%${NC}"
-            else
-              bar_col="${G}$(ui_mini_bar "$pct" 8) ${pct}%${NC}"
-            fi
-          else
-            usage_col="${used_txt} / 不限"
-            bar_col="—"
-          fi
-          printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$c_name" "$status_colored" "$usage_col" "$bar_col" "$c_reset" "$c_expire"
-      done
-  )
+        used_txt = fmt_bytes(used)
+        if (qgb > 0) {
+          usage_col = narrow ? (used_txt "/" qgb "G") : (used_txt " / " qgb "GB")
+          pct = int((used * 100.0) / (qgb * 1073741824.0) + 0.5)
+          if (pct < 0) pct = 0
+          if (pct > 100) pct = 100
+          b = mini_bar(pct, 8) " " pct "%"
+          if (pct >= 100) bar_col = c_r b c_nc
+          else if (pct >= 80) bar_col = c_y b c_nc
+          else bar_col = c_g b c_nc
+        } else {
+          usage_col = narrow ? (used_txt "/不限") : (used_txt " / 不限")
+          bar_col = "—"
+        }
 
-  widths_line="$(table_compute_widths "$sep" "${rows[@]}")"
+        cell[shown, 1] = name
+        cell[shown, 2] = st_col
+        cell[shown, 3] = usage_col
+        if (!narrow) {
+          cell[shown, 4] = bar_col
+          cell[shown, 5] = raw_reset[idx]
+          cell[shown, 6] = raw_expire[idx]
+        }
+        for (k = 1; k <= ncols; k++) {
+          cw = dwidth(cell[shown, k])
+          if (cw > maxw[k]) maxw[k] = cw
+        }
+      }
 
-  IFS="$sep" read -r -a cols <<< "$header"
-  local header_line divider_line divider_width
-  header_line="$(table_print_row "$widths_line" "${cols[@]}")"
-  divider_width="$(text_display_width "$header_line")"
-  divider_line=""
-  local i
-  for ((i=0; i<divider_width; i++)); do divider_line+="─"; done
+      gap = narrow ? 1 : 2
+      total_w = 0
+      for (k = 1; k <= ncols; k++) {
+        colw[k] = maxw[k] + (k < ncols ? gap : 0)
+        total_w += colw[k]
+      }
+      div = ""
+      for (i = 0; i < total_w; i++) div = div "─"
 
-  ui_echo "${W}${header_line}${NC}"
-  ui_echo "${D}${divider_line}${NC}"
+      hdr = ""
+      for (k = 1; k <= ncols; k++) hdr = hdr pad_cell(h[k], colw[k])
+      printf "%s%s%s\n", c_w, hdr, c_nc
+      printf "%s%s%s\n", c_d, div, c_nc
 
-  for row_line in "${rows[@]:1}"; do
-    IFS="$sep" read -r -a cols <<< "$row_line"
-    table_print_row "$widths_line" "${cols[@]}"
-  done
-
-  ui_echo "${D}${divider_line}${NC}"
+      for (r = 1; r <= shown; r++) {
+        line = ""
+        for (k = 1; k <= ncols; k++) line = line pad_cell(cell[r, k], colw[k])
+        printf "%s\n", line
+      }
+      printf "%s%s%s\n", c_d, div, c_nc
+      if (total_pages > 1) {
+        printf "  %s第 %d / %d 页（共 %d 位用户，输入 n 下一页 / p 上一页）%s\n", c_d, page, total_pages, total, c_nc
+      }
+    }
+  '
 }
 
 show_user_detail_card() {
   local db_json="$1" username="$2"
-  local up down manual total
-  IFS=$'\x01' read -r up down manual total < <(
+  local up down manual total qgb reset_day expire_at enabled reason
+  IFS=$'\x01' read -r up down manual total qgb reset_day expire_at enabled reason < <(
     printf '%s\n' "$db_json" | jq -r --arg u "$username" '
       .users[$u] as $v
       | [
           (($v.used_up_bytes // 0) | tostring),
           (($v.used_down_bytes // 0) | tostring),
           (($v.manual_added_bytes // 0) | tostring),
-          ((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0)) | tostring)
+          ((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0)) | tostring),
+          (($v.quota_gb // 0) | tostring),
+          (($v.reset_day // 0) | tostring),
+          ($v.expire_at // "0"),
+          (($v.enabled == true) | tostring),
+          ($v.disabled_reason // "")
         ] | join("\u0001")
     '
   )
+  local st_txt quota_txt
+  if [ "$enabled" = "true" ]; then
+    st_txt="${G}正常${NC}"
+  elif [ "$reason" = "quota_exceeded" ] || [ "$reason" = "quota" ]; then
+    st_txt="${R}超流量停用${NC}"
+  elif [ "$reason" = "expired" ]; then
+    st_txt="${R}已过期停用${NC}"
+  else
+    st_txt="${D}已手动停用${NC}"
+  fi
+  if [ "${qgb:-0}" -gt 0 ] 2>/dev/null; then
+    quota_txt="$(format_bytes_human "$total") / ${qgb}GB"
+  else
+    quota_txt="$(format_bytes_human "$total") / 不限"
+  fi
+  printf '  %b用户状态：%b%b  ·  %b额度：%b%b%s%b\n' "$D" "$NC" "$st_txt" "$D" "$NC" "$W" "$quota_txt" "$NC"
+  printf '  %b账期设置：%b重置日 %b%s%b  ·  到期 %b%s%b\n' \
+    "$D" "$NC" "$C" "$(reset_day_text "$reset_day")" "$NC" "$C" "$(expire_text "$expire_at")" "$NC"
   printf '  %b流量明细：%b上传 %b%s%b · 下载 %b%s%b · 补正 %b%s%b · 合计 %b%s%b\n' \
     "$D" "$NC" "$C" "$(format_bytes_human "$up")" "$NC" \
     "$C" "$(format_bytes_human "$down")" "$NC" \
@@ -588,7 +697,6 @@ user_manage_single() {
     json="$(config_load)"
     clear
     print_rect_title "管理用户 · ${username}"
-    show_user_status_table "$db_json"
     show_user_detail_card "$db_json" "$username"
     [ $is_admin -eq 1 ] && echo -e "  ${D}admin 为系统默认管理员，不可删除，拥有全部节点权限。${NC}"
     show_user_allowed_nodes "$db_json" "$username"
@@ -736,21 +844,25 @@ user_delete_menu() {
 user_manager_menu() {
   if ! user_db_exists; then
     init_manager_env || { pause; return 0; }
-    # 自愈：6.1.5 安装事务把 ensure_user_manager_ready 失败改成 warn，
-    # 这里给用户管理菜单一个"进入时重试创建"的机会，避免用户卡在死循环。
     ensure_user_manager_ready || {
-      err "用户数据库初始化失败，请检查 $USER_DB_FILE 所在磁盘和权限后再试。"
       pause
       return 0
     }
   fi
+  local page=1 page_size=20 total_users=0 total_pages=1
   while true; do
     sync_user_usage_counters >/dev/null 2>&1 || true
     local db_json
     db_json="$(user_db_load)"
+    total_users="$(printf '%s\n' "$db_json" | jq -r '.users | length' 2>/dev/null || echo 0)"
+    total_pages=$(( (total_users + page_size - 1) / page_size ))
+    [ "$total_pages" -lt 1 ] && total_pages=1
+    [ "$page" -gt "$total_pages" ] && page="$total_pages"
+    [ "$page" -lt 1 ] && page=1
     clear
     print_rect_title "用户与流量管理"
-    show_user_status_table "$db_json"
+    echo -e "  ${D}说明：给不同人分配独立链接、流量上限和到期时间，超额或到期自动停用。${NC}"
+    show_user_status_table "$db_json" "$page" "$page_size"
     echo -e "  ${C}1.${NC} 新增用户"
     echo -e "  ${C}2.${NC} 管理用户 ${D}(启停 / 套餐 / 续期 / 权限 / 导链接)${NC}"
     echo -e "  ${R}3.${NC} 删除用户"
@@ -761,6 +873,16 @@ user_manager_menu() {
       1) user_add_menu || true ;;
       2) user_select_and_manage_menu || true ;;
       3) user_delete_menu || true ;;
+      n|N)
+        if [ "$total_pages" -gt 1 ] && [ "$page" -lt "$total_pages" ]; then
+          page=$((page + 1))
+        fi
+        ;;
+      p|P)
+        if [ "$total_pages" -gt 1 ] && [ "$page" -gt 1 ]; then
+          page=$((page - 1))
+        fi
+        ;;
       0|q|Q|"") return 0 ;;
       *) warn "无效输入：$act"; sleep 1 ;;
     esac

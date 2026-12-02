@@ -29,6 +29,49 @@ random_b64_password() {
   [ -n "$value" ] && echo "$value"
 }
 
+# 生成 URL 安全的随机密码（仅含字母与数字，避免 / + = @ : 截断通用链接或对接串）
+random_url_safe_password() {
+  local length="${1:-16}" value="" chunk
+  while [ "${#value}" -lt "$length" ]; do
+    chunk="$(openssl rand -base64 $((length * 2)) 2>/dev/null | tr -dc 'A-Za-z0-9' || true)"
+    if [ -z "$chunk" ]; then
+      chunk="$(head -c $((length * 4)) /dev/urandom 2>/dev/null | tr -dc 'A-Za-z0-9' || true)"
+    fi
+    [ -n "$chunk" ] || break
+    value="${value}${chunk}"
+  done
+  [ "${#value}" -ge "$length" ] && printf '%s\n' "${value:0:$length}"
+}
+
+# URL 解码（纯 awk 实现，兼容 %XX 编码与未编码的存量字符串）
+url_decode() {
+  printf '%s' "${1:-}" | LC_ALL=C awk '
+    BEGIN {
+      for (i = 0; i < 256; i++) ord[sprintf("%02X", i)] = sprintf("%c", i)
+    }
+    {
+      s = $0
+      out = ""
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "%" && i + 2 <= n) {
+          hex = toupper(substr(s, i + 1, 2))
+          if (hex in ord) {
+            out = out ord[hex]
+            i += 3
+            continue
+          }
+        }
+        out = out c
+        i += 1
+      }
+      printf "%s", out
+    }
+  '
+}
+
 run_with_timeout() {
   local seconds="$1"
   shift
@@ -42,7 +85,7 @@ run_with_timeout() {
 download_file() {
   local url="$1" output="$2" connect_timeout="${3:-20}" retry_count="${4:-3}" label="${5:-正在下载}"
   if [ ! -t 1 ] || [ ! -t 2 ]; then
-    curl -fsSL --connect-timeout "$connect_timeout" --retry "$retry_count" "$url" -o "$output" >/dev/null 2>&1
+    curl -fsSL --connect-timeout "$connect_timeout" --speed-limit 1024 --speed-time 20 --retry "$retry_count" "$url" -o "$output" >/dev/null 2>&1
     return $?
   fi
 
@@ -52,7 +95,7 @@ download_file() {
   tmp_err="$(mktemp /tmp/sb-download-err.XXXXXX)" || return 1
   rm -f "$output" >/dev/null 2>&1 || true
 
-  curl -fsSL --connect-timeout "$connect_timeout" --retry "$retry_count" "$url" -o "$output" 2>"$tmp_err" &
+  curl -fsSL --connect-timeout "$connect_timeout" --speed-limit 1024 --speed-time 20 --retry "$retry_count" "$url" -o "$output" 2>"$tmp_err" &
   curl_pid=$!
   while kill -0 "$curl_pid" 2>/dev/null; do
     size="$(file_size_bytes "$output")"
@@ -78,7 +121,7 @@ download_file() {
     size="$(file_size_bytes "$output")"
     printf '%b✓%b %s完成 %b(%s)%b\n' "$G" "$NC" "$label" "$D" "$(format_download_bytes "$size")" "$NC" >&2
   else
-    printf '%b✗%b %s失败\n' "$R" "$NC" "$label" >&2
+    printf '%b✗%b %s失败（网络中断、超时或传输过慢，请稍后重试）\n' "$R" "$NC" "$label" >&2
     if [ -s "$tmp_err" ]; then
       sed 's/^/  /' "$tmp_err" >&2
     fi
@@ -141,8 +184,10 @@ print_download_progress() {
       "$(format_download_bytes "$size")" "$(format_download_bytes "$total")" "$speed_txt" "$eta_txt" >&2
   else
     local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
-    printf '\r%b%s%b %s  %s%s\033[K' \
-      "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$(format_download_bytes "$size")" "$speed_txt" >&2
+    local elapsed_txt=""
+    [ "${tick:-0}" -gt 0 ] && elapsed_txt="  已用 ${tick}s"
+    printf '\r%b%s%b %s  %s%s%s\033[K' \
+      "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$(format_download_bytes "$size")" "$speed_txt" "$elapsed_txt" >&2
   fi
 }
 
@@ -519,19 +564,28 @@ backup_corrupt_json_file() {
   ts="$(date +%Y%m%d_%H%M%S)"
   backup="${path}.corrupt.${ts}"
   if [ ! -e "$backup" ]; then
-    cp -a "$path" "$backup" 2>/dev/null || true
-    warn "检测到文件格式损坏，已自动备份到：${backup}" >&2
+    if cp -a "$path" "$backup" 2>/dev/null; then
+      warn "检测到文件格式损坏，已自动备份到：${backup}" >&2
+      return 0
+    else
+      err "检测到文件格式损坏，但自动备份失败（请检查磁盘空间或权限）：${path}" >&2
+      return 1
+    fi
   fi
 }
 
 atomic_write_json_file() {
   local target="$1" json="$2" label="${3:-数据文件}"
   local dir tmp_file
+  if [ -z "$json" ] || ! printf '%s' "$json" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    err "${label}内容为空或格式无效，已放弃写入以保护现有数据。"
+    return 1
+  fi
   dir="$(dirname "$target")"
   mkdir -p "$dir" || return 1
   chmod 700 "$dir" 2>/dev/null || true
   tmp_file="$(mktemp "${target}.tmp.XXXXXX")" || return 1
-  if printf '%s\n' "$json" | jq . > "$tmp_file"; then
+  if printf '%s\n' "$json" | jq . > "$tmp_file" && [ -s "$tmp_file" ]; then
     chmod 600 "$tmp_file" 2>/dev/null || true
     if ! mv -f "$tmp_file" "$target"; then
       err "${label}写入失败：${target}"

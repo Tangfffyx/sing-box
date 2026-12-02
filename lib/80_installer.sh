@@ -9,14 +9,19 @@
 
 _install_core_deps_quiet() {
   local _PKG_INSTALL_QUIET=1
-  install_pkg curl
-  install_pkg jq
-  install_pkg openssl
-  install_pkg tar
+  local -a pkgs=(curl jq openssl tar)
   case "$PKG_MANAGER" in
-    apt) install_pkg ca-certificates; install_pkg gnupg; install_pkg gzip; install_pkg util-linux ;;
-    apk) install_pkg ca-certificates; install_pkg gcompat; install_pkg flock ;;
+    apt) pkgs+=(ca-certificates gnupg gzip util-linux) ;;
+    apk) pkgs+=(ca-certificates gcompat flock) ;;
   esac
+  local pkg
+  for pkg in "${pkgs[@]}"; do
+    if ! install_pkg "$pkg"; then
+      err "必备依赖安装失败：${pkg}（请检查网络或软件源后重试）"
+      return 1
+    fi
+  done
+  return 0
 }
 
 ensure_deps_for_installer() {
@@ -158,17 +163,35 @@ resolve_current_script_file() {
 }
 
 write_local_script_entrypoint() {
-  mkdir -p /usr/local/bin
-  local source_file
+  mkdir -p /usr/local/bin "$(dirname "$SB_TARGET_SCRIPT")"
+  local source_file tmp_target
   source_file="$(resolve_current_script_file)" || {
     warn "快捷命令 s 安装失败：无法读取当前脚本。"
     return 1
   }
   if [ "$source_file" != "$SB_TARGET_SCRIPT" ]; then
-    cp -f "$source_file" "$SB_TARGET_SCRIPT" || {
-      warn "快捷命令 s 安装失败：无法写入 $SB_TARGET_SCRIPT"
+    if ! bash -n "$source_file" 2>/dev/null; then
+      warn "快捷命令 s 更新已中止：当前脚本语法校验未通过。"
       return 1
-    }
+    fi
+    if [ ! -s "$SB_TARGET_SCRIPT" ] || ! cmp -s "$source_file" "$SB_TARGET_SCRIPT"; then
+      [ -s "$SB_TARGET_SCRIPT" ] && cp -a "$SB_TARGET_SCRIPT" "${SB_TARGET_SCRIPT}.bak" 2>/dev/null || true
+      tmp_target="$(mktemp "${SB_TARGET_SCRIPT}.tmp.XXXXXX")" || {
+        warn "快捷命令 s 安装失败：无法创建临时文件。"
+        return 1
+      }
+      if ! cp -f "$source_file" "$tmp_target"; then
+        rm -f "$tmp_target" >/dev/null 2>&1 || true
+        warn "快捷命令 s 安装失败：无法写入 $SB_TARGET_SCRIPT"
+        return 1
+      fi
+      chmod +x "$tmp_target" >/dev/null 2>&1 || true
+      if ! mv -f "$tmp_target" "$SB_TARGET_SCRIPT"; then
+        rm -f "$tmp_target" >/dev/null 2>&1 || true
+        warn "快捷命令 s 安装失败：原子替换 $SB_TARGET_SCRIPT 失败。"
+        return 1
+      fi
+    fi
   fi
   chmod +x "$SB_TARGET_SCRIPT" >/dev/null 2>&1 || true
   install_sb_shortcut
@@ -183,8 +206,67 @@ EOF2
 }
 
 ensure_local_script_entrypoint_once() {
-  [ -s "$SB_TARGET_SCRIPT" ] && [ -x "$SB_SHORTCUT" ] && return 0
+  local source_file=""
+  source_file="$(resolve_current_script_file 2>/dev/null || true)"
+  if [ -s "$SB_TARGET_SCRIPT" ] && [ -x "$SB_SHORTCUT" ]; then
+    if [ -z "$source_file" ] || [ "$source_file" = "$SB_TARGET_SCRIPT" ] || cmp -s "$source_file" "$SB_TARGET_SCRIPT"; then
+      return 0
+    fi
+  fi
   write_local_script_entrypoint >/dev/null 2>&1 || true
+}
+
+# 独立原子更新管理脚本（临时文件下载 + 语法校验 + 备份旧版 + 原子切换，不影响运行中的 sing-box）
+update_management_script() {
+  require_root
+  clear
+  print_rect_title "更新管理脚本"
+  param_echo "当前脚本版本" "v${SCRIPT_VERSION}"
+  echo ""
+  local repo="${SINGBOX_RELEASE_REPO:-Tangfffyx/sing-box}"
+  local url="https://raw.githubusercontent.com/${repo}/main/sb.sh"
+  local target_dir tmp_file remote_ver
+  target_dir="$(dirname "$SB_TARGET_SCRIPT")"
+  mkdir -p "$target_dir" || { err "无法创建目录：$target_dir"; pause; return 1; }
+  tmp_file="$(mktemp "${SB_TARGET_SCRIPT}.dl.XXXXXX")" || { err "无法创建临时文件。"; pause; return 1; }
+
+  if ! download_file "$url" "$tmp_file" 20 3 "下载最新管理脚本"; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    pause
+    return 1
+  fi
+  if ! bash -n "$tmp_file" 2>/dev/null; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    err "下载的脚本语法校验失败，已保留原脚本不变。"
+    pause
+    return 1
+  fi
+  remote_ver="$(grep -E '^SCRIPT_VERSION=' "$tmp_file" | head -n1 | sed -E 's/^[^"]*"([^"]+)".*/\1/' || true)"
+  if [ -z "$remote_ver" ]; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    err "下载的文件不是有效的 sing-box 管理脚本，已放弃更新。"
+    pause
+    return 1
+  fi
+  if [ -s "$SB_TARGET_SCRIPT" ] && cmp -s "$tmp_file" "$SB_TARGET_SCRIPT"; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    ok "当前管理脚本已是最新版本 (v${remote_ver})，无需更新。"
+    pause
+    return 0
+  fi
+  [ -s "$SB_TARGET_SCRIPT" ] && cp -a "$SB_TARGET_SCRIPT" "${SB_TARGET_SCRIPT}.bak" 2>/dev/null || true
+  chmod +x "$tmp_file" >/dev/null 2>&1 || true
+  if ! mv -f "$tmp_file" "$SB_TARGET_SCRIPT"; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    err "替换脚本失败：$SB_TARGET_SCRIPT"
+    pause
+    return 1
+  fi
+  install_sb_shortcut
+  ok "管理脚本已更新为 v${remote_ver}（旧版备份在 ${SB_TARGET_SCRIPT}.bak）。"
+  say "下次输入 s 将使用新版本脚本，运行中的节点不受影响。"
+  pause
+  return 0
 }
 
 ensure_sb_shortcut() {
@@ -663,7 +745,7 @@ install_or_update_singbox() {
   if [ "${inbound_cnt:-0}" -eq 0 ]; then
     echo ""
     if ask_confirm_default_yes "当前还没有任何节点，是否现在添加第一个节点？[Y/n]: "; then
-      protocol_manager || true
+      protocol_install_menu "$(config_load)" || true
       return 0
     fi
   else
@@ -1130,17 +1212,20 @@ install_and_uninstall_menu() {
   while true; do
     clear
     print_rect_title "安装 / 更新 / 卸载"
+    printf '  %b脚本版本：%b%bv%s%b\n' "$D" "$NC" "$C" "$SCRIPT_VERSION" "$NC"
     singbox_status_summary
     ui_hr
-    echo -e "  ${C}1.${NC} 安装或更新 sing-box"
-    echo -e "  ${R}2.${NC} 卸载 sing-box"
+    echo -e "  ${C}1.${NC} 安装或更新 sing-box 内核"
+    echo -e "  ${C}2.${NC} 仅更新管理脚本 ${D}(不影响运行中的节点)${NC}"
+    echo -e "  ${R}3.${NC} 卸载 sing-box"
     echo -e "  ${D}0. 返回主菜单${NC}"
     ui_hr
     local opt
     read -r -p "请选择操作（回车返回）: " opt
     case "${opt:-}" in
       1) install_or_update_singbox || true ;;
-      2) uninstall_singbox_keep_config || true ;;
+      2) update_management_script || true ;;
+      3) uninstall_singbox_keep_config || true ;;
       ""|0|q|Q) return 0 ;;
       *) warn "无效输入：$opt"; sleep 1 ;;
     esac

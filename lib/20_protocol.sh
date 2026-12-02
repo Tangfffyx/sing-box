@@ -326,7 +326,7 @@ build_anytls_inbound() {
   local port="$1" sni="$2" pass="${3:-}"
   local entry_key crt key
   entry_key="$(entry_key_from_parts anytls "$port")"
-  [ -n "$pass" ] || pass="$(random_b64_password 16)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "anytls" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
   jq -n --arg tag "$entry_key" --arg pass "$pass" --arg sni "$sni" --arg crt "$crt" --arg key "$key" --argjson port "$port" '
@@ -371,7 +371,7 @@ build_trojan_inbound() {
   local port="$1" sni="$2" pass="${3:-}"
   local entry_key crt key
   entry_key="$(entry_key_from_parts trojan "$port")"
-  [ -n "$pass" ] || pass="$(random_b64_password 16)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "trojan" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
   jq -n --arg tag "$entry_key" --arg pass "$pass" --arg sni "$sni" --arg crt "$crt" --arg key "$key" --argjson port "$port" '
@@ -431,7 +431,7 @@ build_tuic_inbound() {
   local entry_key uuid crt key
   entry_key="$(entry_key_from_parts tuic "$port")"
   uuid="$(sing-box generate uuid)"
-  [ -n "$pass" ] || pass="$(random_b64_password 12)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "tuic" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
   jq -n --arg tag "$entry_key" --arg uuid "$uuid" --arg pass "$pass" --arg sni "$sni" --arg crt "$crt" --arg key "$key" --argjson port "$port" '
@@ -455,9 +455,9 @@ build_hysteria2_inbound() {
     ""|salamander|gecko) ;;
     *) err "不支持的 Hysteria2 混淆类型：$obfs_type（仅支持 salamander/gecko/不启用）。"; return 1 ;;
   esac
-  [ -n "$pass" ] || pass="$(random_b64_password 16)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   if [ -n "$obfs_type" ]; then
-    [ -n "$obfs_pass" ] || obfs_pass="$(random_b64_password 16)"
+    [ -n "$obfs_pass" ] || obfs_pass="$(random_url_safe_password 16)"
   fi
   tls_cert_for_prefix "hy2" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
@@ -483,7 +483,7 @@ build_socks_inbound() {
   local port="$1" password="${2:-}"
   local entry_key
   entry_key="$(entry_key_from_parts socks "$port")"
-  [ -n "$password" ] || password="$(random_b64_password 12)"
+  [ -n "$password" ] || password="$(random_url_safe_password 16)"
   jq -n --arg tag "$entry_key" --arg password "$password" --argjson port "$port" '
     {
       "type":"socks",
@@ -512,14 +512,17 @@ build_user_object_from_inbound() {
     vmess)
       jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid,alterId:0}'
       ;;
-    shadowsocks|anytls|trojan|hysteria2)
+    shadowsocks)
       jq -n --arg name "$full_name" --arg pass "$(random_b64_password 16)" '{name:$name,password:$pass}'
       ;;
+    anytls|trojan|hysteria2)
+      jq -n --arg name "$full_name" --arg pass "$(random_url_safe_password 16)" '{name:$name,password:$pass}'
+      ;;
     tuic)
-      jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" --arg pass "$(random_b64_password 12)" '{name:$name,uuid:$uuid,password:$pass}'
+      jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" --arg pass "$(random_url_safe_password 16)" '{name:$name,uuid:$uuid,password:$pass}'
       ;;
     socks)
-      jq -n --arg username "$full_name" --arg pass "$(random_b64_password 12)" '{username:$username,password:$pass}'
+      jq -n --arg username "$full_name" --arg pass "$(random_url_safe_password 16)" '{username:$username,password:$pass}'
       ;;
     *)
       return 1

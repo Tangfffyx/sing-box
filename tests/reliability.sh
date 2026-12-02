@@ -274,6 +274,75 @@ test_v71_fixes() {
   declare -F install_or_update_singbox >/dev/null
 }
 
+test_v72_fixes() {
+  # 1. atomic_write_json_file 拒绝空字符串与非对象，绝不写 0 字节覆盖
+  local dir="$TEST_TMP/v72"
+  mkdir -p "$dir"
+  local f="$dir/sample.json"
+  echo '{"keep":true}' > "$f"
+  if atomic_write_json_file "$f" "" "empty" 2>/dev/null; then return 1; fi
+  if atomic_write_json_file "$f" '[]' "arr" 2>/dev/null; then return 1; fi
+  assert_json "$(cat "$f")" '.keep == true'
+
+  # 2. 已有用户库缺 admin 或为空时，ensure_user_manager_ready 绝不覆盖原文件
+  USER_DB_FILE="$dir/users.json"
+  CONFIG_FILE="$dir/config.json"
+  echo '{"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}' > "$CONFIG_FILE"
+  echo '{"enabled":true,"users":{"alice":{"enabled":true,"used_up_bytes":999}}}' > "$USER_DB_FILE"
+  init_manager_env() { :; }
+  if ensure_user_manager_ready 2>/dev/null; then return 1; fi
+  assert_json "$(cat "$USER_DB_FILE")" '.users.alice.used_up_bytes == 999'
+
+  # 已有 config.json 损坏时，config_ensure_exists 保留原字节不覆盖
+  printf '{broken-cfg' > "$CONFIG_FILE"
+  if config_ensure_exists 2>/dev/null; then return 1; fi
+  [ "$(cat "$CONFIG_FILE")" = '{broken-cfg' ]
+
+  # 3. URL 安全随机密码与 URL 解码
+  local pw
+  pw="$(random_url_safe_password 20)"
+  [ "${#pw}" -eq 20 ]
+  [[ "$pw" =~ ^[A-Za-z0-9]+$ ]]
+  [ "$(url_decode 'a%2Fb%2Bc%3Dd%40e')" = 'a/b+c=d@e' ]
+  [ "$(url_decode 'legacy/pass+123')" = 'legacy/pass+123' ]
+
+  # 4. SOCKS5 停用再恢复保留原密码（凭据持久化在 user_db）
+  if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+    source "$ROOT/lib/20_protocol.sh"
+    meta_load() { echo '{}'; }
+    relay_list_table() { :; }
+    local cfg db1 db2 cfg_on cfg_off cfg_back p1 p2
+    cfg='{"inbounds":[{"type":"socks","tag":"socks-1080","listen":"::","listen_port":1080,"users":[{"username":"socks-1080","password":"AdminPass1"},{"username":"socks-1080@bob","password":"BobOriginal99"}]}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}'
+    db1='{"enabled":true,"users":{"admin":{"enabled":true,"allow_all_nodes":true,"nodes":[]},"bob":{"enabled":true,"allow_all_nodes":true,"nodes":[]}}}'
+    cfg_on="$(user_manager_apply_to_json "$cfg" "$db1" '{}')"
+    db1="$(user_db_capture_credentials_from_config "$db1" "$cfg_on")"
+    p1="$(printf '%s' "$cfg_on" | jq -r '.inbounds[0].users[] | select(.username=="socks-1080@bob") | .password')"
+    [ "$p1" = "BobOriginal99" ]
+    db2="$(printf '%s' "$db1" | jq '.users.bob.enabled=false')"
+    cfg_off="$(user_manager_apply_to_json "$cfg_on" "$db2" '{}')"
+    assert_json "$cfg_off" '[.inbounds[0].users[] | select(.username=="socks-1080@bob")] | length == 0'
+    cfg_back="$(user_manager_apply_to_json "$cfg_off" "$db1" '{}')"
+    p2="$(printf '%s' "$cfg_back" | jq -r '.inbounds[0].users[] | select(.username=="socks-1080@bob") | .password')"
+    [ "$p2" = "BobOriginal99" ]
+
+    # 5. auto_pick_free_port 不占回已有同协议端口
+    source "$ROOT/lib/90_protocol_menu.sh"
+    system_port_owner() { return 1; }
+    local picked
+    picked="$(auto_pick_free_port "$cfg" socks 1080)"
+    [ -n "$picked" ] && [ "$picked" != "1080" ]
+
+    # 6. 用户表窄屏/宽屏与分页渲染
+    source "$ROOT/lib/62_user_menu.sh"
+    local narrow_out wide_out
+    narrow_out="$(COLUMNS=40 show_user_status_table "$db1" 1 20)"
+    printf '%s\n' "$narrow_out" | grep -q '已用/额度'
+    ! printf '%s\n' "$narrow_out" | grep -q '重置日'
+    wide_out="$(COLUMNS=120 show_user_status_table "$db1" 1 20)"
+    printf '%s\n' "$wide_out" | grep -q '重置日'
+  fi
+}
+
 run test_routes
 run test_accounting
 run test_user_edits
@@ -286,3 +355,4 @@ run test_openrc_restart
 run test_corrupt_json_backup
 run test_ui_helpers_and_split_rules
 run test_v71_fixes
+run test_v72_fixes

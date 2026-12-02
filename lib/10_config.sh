@@ -124,17 +124,18 @@ config_load() {
 config_ensure_exists() {
   mkdir -p /etc/sing-box
   chmod 700 /etc/sing-box 2>/dev/null || true
-  if [ ! -e "$CONFIG_FILE" ] || [ ! -s "$CONFIG_FILE" ]; then
-    config_min_template | config_migrate_114 > "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+  if [ ! -e "$CONFIG_FILE" ]; then
+    atomic_write_json_file "$CONFIG_FILE" "$(config_min_template | config_migrate_114)" "节点配置" || return 1
     return 0
   fi
 
-  if ! jq -e 'type == "object"' "$CONFIG_FILE" >/dev/null 2>&1; then
-    backup_corrupt_json_file "$CONFIG_FILE"
-    config_min_template | config_migrate_114 > "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE" 2>/dev/null || true
-    return 0
+  if [ ! -s "$CONFIG_FILE" ] || ! jq -e 'type == "object"' "$CONFIG_FILE" >/dev/null 2>&1; then
+    if [ -s "$CONFIG_FILE" ]; then
+      backup_corrupt_json_file "$CONFIG_FILE" || true
+    fi
+    err "检测到节点配置文件异常（为空或 JSON 损坏）：$CONFIG_FILE"
+    warn "为保护已有节点和运行中的服务，已停止自动重置；请检查该文件或从同目录 .corrupt.* / .bak 备份恢复。"
+    return 1
   fi
 }
 
@@ -303,14 +304,44 @@ with_manager_lock() {
   # stderr 永久关闭到 /dev/null，后续 err/warn/read -p 提示全丢失）。
   # 必须用命令组 { ... } 2>/dev/null，把重定向锚定在组作用域内。
   if { exec {_lock_fd}>"$SB_LOCK_FILE"; } 2>/dev/null; then
-    if flock "$_lock_fd"; then
+    local _lock_acquired=0 _lock_start _lock_now _lock_elapsed=0 _lock_shown=0 _lock_tick=0
+    local _lock_timeout="${_MANAGER_LOCK_TIMEOUT:-30}"
+    local _lock_frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+    if flock -n "$_lock_fd"; then
+      _lock_acquired=1
+    else
+      _lock_start="$(date +%s)"
+      while true; do
+        if flock -n "$_lock_fd"; then
+          _lock_acquired=1
+          break
+        fi
+        _lock_now="$(date +%s)"
+        _lock_elapsed=$((_lock_now - _lock_start))
+        if [ "$_lock_elapsed" -ge "$_lock_timeout" ]; then
+          break
+        fi
+        if [ "$_lock_elapsed" -ge 2 ] && [ -t 1 ] && [ -t 2 ]; then
+          printf '\r%b%s%b 另一项操作正在保存配置，已等待 %ds…\033[K' \
+            "$C" "${_lock_frames[$((_lock_tick % 10))]}" "$NC" "$_lock_elapsed" >&2
+          _lock_shown=1
+          _lock_tick=$((_lock_tick + 1))
+        fi
+        sleep 0.15 2>/dev/null || sleep 1
+      done
+      if [ "$_lock_shown" -eq 1 ]; then
+        printf '\r\033[K' >&2
+      fi
+    fi
+
+    if [ "$_lock_acquired" -eq 1 ]; then
       _CONFIG_LOCK_HELD=1
       if "$@"; then _rc=0; else _rc=$?; fi
       _CONFIG_LOCK_HELD=0
       { exec {_lock_fd}>&-; } 2>/dev/null || true
     else
       { exec {_lock_fd}>&-; } 2>/dev/null || true
-      err "获取管理锁失败，未执行写入。"
+      err "等待管理锁超时（${_lock_timeout}秒），可能有另一项操作或后台同步正在进行，请稍后重试。"
       _rc=1
     fi
   else
@@ -370,6 +401,14 @@ _config_apply_body() {
     return 1
   fi
 
+  # 统一安全收口：任何配置提交路径写盘前，都按锁内最新用户库强制过滤已停用/到期/超额用户
+  if declare -F user_db_exists >/dev/null 2>&1 && user_db_exists && declare -F filter_disabled_auth_users >/dev/null 2>&1; then
+    normalized="$(filter_disabled_auth_users "$normalized" "$(user_db_load)")" || {
+      err "应用用户权限状态失败，已放弃本次配置写入。"
+      return 1
+    }
+  fi
+
   if [ "${_CONFIG_FORCE_RESTART:-0}" != "1" ] && [ -s "$CONFIG_FILE" ] && singbox_service_active; then
     if [ "$(printf '%s' "$normalized" | jq -Sc .)" = "$(jq -Sc . "$CONFIG_FILE")" ]; then
       return 0
@@ -398,8 +437,11 @@ _config_apply_body() {
   fi
 
   if ! sing-box check -c "$tmp_file" >/dev/null 2>&1; then
-    err "新配置检查未通过，已保留原配置（原因如下）："
-    sing-box check -c "$tmp_file" 2>&1 | sed 's/^/  /'
+    local _check_err
+    _check_err="$(sing-box check -c "$tmp_file" 2>&1 | head -n 6)"
+    err "新配置未通过内核校验，已保留原配置，当前服务不受影响。"
+    warn "建议：检查刚输入的端口、域名或规则参数是否正确。"
+    [ -n "$_check_err" ] && printf '%s\n' "$_check_err" | sed "s/^/  /" >&2
     rm -f "$tmp_file" >/dev/null 2>&1 || true
     return 1
   fi
@@ -502,7 +544,7 @@ init_manager_env() {
   core_version="$(sing-box version | awk '/^sing-box version / {print $3; exit}')"
   version_ge "$core_version" "1.14.0" || { err "此脚本需要 sing-box 1.14.0 或更新版本，请先在安装/更新菜单升级内核。"; return 1; }
   [ "$INIT_SYSTEM" = "unknown" ] && { err "未识别的 init 系统（需要 systemd 或 OpenRC）。"; return 1; }
-  config_ensure_exists
+  config_ensure_exists || return 1
   ensure_manager_file_permissions
   _MANAGER_ENV_READY=1
 }

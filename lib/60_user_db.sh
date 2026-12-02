@@ -64,8 +64,53 @@ _user_db_touch_data_updated_at_body() {
   db_json="$(printf '%s\n' "$db_json" | jq --arg now "$now_text" '
     .meta = (.meta // {})
     | .meta.data_updated_at_text = $now
+    | .meta.last_sync_ok_at = $now
+    | .meta.last_sync_error = ""
   ')" || return 1
   user_db_save "$db_json"
+}
+
+user_db_record_sync_status() {
+  with_manager_lock _user_db_record_sync_status_body "$@"
+}
+
+_user_db_record_sync_status_body() {
+  user_db_exists || return 0
+  local status="${1:-ok}" reason="${2:-}" db_json now_text
+  db_json="$(user_db_load)"
+  now_text="$(date '+%Y-%m-%d %H:%M:%S')"
+  if [ "$status" = "ok" ]; then
+    db_json="$(printf '%s\n' "$db_json" | jq --arg now "$now_text" '
+      .meta = (.meta // {})
+      | .meta.data_updated_at_text = $now
+      | .meta.last_sync_ok_at = $now
+      | .meta.last_sync_error = ""
+    ')" || return 1
+  else
+    db_json="$(printf '%s\n' "$db_json" | jq --arg now "$now_text" --arg err "$reason" '
+      .meta = (.meta // {})
+      | .meta.last_sync_error = $err
+      | .meta.last_sync_error_at = $now
+    ')" || return 1
+  fi
+  user_db_save "$db_json"
+}
+
+# 把当前运行配置中的用户凭据缓存到 user_db（仅补充/更新，不删除已停用或暂撤权用户的旧凭据）
+user_db_capture_credentials_from_config() {
+  local db_json="$1" config_json="$2"
+  printf '%s\n' "$db_json" | jq --argjson cfg "$config_json" '
+    reduce ($cfg.inbounds[]? | .users[]?) as $u (. ;
+      ($u.name // $u.username // "") as $full
+      | if $full == "" then .
+        else
+          (if ($full | contains("@")) then ($full | split("@")[1]) else "admin" end) as $biz
+          | if .users[$biz] != null then
+              .users[$biz].credentials = ((.users[$biz].credentials // {}) + {($full): $u})
+            else . end
+        end
+    )
+  '
 }
 
 _user_db_save_body() {
@@ -133,13 +178,18 @@ user_db_cleanup_missing_nodes() {
   available_json="$(
     list_all_node_keys "$json" | jq -R . | jq -s '.'
   )"
-  echo "$db_json" | jq --argjson available "$available_json" '
+  echo "$db_json" | jq --argjson available "$available_json" "${JQ_NODE_PART}"'
     .users |= with_entries(
       .value.nodes = (
         (.value.nodes // [])
         | [.[] | . as $n | select(($available | index($n)) != null)]
         | unique
       )
+      | if (.value.credentials // null | type) == "object" then
+          .value.credentials |= with_entries(
+            select(($available | index(node_part(.key))) != null)
+          )
+        else . end
     )
   '
 }

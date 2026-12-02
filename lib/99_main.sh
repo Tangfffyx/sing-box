@@ -8,25 +8,31 @@
 main_menu() {
   ensure_local_script_entrypoint_once
 
-  # 首次运行冷启动引导：检测到未安装内核时提供快速入口
+  # 首次运行冷启动引导：检测到未安装内核时提供快速入口（仅空回车确认安装，防止误触）
   if [ -t 0 ] && [ -t 1 ] && { ! singbox_command_exists || ! is_script_managed_environment; }; then
-    clear
-    print_rect_title "欢迎使用 Sing-box 管理面板  v${SCRIPT_VERSION}"
-    echo ""
-    echo -e "  ${Y}检测到本机尚未安装 sing-box 内核${NC}"
-    echo -e "  ${D}安装完成后将自动引导你添加第一个节点${NC}"
-    echo ""
-    local choice
-    read -r -p "  按回车立即安装（输入 m 进入完整菜单，q 退出）: " choice
-    choice="$(trim_ws "${choice:-}")"
-    case "$choice" in
-      q|Q) exit 0 ;;
-      m|M) ;;
-      *)
-        install_or_update_singbox || true
-        # 安装流程内部已引导添加第一个节点；完成后继续进入主菜单，不直接退出
-        ;;
-    esac
+    while true; do
+      clear
+      print_rect_title "欢迎使用 Sing-box 管理面板  v${SCRIPT_VERSION}"
+      echo ""
+      echo -e "  ${Y}检测到本机尚未安装 sing-box 内核${NC}"
+      echo -e "  ${D}安装完成后将自动引导你添加第一个节点${NC}"
+      echo ""
+      local choice
+      read -r -p "  直接按回车立即安装（输入 m 进入完整菜单，q 退出）: " choice || exit 0
+      choice="$(trim_ws "${choice:-}")"
+      case "$choice" in
+        q|Q) exit 0 ;;
+        m|M) break ;;
+        "")
+          install_or_update_singbox || true
+          break
+          ;;
+        *)
+          warn "输入无效：${choice}。请直接按回车安装，或输入 m 进入菜单 / q 退出。"
+          sleep 1
+          ;;
+      esac
+    done
   fi
 
   while true; do

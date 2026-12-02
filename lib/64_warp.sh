@@ -329,11 +329,11 @@ warp_init_env() {
 warp_require_singbox() {
   has_cmd sing-box || {
     err "尚未安装 sing-box，无法写入 WARP 分流规则。"
-    warn "请先在主菜单进入「7. 安装与卸载」安装 sing-box。"
+    warn "请先在主菜单进入「安装与卸载」安装 sing-box。"
     pause
     return 1
   }
-  config_ensure_exists
+  config_ensure_exists || { pause; return 1; }
   ensure_manager_file_permissions
 }
 
@@ -529,7 +529,7 @@ warp_apply_meta_json_state() {
   fi
   projected="$(warp_config_project_json "$json" "$rules_json" "$ready" "$port" "$acc_json")" || return 1
   rebuilt="$(route_rebuild "$projected" "$meta_json")" || return 1
-  _CONFIG_APPLY_QUIET_OK=1 _CONFIG_SKIP_USAGE_SYNC=1 config_and_meta_apply "$rebuilt" "$meta_json"
+  _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$rebuilt" "$meta_json"
 }
 
 warp_apply_current_state() {

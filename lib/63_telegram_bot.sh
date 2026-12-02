@@ -1069,8 +1069,7 @@ telegram_bot_manager_menu() {
   while true; do
     clear
     print_rect_title "Telegram Bot 管理"
-    echo -e "${C}说明：${NC}在 Telegram 里查流量、收过期提醒、远程管理节点"
-    echo -e "${D}      单机只配「主控」，多机汇总再配「普通节点」${NC}"
+    echo -e "  ${D}说明：单机查流量选「设置/启动 TG Bot」；想让用户自助查流量选「生成用户绑定链接」。${NC}"
     echo ""
     local cfg enabled role role_label vps_name center_url access_secret
     cfg="$(tg_config_load)"
