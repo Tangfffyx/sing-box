@@ -5131,11 +5131,13 @@ show_user_status_table() {
       for (i = filled; i < width; i++) out = out "░"
       return out
     }
-    function pad_cell(text, target,    cur, p) {
+    function pad_cell(text, target,    cur, p, sp, i) {
       cur = dwidth(text)
       if (cur >= target) return text
       p = target - cur
-      return text sprintf("%*s", p, "")
+      sp = ""
+      for (i = 0; i < p; i++) sp = sp " "
+      return text sp
     }
     BEGIN {
       if (narrow) {
