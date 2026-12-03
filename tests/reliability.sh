@@ -298,13 +298,27 @@ test_v72_fixes() {
   if config_ensure_exists 2>/dev/null; then return 1; fi
   [ "$(cat "$CONFIG_FILE")" = '{broken-cfg' ]
 
-  # 3. URL 安全随机密码与 URL 解码
+  # 3. URL 安全随机密码与 URL 解码 + 日期规范化自动补零
   local pw
   pw="$(random_url_safe_password 20)"
   [ "${#pw}" -eq 20 ]
   [[ "$pw" =~ ^[A-Za-z0-9]+$ ]]
   [ "$(url_decode 'a%2Fb%2Bc%3Dd%40e')" = 'a/b+c=d@e' ]
   [ "$(url_decode 'legacy/pass+123')" = 'legacy/pass+123' ]
+  [ "$(normalize_ymd_date '2026-12-5')" = '2026-12-05' ]
+  [ "$(normalize_ymd_date '2026/6/5')" = '2026-06-05' ]
+  [ "$(normalize_ymd_date '2024-2-29')" = '2024-02-29' ]
+  if normalize_ymd_date '2026-2-29' >/dev/null 2>&1; then return 1; fi
+  if normalize_ymd_date '2026-13-1' >/dev/null 2>&1; then return 1; fi
+
+  # 3.5 user_db_cleanup_missing_nodes 含非空 credentials 回归验证（修复 jq .key 索引数组报错）
+  declare -F sort_node_keys_by_protocol >/dev/null || sort_node_keys_by_protocol() { cat; }
+  local db_cred cfg_cred cleaned_cred
+  cfg_cred='{"inbounds":[{"type":"anytls","tag":"anytls-443","listen_port":443,"users":[{"name":"anytls-443","password":"p"}]}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}'
+  db_cred='{"enabled":true,"users":{"admin":{"enabled":true,"allow_all_nodes":true,"nodes":[],"credentials":{"anytls-443":{"name":"anytls-443","password":"p"},"trojan-8443":{"name":"trojan-8443","password":"old"}}},"bob":{"enabled":true,"allow_all_nodes":false,"nodes":["anytls-443","trojan-8443"],"credentials":{"anytls-443@bob":{"name":"anytls-443@bob","password":"p2"},"trojan-8443@bob":{"name":"trojan-8443@bob","password":"old2"}}}}}'
+  cleaned_cred="$(user_db_cleanup_missing_nodes "$db_cred" "$cfg_cred")"
+  assert_json "$cleaned_cred" '(.users.admin.credentials | keys) == ["anytls-443"]'
+  assert_json "$cleaned_cred" '(.users.bob.credentials | keys) == ["anytls-443@bob"] and .users.bob.nodes == ["anytls-443"]'
 
   # 4. SOCKS5 停用再恢复保留原密码（凭据持久化在 user_db）
   if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
@@ -325,12 +339,25 @@ test_v72_fixes() {
     p2="$(printf '%s' "$cfg_back" | jq -r '.inbounds[0].users[] | select(.username=="socks-1080@bob") | .password')"
     [ "$p2" = "BobOriginal99" ]
 
-    # 5. auto_pick_free_port 不占回已有同协议端口
+    # 5. auto_pick_free_port 按协议顺位选端口（TLS 443系 / SS2022 80系 / SOCKS 1080->80系）且不占回已有端口
     source "$ROOT/lib/90_protocol_menu.sh"
     system_port_owner() { return 1; }
-    local picked
+    local picked cfg_ports
     picked="$(auto_pick_free_port "$cfg" socks 1080)"
-    [ -n "$picked" ] && [ "$picked" != "1080" ]
+    [ "$picked" = "8080" ]
+    cfg_ports='{"inbounds":[{"type":"anytls","tag":"anytls-443","listen_port":443},{"type":"hysteria2","tag":"hy2-443","listen_port":443}],"outbounds":[],"route":{"rules":[]}}'
+    [ "$(auto_pick_free_port "$cfg_ports" vless-reality 443)" = "8443" ]
+    [ "$(auto_pick_free_port "$cfg_ports" tuic 443)" = "8443" ]
+    [ "$(auto_pick_free_port "$cfg_ports" shadowsocks 80)" = "80" ]
+    cfg_ports='{"inbounds":[{"type":"anytls","tag":"anytls-443","listen_port":443},{"type":"vless","tag":"reality-8443","listen_port":8443,"tls":{"reality":{"enabled":true}}},{"type":"shadowsocks","tag":"ss-80","listen_port":80}],"outbounds":[],"route":{"rules":[]}}'
+    [ "$(auto_pick_free_port "$cfg_ports" trojan 443)" = "2053" ]
+    [ "$(auto_pick_free_port "$cfg_ports" shadowsocks 80)" = "8080" ]
+
+    # 5.5 INSTALLABLE_PROTOCOLS 隐藏 vmess-ws/vless-ws，SUPPORTED_PROTOCOLS 保留兼容
+    [ "${#INSTALLABLE_PROTOCOLS[@]}" -eq 7 ]
+    ! printf '%s\n' "${INSTALLABLE_PROTOCOLS[@]}" | grep -Eq '^(vmess-ws|vless-ws)$'
+    printf '%s\n' "${SUPPORTED_PROTOCOLS[@]}" | grep -qx 'vmess-ws'
+    printf '%s\n' "${SUPPORTED_PROTOCOLS[@]}" | grep -qx 'vless-ws'
 
     # 6. 用户表窄屏/宽屏与分页渲染
     source "$ROOT/lib/62_user_menu.sh"

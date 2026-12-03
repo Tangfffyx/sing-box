@@ -187,7 +187,8 @@ user_db_cleanup_missing_nodes() {
       )
       | if (.value.credentials // null | type) == "object" then
           .value.credentials |= with_entries(
-            select(($available | index(node_part(.key))) != null)
+            node_part(.key) as $np
+            | select(($available | index($np)) != null)
           )
         else . end
     )

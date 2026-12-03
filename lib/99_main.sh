@@ -8,8 +8,9 @@
 main_menu() {
   ensure_local_script_entrypoint_once
 
-  # 首次运行冷启动引导：检测到未安装内核时提供快速入口（仅空回车确认安装，防止误触）
-  if [ -t 0 ] && [ -t 1 ] && { ! singbox_command_exists || ! is_script_managed_environment; }; then
+  # 首次运行冷启动引导：仅在未安装内核且本地无保留配置/用户数据时弹出，避免“仅卸载程序保留数据”后误导新装
+  if [ -t 0 ] && [ -t 1 ] && { ! singbox_command_exists || ! is_script_managed_environment; } \
+     && [ ! -s "$CONFIG_FILE" ] && [ ! -s "$USER_DB_FILE" ]; then
     while true; do
       clear
       print_rect_title "欢迎使用 Sing-box 管理面板  v${SCRIPT_VERSION}"

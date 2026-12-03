@@ -685,7 +685,6 @@ warp_rules_delete_menu() {
 warp_print_header() {
   print_rect_title "WARP 分流管理"
   echo -e "  ${C}说明：${NC}让指定网站（如 ChatGPT、Netflix）改走 Cloudflare IP，其他流量不受影响。"
-  echo -e "  ${D}      使用 sing-box 原生内置 WireGuard 出站，无需安装第三方脚本。${NC}"
   warp_hr
 }
 

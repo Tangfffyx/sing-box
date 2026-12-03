@@ -307,6 +307,8 @@ table_print_row() {
 # 新增协议：只需在此注册 + 写 builder + 写 exporter
 # ====================================================
 SUPPORTED_PROTOCOLS=(anytls hysteria2 vless-reality shadowsocks tuic trojan socks vmess-ws vless-ws)
+# 安装菜单对外展示的可安装协议（vmess-ws / vless-ws 暂缓，保留在 SUPPORTED_PROTOCOLS 中以兼容已有老节点）
+INSTALLABLE_PROTOCOLS=(anytls hysteria2 vless-reality shadowsocks tuic trojan socks)
 
 declare -A PROTO_PREFIX=(
   [vless-reality]=reality

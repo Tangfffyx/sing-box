@@ -257,18 +257,23 @@ prompt_reset_day() {
 }
 
 prompt_expire_date() {
-  local outvar="$1" val
-  read -r -p "请输入到期日期（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val
-  if [ "$val" = "0" ]; then
-    printf -v "$outvar" '%s' '0'
-    return 0
-  fi
-  if is_valid_ymd_date "$val"; then
-    printf -v "$outvar" '%s' "$val"
-    return 0
-  fi
-  ui_echo "${Y}[WARN]${NC} 日期不合法，未作修改，已返回上一级。"
-  return 1
+  local outvar="$1" val norm
+  while true; do
+    read -r -p "请输入到期日期（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val || return 1
+    val="$(trim_ws "${val:-}")"
+    if [ -z "$val" ]; then
+      return 1
+    fi
+    if [ "$val" = "0" ]; then
+      printf -v "$outvar" '%s' '0'
+      return 0
+    fi
+    if norm="$(normalize_ymd_date "$val")"; then
+      printf -v "$outvar" '%s' "$norm"
+      return 0
+    fi
+    ui_echo "${Y}[WARN]${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车返回），请重新输入。"
+  done
 }
 
 select_nodes_multi() {
@@ -503,16 +508,23 @@ user_manage_package_menu() {
   ui_echo "当前到期时间：$(expire_text "$current_expire")"
   ui_echo "请输入到期日期（格式：YYYY-MM-DD，输入 0 表示永久）:"
   ui_echo "回车：保持当前值"
-  read -r -p "请输入: " expire_in
-  if [ -z "$expire_in" ]; then
-    expire_val="$current_expire"
-  elif [ "$expire_in" = "0" ]; then
-    expire_val="0"
-  elif is_valid_ymd_date "$expire_in"; then
-    expire_val="$expire_in"
-  else
-    user_package_invalid_return; pause >&2; return 1
-  fi
+  local expire_norm
+  while true; do
+    read -r -p "请输入: " expire_in || return 1
+    expire_in="$(trim_ws "${expire_in:-}")"
+    if [ -z "$expire_in" ]; then
+      expire_val="$current_expire"
+      break
+    elif [ "$expire_in" = "0" ]; then
+      expire_val="0"
+      break
+    elif expire_norm="$(normalize_ymd_date "$expire_in")"; then
+      expire_val="$expire_norm"
+      break
+    else
+      ui_echo "${Y}[WARN]${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车保持当前值），请重新输入。"
+    fi
+  done
 
   if [ "$quota_val" = "$current_quota" ] && [ "$reset_val" = "$current_reset" ] && [ "$expire_val" = "$current_expire" ]; then
     ui_echo "${C}[INFO]${NC} 未检测到改动，按任意键返回。"
@@ -863,10 +875,9 @@ user_manager_menu() {
     [ "$page" -lt 1 ] && page=1
     clear
     print_rect_title "用户与流量管理"
-    echo -e "  ${D}说明：给不同人分配独立链接、流量上限和到期时间，超额或到期自动停用。${NC}"
     show_user_status_table "$db_json" "$page" "$page_size"
     echo -e "  ${C}1.${NC} 新增用户"
-    echo -e "  ${C}2.${NC} 管理用户 ${D}(启停 / 套餐 / 续期 / 权限 / 导链接)${NC}"
+    echo -e "  ${C}2.${NC} 管理用户"
     echo -e "  ${R}3.${NC} 删除用户"
     echo -e "  ${D}0. 返回主菜单${NC}"
     ui_hr

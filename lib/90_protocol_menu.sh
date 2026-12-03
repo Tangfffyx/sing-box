@@ -9,7 +9,7 @@
 
 protocol_status_summary() {
   local json="$1"
-  local all_lines proto label ports
+  local all_lines proto label ports is_installable p
   all_lines="$(protocol_entry_inventory "$json")"
 
   for proto in "${SUPPORTED_PROTOCOLS[@]}"; do
@@ -19,7 +19,16 @@ protocol_status_summary() {
     if [ -n "$ports" ]; then
       printf '%s\t%s\t%s\n' "$label" "已安装" "$ports"
     else
-      printf '%s\t%s\t%s\n' "$label" "未安装" ""
+      is_installable=0
+      for p in "${INSTALLABLE_PROTOCOLS[@]}"; do
+        if [ "$p" = "$proto" ]; then
+          is_installable=1
+          break
+        fi
+      done
+      if [ "$is_installable" -eq 1 ]; then
+        printf '%s\t%s\t%s\n' "$label" "未安装" ""
+      fi
     fi
   done
 }
@@ -87,15 +96,47 @@ port_is_free_for_protocol() {
   return 0
 }
 
-# 自动挑选真正空闲的端口：优先默认端口，被占用则在 10000-50000 之间随机挑空闲端口
+# 按协议类别返回优先尝试的常用端口顺位（全占满后才退回高位随机端口）
+protocol_preferred_ports() {
+  local proto="$1"
+  case "$proto" in
+    anytls|hysteria2|vless-reality|tuic|trojan)
+      echo "443 8443 2053 2083 2087 2096"
+      ;;
+    shadowsocks)
+      echo "80 8080 8880 2052 2082 2086 2095"
+      ;;
+    socks)
+      echo "1080 8080 8880 2052 2082 2086 2095"
+      ;;
+    vmess-ws)
+      echo "8001"
+      ;;
+    vless-ws)
+      echo "8002"
+      ;;
+    *)
+      echo ""
+      ;;
+  esac
+}
+
+# 自动挑选真正空闲的端口：优先默认端口与同类别常用端口池，全占满再在 10000-50000 之间随机挑空闲端口
 # 不排除已有同协议节点，绝不静默占回旧端口；候选耗尽返回 1。
 auto_pick_free_port() {
-  local json="$1" proto="$2" preferred="$3"
+  local json="$1" proto="$2" preferred="${3:-}"
   local candidate tries=0
-  if port_is_free_for_protocol "$json" "$proto" "$preferred" ""; then
+  if [ -n "$preferred" ] && port_is_free_for_protocol "$json" "$proto" "$preferred" ""; then
     echo "$preferred"
     return 0
   fi
+  for candidate in $(protocol_preferred_ports "$proto"); do
+    [ "$candidate" = "$preferred" ] && continue
+    if port_is_free_for_protocol "$json" "$proto" "$candidate" ""; then
+      echo "$candidate"
+      return 0
+    fi
+  done
   while [ "$tries" -lt 40 ]; do
     candidate=$(( 10000 + (RANDOM * 32768 + RANDOM) % 40000 ))
     if port_is_free_for_protocol "$json" "$proto" "$candidate" ""; then
@@ -195,7 +236,7 @@ protocol_install_menu() {
   local i=1 proto desc
   echo -e "\n${W}可安装的协议${NC} ${D}（支持多选，用 + 连接，如 1+3）${NC}"
   ui_hr
-  for proto in "${SUPPORTED_PROTOCOLS[@]}"; do
+  for proto in "${INSTALLABLE_PROTOCOLS[@]}"; do
     desc="${PROTO_DESC[$proto]:-}"
     printf '  %b%d.%b %-15s %b%s%b\n' "$C" "$i" "$NC" "$proto" "$D" "$desc" "$NC"
     i=$((i+1))
@@ -209,7 +250,7 @@ protocol_install_menu() {
   local c port listen sni path priv sid entry_key inbound pub generated_pair uuid pass method server_pass user_pass username
   local obfs_type obfs_pass obfs_choice hop_answer hop_range hop_enabled hop_start hop_end
   for c in "${choice_arr[@]}"; do
-    if ! [[ "$c" =~ ^[0-9]+$ ]] || [ "$c" -lt 1 ] || [ "$c" -gt "${#SUPPORTED_PROTOCOLS[@]}" ]; then
+    if ! [[ "$c" =~ ^[0-9]+$ ]] || [ "$c" -lt 1 ] || [ "$c" -gt "${#INSTALLABLE_PROTOCOLS[@]}" ]; then
       warn "编号无效：$c"
       sleep 1
       return 0
@@ -231,10 +272,8 @@ protocol_install_menu() {
     install_mode="custom"
   fi
 
-  local -a fw_hints=()
-
   for c in "${choice_arr[@]}"; do
-    proto="${SUPPORTED_PROTOCOLS[$((c-1))]}"
+    proto="${INSTALLABLE_PROTOCOLS[$((c-1))]}"
     case "$proto" in
       vless-reality)
         if [ "$install_mode" = "fast" ]; then
@@ -301,7 +340,6 @@ protocol_install_menu() {
         uuid="$(echo "$inbound" | jq -r '.users[0].uuid // empty')"
         param_echo "UUID" "$uuid"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP ${port}")
         if [ -n "$pub" ]; then
           reality_meta_tags+=("$entry_key")
           reality_meta_pubs+=("$pub")
@@ -331,7 +369,6 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP ${port}")
         ;;
       hysteria2)
         if [ "$install_mode" = "fast" ]; then
@@ -407,10 +444,8 @@ protocol_install_menu() {
         hy2_meta_tags+=("$entry_key")
         if [ "$hop_enabled" -eq 1 ]; then
           hy2_meta_ranges+=("${hop_start}-${hop_end}")
-          fw_hints+=("UDP ${port}" "UDP ${hop_start}-${hop_end}")
         else
           hy2_meta_ranges+=("")
-          fw_hints+=("UDP ${port}")
         fi
         hy2_old_ranges+=("$(hy2_hop_range_from_meta "$_meta_snapshot" "$entry_key")")
         ;;
@@ -418,7 +453,7 @@ protocol_install_menu() {
         # SS2022 对时间敏感，自动校准时间
         ensure_system_time_accurate_lightweight "Shadowsocks 2022" || true
         if [ "$install_mode" = "fast" ]; then
-          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" shadowsocks 8080)"; then
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" shadowsocks 80)"; then
             err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
             pause; return 0
           fi
@@ -426,7 +461,7 @@ protocol_install_menu() {
           pass=""
           say "极速配置 Shadowsocks 2022：端口 ${port}"
         else
-          install_pick_port shadowsocks "Shadowsocks 监听端口 (默认: 8080): " "8080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
+          install_pick_port shadowsocks "Shadowsocks 监听端口 (默认: 80): " "80" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
           port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
           prompt_ss2022_password_or_return pass || { pause; return 0; }
         fi
@@ -446,7 +481,6 @@ protocol_install_menu() {
         param_echo "Method" "$method"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP/UDP ${port}")
         ;;
       socks)
         if [ "$install_mode" = "fast" ]; then
@@ -473,7 +507,6 @@ protocol_install_menu() {
         param_echo "Username" "$username"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP ${port}")
         ;;
       trojan)
         if [ "$install_mode" = "fast" ]; then
@@ -499,7 +532,6 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP ${port}")
         ;;
       vmess-ws)
         # VMess 对时间敏感，自动校准时间
@@ -573,7 +605,6 @@ protocol_install_menu() {
         param_echo "UUID" "$uuid"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("UDP ${port}")
         ;;
     esac
   done
@@ -648,7 +679,6 @@ protocol_install_menu() {
         if hy2_hop_apply "$_HOP_START" "$_HOP_END" "$_hy2_port"; then
           if hy2_hop_rule_verified "$_HOP_START" "$_HOP_END" "$_hy2_port"; then
             ok "端口跳跃已启用：UDP ${_HOP_START}-${_HOP_END} -> ${_hy2_port}（${_hy2_tag}）。"
-            say "云安全组还需放行 UDP ${_HOP_START}-${_HOP_END} 和 UDP ${_hy2_port}，脚本无法代劳。"
           else
             warn "端口跳跃重定向已执行，但验证未通过（防火墙里查不到 UDP ${_HOP_START}-${_HOP_END} -> ${_hy2_port} 的规则），请手动检查 iptables 后重试。"
           fi
@@ -683,19 +713,13 @@ protocol_install_menu() {
       hy2_hop_restore_sync || warn "开机自恢复服务同步失败：重启后跳跃规则可能丢失，请手动检查。"
     fi
 
-    # 装完即用：直接展示本次新增节点的配置（通用链接 + Clash + QX + 二维码）与安全组放行清单
+    # 装完即用：直接展示本次新增节点的配置（通用链接 + Clash + QX + 二维码）
     local _fresh_json _fresh_meta _added_k
     _fresh_json="$(config_load 2>/dev/null || echo "$updated_json")"
     _fresh_meta="$(meta_load 2>/dev/null || echo "$candidate_meta")"
     for _added_k in "${added_node_keys[@]}"; do
       export_single_node_after_install "$_fresh_json" "$_added_k" "$_fresh_meta" || true
     done
-    if [ "${#fw_hints[@]}" -gt 0 ]; then
-      local _fw_list
-      _fw_list="$(printf '%s\n' "${fw_hints[@]}" | awk '!seen[$0]++' | paste -sd '、' -)"
-      echo ""
-      say "云厂商安全组请确保放行：${W}${_fw_list}${NC}"
-    fi
     echo ""
     pause
     return 0
@@ -1148,8 +1172,8 @@ show_system_diagnostics() {
     read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
     [ "$tg_en" = "true" ] && tg_state="已启用（${tg_role:-未知}）"
   fi
-  cron_job_installed "$PERIODIC_SYNC_CRON_MARK" 2>/dev/null && cron_sync="已安装"
-  cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" 2>/dev/null && cron_daily="已安装"
+  _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" 2>/dev/null && cron_sync="已安装"
+  _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" 2>/dev/null && cron_daily="已安装"
 
   echo "===== Sing-box 诊断摘要（已脱敏）====="
   echo "脚本版本: v${SCRIPT_VERSION}"
@@ -1184,8 +1208,8 @@ system_tools_menu() {
     echo -e "  ${C}2.${NC} ${toggle_label}"
     echo -e "  ${C}3.${NC} 查看实时运行日志"
     echo -e "  ${C}4.${NC} 查看当前配置文件"
-    echo -e "  ${C}5.${NC} 运行诊断与反馈摘要 ${D}(只读脱敏，方便排查)${NC}"
-    echo -e "  ${Y}6.${NC} 重置全部节点配置 ${D}(清空 config.json)${NC}"
+    echo -e "  ${C}5.${NC} 运行诊断与反馈摘要"
+    echo -e "  ${Y}6.${NC} 重置全部节点配置"
     echo -e "  ${D}0. 返回主菜单${NC}"
     ui_hr
     local act

@@ -320,12 +320,11 @@ export_single_node_after_install() {
 # ---------- 主导出函数 ----------
 
 export_configs() {
-  local filter_user="${1:-}"
+  local filter_user="${1:-}" locked_user=0
   [ "$filter_user" = "__admin__" ] && filter_user="admin"
+  [ -n "$filter_user" ] && locked_user=1
   init_manager_env || { pause; return 0; }
-  clear
-  print_rect_title "导出节点配置"
-  echo -e "  ${D}说明：选择要分享的用户即可生成链接；回车默认仅导出管理员，输入编号查看二维码。${NC}"
+
   local json meta_json ctx ip ws_domain vm_domain relay_users_nl db_json=""
   local tag proto port sni path sid method server_p obfs_type obfs_pass
   local name uuid pass flow out_name target_file business_user safe_user
@@ -336,60 +335,14 @@ export_configs() {
     db_json="$(user_db_load 2>/dev/null || true)"
   fi
 
-  # 交互模式下若有普通多用户，默认回车仅导出管理员，避免长链接刷屏；输错停留原地
-  if [ -z "$filter_user" ] && [ -t 0 ] && [ -t 1 ] && [ -n "$db_json" ]; then
-    local -a biz_users=()
+  local -a biz_users=()
+  if [ -n "$db_json" ]; then
     mapfile -t biz_users < <(printf '%s\n' "$db_json" | jq -r '.users | keys[] | select(. != "admin")' 2>/dev/null)
-    if [ "${#biz_users[@]}" -gt 0 ]; then
-      while true; do
-        echo ""
-        echo -e "  ${C}1.${NC} 仅导出管理员（直连 + 中转） ${G}[默认]${NC}"
-        local u_idx=2 u_name
-        for u_name in "${biz_users[@]}"; do
-          echo -e "  ${C}${u_idx}.${NC} 仅导出用户：${u_name}"
-          u_idx=$((u_idx + 1))
-        done
-        echo -e "  ${C}a.${NC} 导出全部（管理员 + 全部用户）"
-        echo -e "  ${D}0. 返回主菜单${NC}"
-        ui_hr
-        local scope_ans
-        read -r -p "请选择导出范围（回车默认仅导出管理员，0 返回）: " scope_ans || return 0
-        scope_ans="$(trim_ws "${scope_ans:-}")"
-        case "$scope_ans" in
-          ""|1) filter_user="admin"; break ;;
-          a|A)  filter_user=""; break ;;
-          0|q|Q) return 0 ;;
-          *)
-            if [[ "$scope_ans" =~ ^[0-9]+$ ]] && [ "$scope_ans" -ge 2 ] && [ "$scope_ans" -le $((${#biz_users[@]} + 1)) ]; then
-              filter_user="${biz_users[$((scope_ans - 2))]}"
-              break
-            fi
-            warn "输入无效：${scope_ans}，请重新选择（回车默认仅导出管理员，0 返回）。"
-            ;;
-        esac
-      done
-    fi
   fi
 
-  # 若指定导出某个已停用用户，显式提醒避免误以为当前可直接连
-  if [ -n "$filter_user" ] && [ -n "$db_json" ]; then
-    local _u_en _u_reason _u_st_text
-    IFS=$'\x01' read -r _u_en _u_reason < <(
-      printf '%s\n' "$db_json" | jq -r --arg u "$filter_user" '
-        (.users[$u] // null) as $v
-        | if $v == null then "missing\u0001"
-          else [($v.enabled | tostring), ($v.disabled_reason // "")] | join("\u0001") end
-      '
-    )
-    if [ "$_u_en" = "false" ]; then
-      case "$_u_reason" in
-        quota_exceeded|quota) _u_st_text="超流量已停用" ;;
-        expired) _u_st_text="已过期停用" ;;
-        *) _u_st_text="已停用" ;;
-      esac
-      echo ""
-      warn "注意：用户 ${filter_user} 当前处于【${_u_st_text}】状态，以下链接在重新启用前无法连接。"
-    fi
+  # 交互模式从主菜单进入时默认直接显示管理员节点，减少一步选择
+  if [ "$locked_user" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    filter_user="admin"
   fi
 
   ctx="$(export_collect_context "$json")"
@@ -399,22 +352,12 @@ export_configs() {
 
   # 缺少公网 IP 时绝不输出字面量 IP 假链接和废二维码
   if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
+    clear
+    print_rect_title "导出节点配置"
     echo ""
     err "未能获取本机公网 IP，暂未生成链接和二维码。"
-    warn "建议：检查服务器出网连接后，输入 r 重新获取公网 IP。"
-    if [ -t 0 ] && [ -t 1 ]; then
-      local retry_ans
-      ui_hr
-      read -r -p "输入 r 重试获取公网 IP，回车返回: " retry_ans || return 0
-      retry_ans="$(trim_ws "${retry_ans:-}")"
-      if [[ "$retry_ans" =~ ^[rR]$ ]]; then
-        _CACHED_PUBLIC_IP=""
-        ensure_public_ip_cached 1
-        export_configs "$filter_user"
-      fi
-    else
-      pause
-    fi
+    warn "请检查服务器网络连接后重试。"
+    pause
     return 0
   fi
 
@@ -431,159 +374,229 @@ export_configs() {
   }
   trap '_export_cleanup; trap - RETURN' RETURN
 
-  local qr_seq=0 host_fmt
+  local host_fmt
   host_fmt="$(format_host_for_uri "$ip")"
-  _register_qr_entry() {
-    local label="$1" uri="$2"
-    qr_seq=$((qr_seq + 1))
-    printf '%s\x01%s\x01%s\n' "$qr_seq" "$label" "$uri" >> "$qr_idx_file"
-  }
-
-  # 单次 jq 展开全部 inbound × user，减少高频子进程 fork
-  while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do
-    [ -z "$name" ] && continue
-    out_name="$name"
-
-    if [[ "$name" == *"@"* ]]; then
-      business_user="$(user_business_name "$name")"
-      if [ -n "$filter_user" ] && [ "$filter_user" != "$business_user" ]; then
-        continue
-      fi
-      safe_user="$(printf '%s' "$business_user" | tr '/ ' '__')"
-      target_file="${user_dir}/${safe_user}.tmp"
-    else
-      if [ -n "$filter_user" ] && [ "$filter_user" != "admin" ]; then
-        continue
-      fi
-      if printf '%s\n' "$relay_users_nl" | grep -Fxq "$name"; then
-        target_file="$relay_tmp"
-      else
-        target_file="$direct_tmp"
-      fi
-    fi
-
-    _export_build_node_lines "$tag" "$proto" "$port" "$sni" "$path" "$sid" "$method" "$server_p" \
-      "$obfs_type" "$obfs_pass" "$out_name" "$uuid" "$pass" "$flow" "$ip" "$host_fmt" "$ws_domain" "$vm_domain" "$meta_json" || continue
-
-    if [ -n "$_EXP_ERROR" ]; then
-      {
-        echo -e "\n${Y}▸ ${out_name}${NC}"
-        echo -e "  ${Y}! ${_EXP_ERROR}${NC}"
-      } >> "$target_file"
-      continue
-    fi
-
-    if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
-      {
-        echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串）${NC}"
-        echo -e "  ${D}对接串${NC} ${_EXP_LINK}"
-      } >> "$target_file"
-      continue
-    fi
-
-    _register_qr_entry "$out_name" "$_EXP_LINK"
-    {
-      echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
-      [ -n "$_EXP_LINK" ]  && echo -e "  ${D}通用${NC}  ${_EXP_LINK}"
-      [ -n "$_EXP_CLASH" ] && echo -e "  ${D}Clash${NC} ${_EXP_CLASH}"
-      [ -n "$_EXP_QX" ]    && echo -e "  ${D}QX${NC}    ${_EXP_QX}"
-    } >> "$target_file"
-  done < <(
-    printf '%s\n' "$json" | jq -r "${JQ_SHARED}"'
-      [.inbounds[]?]
-      | sort_by(protocol_sort_index(.tag // ""))
-      | .[]
-      | . as $in
-      | ($in | detect_protocol) as $proto
-      | ($in.users // [])[]?
-      | [
-          ($in.tag // ""),
-          $proto,
-          (($in.listen_port // 0) | tostring),
-          ($in.tls.server_name // "www.icloud.com"),
-          ($in.transport.path // "/"),
-          ($in.tls.reality.short_id[0] // ""),
-          ($in.method // "2022-blake3-aes-128-gcm"),
-          ($in.password // ""),
-          ($in.obfs.type // ""),
-          ($in.obfs.password // ""),
-          (.name // .username // ""),
-          (.uuid // ""),
-          (.password // ""),
-          (.flow // "xtls-rprx-vision")
-        ] | join("\u0001")
-    '
-  )
-
-  if [ -z "$filter_user" ] || [ "$filter_user" = "admin" ]; then
-    echo -e "\n${C}直连节点${NC}"
-    if [ -s "$direct_tmp" ]; then
-      cat "$direct_tmp"
-    else
-      echo -e "  ${D}暂无直连节点${NC}"
-    fi
-
-    if [ -s "$relay_tmp" ] || [ -z "$filter_user" ]; then
-      echo -e "\n${C}中转节点${NC}"
-      if [ -s "$relay_tmp" ]; then
-        cat "$relay_tmp"
-      else
-        echo -e "  ${D}暂无中转节点${NC}"
-      fi
-    fi
+  local can_switch_users=0
+  if [ "$locked_user" -eq 0 ] && [ "${#biz_users[@]}" -gt 0 ]; then
+    can_switch_users=1
   fi
 
-  if [ "$filter_user" != "admin" ]; then
-    local user_file printed=0 user_name
-    while IFS= read -r -d '' user_file; do
-      printed=1
-      user_name="$(basename "$user_file" .tmp)"
-      echo -e "\n${C}用户：${user_name}${NC}"
-      cat "$user_file"
-    done < <(find "$user_dir" -maxdepth 1 -type f -name '*.tmp' -print0 | sort -z)
+  while true; do
+    : > "$direct_tmp"
+    : > "$relay_tmp"
+    : > "$qr_idx_file"
+    rm -f "$user_dir"/*.tmp 2>/dev/null || true
 
-    if [ "$printed" -eq 0 ] && [ -n "$filter_user" ]; then
-      echo -e "\n${Y}用户 ${filter_user} 暂无可用节点（请确认已分配节点权限且已启用）。${NC}"
-    elif [ "$printed" -eq 0 ]; then
-      echo -e "\n${C}用户节点${NC}"
-      echo -e "  ${D}暂无其他用户节点${NC}"
+    clear
+    print_rect_title "导出节点配置"
+
+    # 若指定导出某个已停用用户，显式提醒避免误以为当前可直接连
+    if [ -n "$filter_user" ] && [ -n "$db_json" ]; then
+      local _u_en _u_reason _u_st_text
+      IFS=$'\x01' read -r _u_en _u_reason < <(
+        printf '%s\n' "$db_json" | jq -r --arg u "$filter_user" '
+          (.users[$u] // null) as $v
+          | if $v == null then "missing\u0001"
+            else [($v.enabled | tostring), ($v.disabled_reason // "")] | join("\u0001") end
+        '
+      )
+      if [ "$_u_en" = "false" ]; then
+        case "$_u_reason" in
+          quota_exceeded|quota) _u_st_text="超流量已停用" ;;
+          expired) _u_st_text="已过期停用" ;;
+          *) _u_st_text="已停用" ;;
+        esac
+        echo ""
+        warn "注意：用户 ${filter_user} 当前处于【${_u_st_text}】状态，以下链接在重新启用前无法连接。"
+      fi
     fi
-  fi
 
-  echo ""
-  # 交互模式提供二维码查看与刷新公网 IP
-  if [ -t 0 ] && [ -t 1 ]; then
-    local qr_act qr_line qr_id qr_label qr_uri
+    local qr_seq=0
+    _register_qr_entry() {
+      local label="$1" uri="$2"
+      qr_seq=$((qr_seq + 1))
+      printf '%s\x01%s\x01%s\n' "$qr_seq" "$label" "$uri" >> "$qr_idx_file"
+    }
+
+    # 单次 jq 展开全部 inbound × user，减少高频子进程 fork
+    while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do
+      [ -z "$name" ] && continue
+      out_name="$name"
+
+      if [[ "$name" == *"@"* ]]; then
+        business_user="$(user_business_name "$name")"
+        if [ -n "$filter_user" ] && [ "$filter_user" != "$business_user" ]; then
+          continue
+        fi
+        safe_user="$(printf '%s' "$business_user" | tr '/ ' '__')"
+        target_file="${user_dir}/${safe_user}.tmp"
+      else
+        if [ -n "$filter_user" ] && [ "$filter_user" != "admin" ]; then
+          continue
+        fi
+        if printf '%s\n' "$relay_users_nl" | grep -Fxq "$name"; then
+          target_file="$relay_tmp"
+        else
+          target_file="$direct_tmp"
+        fi
+      fi
+
+      _export_build_node_lines "$tag" "$proto" "$port" "$sni" "$path" "$sid" "$method" "$server_p" \
+        "$obfs_type" "$obfs_pass" "$out_name" "$uuid" "$pass" "$flow" "$ip" "$host_fmt" "$ws_domain" "$vm_domain" "$meta_json" || continue
+
+      if [ -n "$_EXP_ERROR" ]; then
+        {
+          echo -e "\n${Y}▸ ${out_name}${NC}"
+          echo -e "  ${Y}! ${_EXP_ERROR}${NC}"
+        } >> "$target_file"
+        continue
+      fi
+
+      if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
+        {
+          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串）${NC}"
+          echo -e "  ${D}对接串${NC} ${_EXP_LINK}"
+        } >> "$target_file"
+        continue
+      fi
+
+      _register_qr_entry "$out_name" "$_EXP_LINK"
+      {
+        echo -e "\n${C}▸ ${out_name}${NC}"
+        [ -n "$_EXP_LINK" ]  && echo -e "  ${D}通用${NC}  ${_EXP_LINK}"
+        [ -n "$_EXP_CLASH" ] && echo -e "  ${D}Clash${NC} ${_EXP_CLASH}"
+        [ -n "$_EXP_QX" ]    && echo -e "  ${D}QX${NC}    ${_EXP_QX}"
+      } >> "$target_file"
+    done < <(
+      printf '%s\n' "$json" | jq -r "${JQ_SHARED}"'
+        [.inbounds[]?]
+        | sort_by(protocol_sort_index(.tag // ""))
+        | .[]
+        | . as $in
+        | ($in | detect_protocol) as $proto
+        | ($in.users // [])[]?
+        | [
+            ($in.tag // ""),
+            $proto,
+            (($in.listen_port // 0) | tostring),
+            ($in.tls.server_name // "www.icloud.com"),
+            ($in.transport.path // "/"),
+            ($in.tls.reality.short_id[0] // ""),
+            ($in.method // "2022-blake3-aes-128-gcm"),
+            ($in.password // ""),
+            ($in.obfs.type // ""),
+            ($in.obfs.password // ""),
+            (.name // .username // ""),
+            (.uuid // ""),
+            (.password // ""),
+            (.flow // "xtls-rprx-vision")
+          ] | join("\u0001")
+      '
+    )
+
+    if [ -z "$filter_user" ] || [ "$filter_user" = "admin" ]; then
+      echo -e "\n${C}直连节点${NC}"
+      if [ -s "$direct_tmp" ]; then
+        cat "$direct_tmp"
+      else
+        echo -e "  ${D}暂无直连节点${NC}"
+      fi
+
+      if [ -s "$relay_tmp" ] || [ -z "$filter_user" ]; then
+        echo -e "\n${C}中转节点${NC}"
+        if [ -s "$relay_tmp" ]; then
+          cat "$relay_tmp"
+        else
+          echo -e "  ${D}暂无中转节点${NC}"
+        fi
+      fi
+    fi
+
+    if [ "$filter_user" != "admin" ]; then
+      local user_file printed=0 user_name
+      while IFS= read -r -d '' user_file; do
+        printed=1
+        user_name="$(basename "$user_file" .tmp)"
+        echo -e "\n${C}用户：${user_name}${NC}"
+        cat "$user_file"
+      done < <(find "$user_dir" -maxdepth 1 -type f -name '*.tmp' -print0 | sort -z)
+
+      if [ "$printed" -eq 0 ] && [ -n "$filter_user" ]; then
+        echo -e "\n${Y}用户 ${filter_user} 暂无可用节点（请确认已分配节点权限且已启用）。${NC}"
+      elif [ "$printed" -eq 0 ]; then
+        echo -e "\n${C}用户节点${NC}"
+        echo -e "  ${D}暂无其他用户节点${NC}"
+      fi
+    fi
+
+    echo ""
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+      pause
+      break
+    fi
+
+    # 交互模式：数字切换用户，m 展示当前用户的全部二维码
+    if [ "$can_switch_users" -eq 1 ]; then
+      ui_hr
+      local u_idx=2 u_name switch_line="" cur_mark=""
+      [ "$filter_user" = "admin" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
+      echo -e "  ${C}1.${NC} 管理员 ${cur_mark}"
+      for u_name in "${biz_users[@]}"; do
+        [ "$filter_user" = "$u_name" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
+        echo -e "  ${C}${u_idx}.${NC} ${u_name} ${cur_mark}"
+        u_idx=$((u_idx + 1))
+      done
+      [ -z "$filter_user" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
+      echo -e "  ${C}a.${NC} 全部用户 ${cur_mark}"
+    fi
+
+    local act qr_id qr_label qr_uri switched=0
     while true; do
       ui_hr
-      if [ "$qr_seq" -gt 0 ]; then
-        read -r -p "输入编号 [1-${qr_seq}] 查看二维码（r 刷新公网 IP，回车返回）: " qr_act || break
+      if [ "$can_switch_users" -eq 1 ]; then
+        read -r -p "输入用户编号切换，输入 m 查看二维码，回车返回: " act || return 0
       else
-        read -r -p "输入 r 刷新公网 IP，回车返回: " qr_act || break
+        read -r -p "输入 m 查看二维码，回车返回: " act || return 0
       fi
-      qr_act="$(trim_ws "${qr_act:-}")"
-      case "$qr_act" in
-        ""|0|q|Q) break ;;
-        r|R)
-          _CACHED_PUBLIC_IP=""
-          ensure_public_ip_cached 1
-          export_configs "$filter_user"
-          return 0
+      act="$(trim_ws "${act:-}")"
+      case "$act" in
+        ""|0|q|Q) return 0 ;;
+        m|M)
+          if [ "$qr_seq" -le 0 ]; then
+            warn "当前暂无可生成二维码的节点。"
+          else
+            while IFS=$'\x01' read -r qr_id qr_label qr_uri; do
+              [ -n "$qr_uri" ] || continue
+              echo -e "\n${C}▸ ${qr_label}${NC}"
+              print_terminal_qr "$qr_uri" || true
+            done < "$qr_idx_file"
+            echo ""
+          fi
+          ;;
+        a|A)
+          if [ "$can_switch_users" -eq 1 ]; then
+            filter_user=""
+            switched=1
+            break
+          fi
+          warn "无效输入：$act"
           ;;
         *)
-          if [[ "$qr_act" =~ ^[0-9]+$ ]] && [ "$qr_act" -ge 1 ] && [ "$qr_act" -le "$qr_seq" ]; then
-            qr_line="$(awk -F '\x01' -v id="$qr_act" '$1 == id {print; exit}' "$qr_idx_file")"
-            IFS=$'\x01' read -r qr_id qr_label qr_uri <<< "$qr_line"
-            echo -e "\n${C}▸ ${qr_label}${NC}"
-            print_terminal_qr "$qr_uri" || true
-            echo ""
-          else
-            warn "无效编号：$qr_act"
+          if [ "$can_switch_users" -eq 1 ] && [[ "$act" =~ ^[0-9]+$ ]]; then
+            if [ "$act" -eq 1 ]; then
+              filter_user="admin"
+              switched=1
+              break
+            elif [ "$act" -ge 2 ] && [ "$act" -le $((${#biz_users[@]} + 1)) ]; then
+              filter_user="${biz_users[$((act - 2))]}"
+              switched=1
+              break
+            fi
           fi
+          warn "无效输入：$act"
           ;;
       esac
     done
-  else
-    pause
-  fi
+    [ "$switched" -eq 1 ] || break
+  done
 }

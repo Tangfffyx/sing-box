@@ -1176,7 +1176,7 @@ uninstall_singbox_keep_config() {
   print_rect_title "卸载 sing-box"
   echo ""
   echo -e "  ${C}1.${NC} 仅卸载程序（保留节点配置与用户数据，方便重装）"
-  echo -e "  ${R}2.${NC} 彻底卸载并清空全部数据（删除配置、用户、日志、防火墙规则与脚本）"
+  echo -e "  ${R}2.${NC} 彻底卸载并清空全部数据（删除配置、用户、日志、端口跳跃规则与脚本）"
   echo -e "  ${D}0. 返回上一级${NC}"
   ui_hr
   local mode
@@ -1194,7 +1194,7 @@ uninstall_singbox_keep_config() {
       echo ""
       warn "彻底卸载将永久删除所有节点配置、用户与流量记录、TG 配置、日志、端口跳跃规则及本脚本。"
       ask_confirm_yes "输入 yes 确认彻底卸载（回车取消）: " || return 0
-      run_with_spinner "正在清理服务、防火墙规则与全部数据..." _uninstall_core_runtime 0
+      run_with_spinner "正在清理服务、端口跳跃规则与全部数据..." _uninstall_core_runtime 0
       rm -rf /etc/sing-box /etc/sing-box-manager /var/lib/sing-box /var/log/sing-box \
              /var/lock/singbox-manager.lock /var/lock/singbox-tg-agent.lock /var/lock/singbox-tg-agent.lock.d \
              "$SB_SHORTCUT" "$SB_TARGET_SCRIPT" /root/sing-box.sh >/dev/null 2>&1 || true
@@ -1215,8 +1215,12 @@ install_and_uninstall_menu() {
     printf '  %b脚本版本：%b%bv%s%b\n' "$D" "$NC" "$C" "$SCRIPT_VERSION" "$NC"
     singbox_status_summary
     ui_hr
-    echo -e "  ${C}1.${NC} 安装或更新 sing-box 内核"
-    echo -e "  ${C}2.${NC} 仅更新管理脚本 ${D}(不影响运行中的节点)${NC}"
+    local core_action_label="安装 sing-box 内核"
+    if singbox_command_exists; then
+      core_action_label="更新 sing-box 内核"
+    fi
+    echo -e "  ${C}1.${NC} ${core_action_label}"
+    echo -e "  ${C}2.${NC} 更新脚本"
     echo -e "  ${R}3.${NC} 卸载 sing-box"
     echo -e "  ${D}0. 返回主菜单${NC}"
     ui_hr

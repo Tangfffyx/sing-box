@@ -386,22 +386,13 @@ format_host_for_uri() {
   fi
 }
 
-# 统一公网 IP 获取：先读内存/meta.json 缓存，未命中则多源并行竞速（各自独立临时文件，无竞态）
-# 参数：$1=force（传 1 强制刷新）
+# 统一公网 IP 获取：同一次会话复用内存缓存；首次获取实时多源并行竞速，失败再回退 meta.json 兜底
+# 参数：$1=force（传 1 忽略内存缓存强制重查）
 get_public_ip() {
   local force="${1:-0}"
   if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
     echo "$_CACHED_PUBLIC_IP"
     return 0
-  fi
-  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
-    local cached_ip
-    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
-    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
-      _CACHED_PUBLIC_IP="$cached_ip"
-      echo "$cached_ip"
-      return 0
-    fi
   fi
 
   local tmp_dir ip=""
@@ -450,6 +441,15 @@ get_public_ip() {
       [ -n "$meta_json" ] && meta_save "$meta_json" >/dev/null 2>&1 || true
     fi
     echo "$ip"
+  elif [ -s "${META_FILE:-}" ] && has_cmd jq; then
+    local cached_ip
+    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
+    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
+      _CACHED_PUBLIC_IP="$cached_ip"
+      echo "$cached_ip"
+    else
+      echo "IP"
+    fi
   else
     echo "IP"
   fi
@@ -460,14 +460,6 @@ ensure_public_ip_cached() {
   local force="${1:-0}"
   if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
     return 0
-  fi
-  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
-    local cached_ip
-    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
-    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
-      _CACHED_PUBLIC_IP="$cached_ip"
-      return 0
-    fi
   fi
   local ip_out_file
   ip_out_file="$(mktemp /tmp/sb-ip-out.XXXXXX)" || { _CACHED_PUBLIC_IP="$(get_public_ip "$force")"; return 0; }
@@ -510,9 +502,12 @@ ask_confirm_default_yes() {
   [[ -z "$ans" || "$ans" =~ ^[Yy]$ ]]
 }
 
-is_valid_ymd_date() {
-  local value="${1:-}"
-  [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+# 规范化用户输入日期（支持 YYYY-M-D、YYYY-MM-DD、YYYY/M/D 等，合法时输出补零后的 YYYY-MM-DD）
+normalize_ymd_date() {
+  local value
+  value="$(trim_ws "${1:-}")"
+  value="${value//\//-}"
+  [[ "$value" =~ ^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$ ]] || return 1
   awk -v value="$value" '
     function leap(y) { return (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) }
     function dim(y, m) {
@@ -524,8 +519,15 @@ is_valid_ymd_date() {
       split(value, a, "-")
       y = a[1] + 0; m = a[2] + 0; d = a[3] + 0
       if (y < 1 || m < 1 || m > 12 || d < 1 || d > dim(y, m)) exit 1
+      printf "%04d-%02d-%02d\n", y, m, d
     }
   '
+}
+
+is_valid_ymd_date() {
+  local value="${1:-}"
+  [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+  normalize_ymd_date "$value" >/dev/null
 }
 
 is_valid_port() {
