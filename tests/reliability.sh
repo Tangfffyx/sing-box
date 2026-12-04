@@ -388,6 +388,18 @@ test_v72_fixes() {
   if user_db_runtime_projection_unchanged "$rt_a" "$rt_c"; then return 1; fi
   if user_db_runtime_projection_unchanged "$rt_a" "$rt_d"; then return 1; fi
 
+  # 3.9 TG 探针接入串双向生成与解析验证
+  source "$ROOT/lib/63_telegram_bot.sh"
+  local juri
+  juri="$(tg_build_join_uri "http://1.2.3.4:25888" "sec123")"
+  [ "$juri" = "sb-tg://sec123@1.2.3.4:25888" ]
+  tg_parse_join_uri "$juri"
+  [ "$_TG_PARSED_URL" = "http://1.2.3.4:25888" ]
+  [ "$_TG_PARSED_SECRET" = "sec123" ]
+  tg_parse_join_uri "sb-tgs://key99@bot.example.com:443"
+  [ "$_TG_PARSED_URL" = "https://bot.example.com:443" ]
+  [ "$_TG_PARSED_SECRET" = "key99" ]
+
   # 4. SOCKS5 停用再恢复保留原密码（凭据持久化在 user_db）
   if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
     source "$ROOT/lib/20_protocol.sh"

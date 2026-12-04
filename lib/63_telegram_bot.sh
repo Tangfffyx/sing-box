@@ -393,8 +393,8 @@ tg_collect_report_json() {
 }
 
 tg_center_api_post() {
-  local url="$1" secret="$2" path="$3" payload="$4"
-  curl -sS --connect-timeout 10 --max-time 20 \
+  local url="$1" secret="$2" path="$3" payload="$4" max_time="${5:-20}"
+  curl -sS --connect-timeout 10 --max-time "$max_time" \
     -H "Content-Type: application/json" \
     -H "X-SB-TG-Secret: ${secret}" \
     -d "$payload" \
@@ -420,9 +420,11 @@ tg_post_task_result() {
 }
 
 tg_poll_tasks() {
-  local center_url="$1" secret="$2" vps_id="$3" payload resp
-  payload="$(jq -n --arg vps_id "$vps_id" '{vps_id:$vps_id}')"
-  resp="$(tg_center_api_post "$center_url" "$secret" "/api/tasks/poll" "$payload" 2>/dev/null)" || return 1
+  local center_url="$1" secret="$2" vps_id="$3" wait_seconds="${4:-0}" payload resp max_time=15
+  [[ "$wait_seconds" =~ ^[0-9]+$ ]] || wait_seconds=0
+  [ "$wait_seconds" -gt 0 ] && max_time=$((wait_seconds + 10))
+  payload="$(jq -n --arg vps_id "$vps_id" --argjson wait "$wait_seconds" '{vps_id:$vps_id,wait_seconds:$wait}')"
+  resp="$(tg_center_api_post "$center_url" "$secret" "/api/tasks/poll" "$payload" "$max_time" 2>/dev/null)" || return 1
   echo "$resp" | jq -c '.tasks // []'
 }
 
@@ -435,6 +437,22 @@ tg_task_apply_db() {
 tg_task_exec_set_enabled() {
   local db_json="$1" username="$2" enabled="$3" new_db
   if [ "$enabled" = "true" ]; then
+    local today exp qgb used
+    today="$(user_today_date)"
+    IFS=$'\x01' read -r exp qgb used < <(
+      printf '%s\n' "$db_json" | jq -r --arg u "$username" '
+        .users[$u] as $v
+        | [($v.expire_at // "0"), (($v.quota_gb // 0) | tostring), (((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0))) | tostring)] | join("\u0001")
+      '
+    )
+    if [ "$exp" != "0" ] && [[ ! "$exp" > "$today" ]]; then
+      echo "无法启用：该用户已过期（${exp}），请先续期或修改到期日。"
+      return 1
+    fi
+    if [ "${qgb:-0}" -gt 0 ] && [ "${used:-0}" -ge $((qgb * 1073741824)) ]; then
+      echo "无法启用：该用户已超流量，请先清零流量或调大套餐。"
+      return 1
+    fi
     new_db="$(echo "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')" || return 1
     tg_task_apply_db "$new_db" && echo "用户已启用。"
   else
@@ -447,8 +465,9 @@ tg_task_exec_set_quota() {
   local db_json="$1" username="$2" quota="$3" new_db text
   [[ "$quota" =~ ^[0-9]+$ ]] || return 1
   new_db="$(echo "$db_json" | jq --arg u "$username" --argjson quota "$quota" '.users[$u].quota_gb = $quota')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
   if [ "$quota" = "0" ]; then text="不限"; else text="${quota}GB"; fi
-  tg_task_apply_db "$new_db" && echo "套餐已修改为 ${text}。"
+  tg_task_apply_db "$new_db" && echo "流量上限已修改为 ${text}。"
 }
 
 tg_task_exec_renew() {
@@ -471,15 +490,9 @@ tg_task_exec_renew() {
         | .users[$u].used_down_bytes = 0
         | .users[$u].manual_added_bytes = 0
         | .users[$u].last_reset_period = ""
-        | if (.users[$u].disabled_reason // null) == "manual" then .
-          else .users[$u].enabled = true | .users[$u].disabled_reason = null
-          end
-      else
-        if (.users[$u].disabled_reason // null) == "expired" then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      end
+      else . end
   ')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username" "$today")" || return 1
   tg_task_apply_db "$new_db" && echo "已续期至 ${new_expire}。"
 }
 
@@ -490,39 +503,33 @@ tg_task_exec_reset_usage() {
     | .users[$u].used_down_bytes = 0
     | .users[$u].manual_added_bytes = 0
   ')" || return 1
-  tg_task_apply_db "$new_db" && echo "流量已重置。"
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
+  tg_task_apply_db "$new_db" && echo "已用流量已清零。"
 }
 
 tg_task_exec_add_usage() {
   local db_json="$1" username="$2" bytes="$3" new_db
   [[ "$bytes" =~ ^-?[0-9]+$ ]] || return 1
-  new_db="$(echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '.users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)')" || return 1
-  tg_task_apply_db "$new_db" && echo "补正流量已更新：$(format_bytes_human "$bytes")。"
+  new_db="$(echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
+    .users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)
+    | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + .users[$u].manual_added_bytes) as $total
+    | if $total < 0 then
+        .users[$u].manual_added_bytes = (.users[$u].manual_added_bytes - $total)
+      else . end
+  ')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
+  tg_task_apply_db "$new_db" && echo "修正流量已更新：$(format_bytes_human "$bytes")。"
 }
 
 tg_task_exec_set_expire() {
-  local db_json="$1" username="$2" expire_at="$3" today active new_db
-  if [ "$expire_at" != "0" ] && ! is_valid_ymd_date "$expire_at"; then
-    return 1
+  local db_json="$1" username="$2" expire_at="$3" norm_exp new_db
+  if [ "$expire_at" != "0" ]; then
+    norm_exp="$(normalize_ymd_date "$expire_at")" || return 1
+    expire_at="$norm_exp"
   fi
-  today="$(user_today_date)"
-  active=false
-  if [ "$expire_at" = "0" ] || [[ "$today" < "$expire_at" ]]; then
-    active=true
-  fi
-  new_db="$(echo "$db_json" | jq --arg u "$username" --arg exp "$expire_at" --argjson active "$active" '
-    .users[$u].expire_at = $exp
-    | if $active == true then
-        if (.users[$u].disabled_reason // null) == "expired" then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      else
-        if (.users[$u].disabled_reason // null) == "manual" then .
-        else .users[$u].enabled = false | .users[$u].disabled_reason = "expired"
-        end
-      end
-  ')" || return 1
-  tg_task_apply_db "$new_db" && echo "到期时间已修改为 $(expire_text "$expire_at")。"
+  new_db="$(echo "$db_json" | jq --arg u "$username" --arg exp "$expire_at" '.users[$u].expire_at = $exp')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
+  tg_task_apply_db "$new_db" && echo "到期日已修改为 $(expire_text "$expire_at")。"
 }
 
 tg_task_exec_set_reset_day() {
@@ -536,7 +543,7 @@ tg_task_exec_set_reset_day() {
     | .users[$u].reset_day = $reset
     | if ($old_reset != $reset) then .users[$u].last_reset_period = "" else . end
   ')" || return 1
-  tg_task_apply_db "$new_db" && echo "重置日期已修改为 $(reset_day_text "$reset_day")。"
+  tg_task_apply_db "$new_db" && echo "重置日已修改为 $(reset_day_text "$reset_day")。"
 }
 
 tg_execute_task() {
@@ -577,9 +584,9 @@ _tg_execute_task_body() {
 }
 
 tg_process_tasks() {
-  local cfg="$1" center_url="$2" secret="$3" vps_id="$4" tasks task task_id msg ok_value receipt receipt_status
+  local cfg="$1" center_url="$2" secret="$3" vps_id="$4" wait_seconds="${5:-0}" tasks task task_id msg ok_value receipt receipt_status
   TG_TASKS_REPORTED_STATE=0
-  tasks="$(tg_poll_tasks "$center_url" "$secret" "$vps_id")" || return 0
+  tasks="$(tg_poll_tasks "$center_url" "$secret" "$vps_id" "$wait_seconds")" || return 0
   echo "$tasks" | jq -e 'length > 0' >/dev/null 2>&1 || return 0
   while IFS= read -r task; do
     [ -n "$task" ] || continue
@@ -659,6 +666,7 @@ tg_agent_sync_once() {
 }
 
 tg_agent_poll_tasks_once() {
+  local wait_seconds="${1:-0}"
   local cfg enabled role center_url secret vps_id
   cfg="$(tg_config_load)"
   enabled="$(tg_config_enabled_value "$cfg")"
@@ -674,7 +682,7 @@ tg_agent_poll_tasks_once() {
   secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
   vps_id="$(echo "$cfg" | jq -r '.vps_id // empty')"
   [ -n "$center_url" ] && [ -n "$secret" ] && [ -n "$vps_id" ] || return 1
-  tg_process_tasks "$cfg" "$center_url" "$secret" "$vps_id" || true
+  tg_process_tasks "$cfg" "$center_url" "$secret" "$vps_id" "$wait_seconds" || true
 }
 
 tg_agent_sync_now() {
@@ -710,8 +718,53 @@ tg_agent_sync_now() {
   return $rc
 }
 
+tg_ensure_unified_sync_cron() {
+  install_periodic_sync_cron >/dev/null 2>&1 || return 1
+  remove_tg_agent_cron >/dev/null 2>&1 || true
+  return 0
+}
+
+# 生成探针式一键接入串（sb-tg://<secret>@<host>:<port>）
+tg_build_join_uri() {
+  local center_url="$1" secret="$2" scheme="sb-tg" rest
+  [ -n "$center_url" ] && [ -n "$secret" ] || return 1
+  if [[ "$center_url" == https://* ]]; then
+    scheme="sb-tgs"
+    rest="${center_url#https://}"
+  else
+    rest="${center_url#http://}"
+  fi
+  rest="${rest%/}"
+  printf '%s://%s@%s' "$scheme" "$secret" "$rest"
+}
+
+# 解析一键接入串，写入 _TG_PARSED_URL 与 _TG_PARSED_SECRET
+tg_parse_join_uri() {
+  local raw
+  raw="$(trim_ws "${1:-}")"
+  _TG_PARSED_URL=""
+  _TG_PARSED_SECRET=""
+  local proto="http" rest
+  if [[ "$raw" == sb-tgs://* ]]; then
+    proto="https"
+    rest="${raw#sb-tgs://}"
+  elif [[ "$raw" == sb-tg://* ]]; then
+    proto="http"
+    rest="${raw#sb-tg://}"
+  else
+    return 1
+  fi
+  [[ "$rest" == *"@"* ]] || return 1
+  _TG_PARSED_SECRET="${rest%%@*}"
+  local hostport="${rest#*@}"
+  hostport="${hostport%/}"
+  [ -n "$_TG_PARSED_SECRET" ] && [ -n "$hostport" ] || return 1
+  _TG_PARSED_URL="${proto}://${hostport}"
+  return 0
+}
+
 tg_agent_sync() {
-  local cfg lock_fd lock_dir i
+  local cfg lock_fd lock_dir start_ts now_ts elapsed wait_s
   cfg="$(tg_config_load)"
   tg_config_is_enabled "$cfg" || return 0
   mkdir -p "$(dirname "$TG_AGENT_LOCK_FILE")" 2>/dev/null || true
@@ -722,14 +775,25 @@ tg_agent_sync() {
     lock_dir="${TG_AGENT_LOCK_FILE}.d"
     mkdir "$lock_dir" 2>/dev/null || return 0
   fi
-  for i in 1 2 3 4 5 6; do
-    if [ "$i" = "1" ]; then
-      tg_agent_sync_once >/dev/null 2>&1 || true
-    else
-      tg_agent_poll_tasks_once >/dev/null 2>&1 || true
+
+  start_ts="$(date +%s)"
+  tg_agent_sync_once >/dev/null 2>&1 || true
+
+  # 在 3 分钟后台周期内持续用长轮询等待主控唤醒（1~2 秒实时生效、空闲零空转）
+  while true; do
+    cfg="$(tg_config_load)"
+    tg_config_is_enabled "$cfg" || break
+    now_ts="$(date +%s)"
+    elapsed=$((now_ts - start_ts))
+    [ "$elapsed" -ge 165 ] && break
+    wait_s=$((165 - elapsed))
+    [ "$wait_s" -gt 25 ] && wait_s=25
+    [ "$wait_s" -lt 1 ] && break
+    if ! tg_agent_poll_tasks_once "$wait_s"; then
+      sleep 5
     fi
-    [ "$i" -lt 6 ] && sleep 10
   done
+
   [ -n "${lock_fd:-}" ] && exec {lock_fd}>&-
   [ -n "${lock_dir:-}" ] && rmdir "$lock_dir" 2>/dev/null || true
 }
@@ -744,15 +808,15 @@ tg_refresh_after_singbox_install() {
 
   if [ "$role" = "center" ]; then
     if ! tg_install_center_service; then
-      warn "TG Bot 服务刷新失败，请稍后进入 TG Bot 管理检查。"
+      warn "TG Bot 主控服务刷新失败，请稍后进入 Telegram Bot 检查。"
       return 0
     fi
   fi
-  install_tg_agent_cron >/dev/null 2>&1 || warn "TG Bot 上报任务刷新失败。"
+  tg_ensure_unified_sync_cron || warn "后台同步任务刷新失败。"
   if tg_agent_sync_now; then
     ok "TG Bot 已刷新，本机数据已立即上报。"
   else
-    warn "TG Bot 已刷新，但本机立即上报失败，定时任务会继续自动上报。"
+    warn "TG Bot 已刷新，但本机立即上报失败，后台任务会继续自动上报。"
   fi
 }
 
@@ -762,9 +826,9 @@ tg_start_existing_config() {
   role="$(echo "$cfg" | jq -r '.role // empty')"
   [ "$role" = "center" ] || [ "$role" = "agent" ] || { warn "未找到可启动的 TG Bot 配置。"; return 1; }
   if [ "$role" = "center" ]; then
-    tg_install_center_service || { err "主控服务启动失败。"; return 1; }
+    tg_install_center_service || { err "主控机服务启动失败。"; return 1; }
   fi
-  install_tg_agent_cron || { err "TG 节点上报定时任务安装失败。"; return 1; }
+  tg_ensure_unified_sync_cron || { err "后台同步任务写入失败。"; return 1; }
   tg_config_merge_jq '.enabled = true' || { err "TG Bot 配置保存失败。"; return 1; }
   if tg_agent_sync_now; then
     ok "TG Bot 已启动，本机数据已立即上报。"
@@ -774,8 +838,12 @@ tg_start_existing_config() {
 }
 
 tg_setup_center() {
-  local cfg token admin_id port public_url secret vps_id vps_name username
+  local cfg token admin_id port public_url secret vps_id vps_name username join_uri
   local cur_token cur_admin cur_port cur_vps_name cur_username
+  clear
+  print_rect_title "设为主控机" 54
+  echo -e "  ${D}说明：主控机负责运行机器人并汇总所有 VPS 的流量，只需填写一次 Bot Token。${NC}"
+  echo ""
   cfg="$(tg_config_load)"
   cur_token="$(echo "$cfg" | jq -r '.bot_token // empty')"
   cur_admin="$(echo "$cfg" | jq -r '.admin_chat_ids[0] // empty')"
@@ -783,45 +851,44 @@ tg_setup_center() {
   cur_vps_name="$(echo "$cfg" | jq -r '.vps_name // empty')"
   cur_username="$(echo "$cfg" | jq -r '.bot_username // empty')"
 
-  # Bot Token（敏感字段不显示当前值）
   if [ -n "$cur_token" ]; then
-    read -r -p "Bot Token（回车保持当前值）: " token
+    read -r -p "  Bot Token（回车保持当前值）: " token
     [ -n "$token" ] || token="$cur_token"
   else
-    read -r -p "Bot Token（回车返回）: " token
-    [ -n "$token" ] || { warn "Bot Token 不能为空。"; pause; return 1; }
+    read -r -p "  Bot Token（回车返回）: " token
+    [ -n "$token" ] || { warn "已返回。"; pause; return 1; }
   fi
 
-  # 管理员 TG ID（敏感字段不显示当前值）
   if [ -n "$cur_admin" ]; then
-    read -r -p "管理员 TG ID（回车保持当前值）: " admin_id
+    read -r -p "  管理员 TG ID（回车保持当前值）: " admin_id
     [ -n "$admin_id" ] || admin_id="$cur_admin"
   else
-    read -r -p "管理员 TG ID（回车返回）: " admin_id
+    read -r -p "  管理员 TG ID（回车返回）: " admin_id
+    [ -n "$admin_id" ] || { warn "已返回。"; pause; return 1; }
   fi
   [[ "$admin_id" =~ ^[0-9]+$ ]] || { warn "管理员 TG ID 必须是数字。"; pause; return 1; }
 
-  # 主控监听端口（非敏感，显示当前值/默认值）
   if [ -n "$cur_port" ]; then
-    read -r -p "主控监听端口（回车保持当前值: ${cur_port}）: " port
+    read -r -p "  主控监听端口（回车保持当前值: ${cur_port}）: " port
     port="${port:-$cur_port}"
   else
-    read -r -p "主控监听端口（默认: 25888）: " port
+    read -r -p "  主控监听端口（默认: 25888）: " port
     port="${port:-25888}"
   fi
   is_valid_port "$port" || { warn "端口无效。"; pause; return 1; }
 
-  # 本机名称（非敏感，显示当前值）
   if [ -n "$cur_vps_name" ]; then
-    read -r -p "本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
+    read -r -p "  本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
     [ -n "$vps_name" ] || vps_name="$cur_vps_name"
   else
-    read -r -p "本机名称（支持中文，回车返回）: " vps_name
+    read -r -p "  本机名称（支持中文，如 香港CN2，回车返回）: " vps_name
     [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
   fi
 
-  public_url="$(tg_normalize_url "http://$(get_public_ip):${port}")"
-  # Token 没变时复用已存的 bot_username，跳过在线校验 API
+  local pub_ip pub_host
+  pub_ip="$(get_public_ip)"
+  pub_host="$(format_host_for_uri "$pub_ip")"
+  public_url="$(tg_normalize_url "http://${pub_host}:${port}")"
   if [ "$token" = "$cur_token" ] && [ -n "$cur_username" ]; then
     username="$cur_username"
   else
@@ -837,53 +904,70 @@ tg_setup_center() {
     pause
     return 1
   fi
-  tg_install_center_service || { err "主控服务安装失败。"; pause; return 1; }
-  install_tg_agent_cron || warn "TG 节点上报定时任务安装失败。"
+  tg_install_center_service || { err "主控机服务启动失败。"; pause; return 1; }
+  tg_ensure_unified_sync_cron || warn "后台同步任务写入失败。"
   if tg_agent_sync_now; then
     ok "本机数据已立即上报。"
   else
-    warn "TG Bot 已配置，但首次上报失败，请检查服务状态或稍后再试。"
+    warn "主控机已配置，但首次上报失败，后台任务会继续自动重试。"
   fi
-  ok "主控节点已配置。"
-  param_echo "主控地址" "$public_url"
-  param_echo "接入密钥" "$secret"
+  join_uri="$(tg_build_join_uri "$public_url" "$secret" 2>/dev/null || true)"
+  echo ""
+  ok "主控机已就绪！"
   param_echo "Bot 用户名" "@${username}"
+  [ -n "$join_uri" ] && param_echo "被控机接入串" "$join_uri"
+  echo -e "  ${D}提示：复制上方接入串到其他 VPS 的「接入主控机」粘贴即可一键接入。${NC}"
+  echo ""
   pause
 }
 
 tg_setup_agent() {
-  local cfg center_url secret vps_id vps_name
+  local cfg raw center_url secret vps_id vps_name
   local cur_url cur_secret cur_vps_name
+  clear
+  print_rect_title "接入主控机" 54
+  echo -e "  ${D}说明：粘贴主控机生成的接入串即可一键接入，也支持回车后手动填写地址与密钥。${NC}"
+  echo ""
   cfg="$(tg_config_load)"
   cur_url="$(echo "$cfg" | jq -r '.center_url // empty')"
   cur_secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
   cur_vps_name="$(echo "$cfg" | jq -r '.vps_name // empty')"
 
-  # 主控地址（非敏感，显示当前值）
-  if [ -n "$cur_url" ]; then
-    read -r -p "主控地址（回车保持当前值: ${cur_url}）: " center_url
-    [ -n "$center_url" ] || center_url="$cur_url"
+  read -r -p "  粘贴接入串（或直接回车手动填写 / 保留原配置）: " raw
+  raw="$(trim_ws "${raw:-}")"
+  if [ -n "$raw" ] && tg_parse_join_uri "$raw"; then
+    center_url="$_TG_PARSED_URL"
+    secret="$_TG_PARSED_SECRET"
+    ok "已解析主控机地址：${center_url}"
   else
-    read -r -p "主控地址（回车返回）: " center_url
-  fi
-  center_url="$(tg_normalize_url "$center_url")"
-  [ -n "$center_url" ] || { warn "主控地址不能为空。"; pause; return 1; }
+    if [ -n "$raw" ] && [[ "$raw" != http://* ]] && [[ "$raw" != https://* ]]; then
+      warn "未识别为接入串格式，请手动填写主控地址和密钥。"
+    fi
+    if [ -n "$raw" ] && { [[ "$raw" == http://* ]] || [[ "$raw" == https://* ]]; }; then
+      center_url="$raw"
+    elif [ -n "$cur_url" ]; then
+      read -r -p "  主控地址（回车保持当前值: ${cur_url}）: " center_url
+      [ -n "$center_url" ] || center_url="$cur_url"
+    else
+      read -r -p "  主控地址（如 http://1.2.3.4:25888，回车返回）: " center_url
+    fi
+    center_url="$(tg_normalize_url "$center_url")"
+    [ -n "$center_url" ] || { warn "已返回。"; pause; return 1; }
 
-  # 接入密钥（敏感字段不显示当前值）
-  if [ -n "$cur_secret" ]; then
-    read -r -p "接入密钥（回车保持当前值）: " secret
-    [ -n "$secret" ] || secret="$cur_secret"
-  else
-    read -r -p "接入密钥（回车返回）: " secret
-    [ -n "$secret" ] || { warn "接入密钥不能为空。"; pause; return 1; }
+    if [ -n "$cur_secret" ]; then
+      read -r -p "  接入密钥（回车保持当前值）: " secret
+      [ -n "$secret" ] || secret="$cur_secret"
+    else
+      read -r -p "  接入密钥（回车返回）: " secret
+      [ -n "$secret" ] || { warn "接入密钥不能为空。"; pause; return 1; }
+    fi
   fi
 
-  # 本机名称（非敏感，显示当前值）
   if [ -n "$cur_vps_name" ]; then
-    read -r -p "本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
+    read -r -p "  本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
     [ -n "$vps_name" ] || vps_name="$cur_vps_name"
   else
-    read -r -p "本机名称（支持中文，回车返回）: " vps_name
+    read -r -p "  本机名称（支持中文，如 日本东京，回车返回）: " vps_name
     [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
   fi
 
@@ -894,44 +978,13 @@ tg_setup_agent() {
     pause
     return 1
   fi
-  install_tg_agent_cron || { err "TG 节点上报定时任务安装失败。"; pause; return 1; }
+  tg_ensure_unified_sync_cron || { err "后台同步任务写入失败。"; pause; return 1; }
   if tg_agent_sync_now; then
-    ok "本机数据已立即上报。"
+    ok "已接入主控机，本机数据已立即上报！"
   else
-    warn "已保存配置，但首次上报失败，请检查主控地址、接入密钥或防火墙。"
+    warn "已保存配置，但首次上报失败，请检查主控机防火墙是否放行端口或接入串是否正确。"
   fi
-  ok "普通节点已配置。"
   pause
-}
-
-tg_setup_menu() {
-  local cfg enabled role ans
-  clear
-  print_rect_title "设置/启动TG Bot"
-  cfg="$(tg_config_load)"
-  enabled="$(tg_config_enabled_value "$cfg")"
-  role="$(echo "$cfg" | jq -r '.role // empty')"
-  if [ "$enabled" != "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
-    read -r -p "检测到已保留配置，是否直接启动？[Y/n]: " ans
-    case "${ans:-Y}" in
-      [Nn]*) ;;
-      *)
-        tg_start_existing_config
-        pause
-        return
-        ;;
-    esac
-  fi
-  echo "  1. 主控节点"
-  echo "  2. 普通节点"
-  echo "  0. 返回上一级"
-  read -r -p "请选择本机模式: " role
-  case "${role:-}" in
-    1) tg_setup_center ;;
-    2) tg_setup_agent ;;
-    0|q|Q|"") return 0 ;;
-    *) warn "无效输入：$role"; pause ;;
-  esac
 }
 
 tg_generate_bind_link_menu() {
@@ -939,20 +992,24 @@ tg_generate_bind_link_menu() {
   cfg="$(tg_config_load)"
   enabled="$(tg_config_enabled_value "$cfg")"
   role="$(echo "$cfg" | jq -r '.role // empty')"
-  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设置/启动TG Bot。"; pause; return 0; }
+  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设为主控机或接入主控机。"; pause; return 0; }
   user_db_exists || { warn "用户数据库不存在，请先安装并创建用户。"; pause; return 0; }
   db_json="$(user_db_load)"
   mapfile -t usernames < <(echo "$db_json" | jq -r '.users | keys[] | select(. != "admin")')
   [ ${#usernames[@]} -gt 0 ] || { warn "当前没有可绑定的普通用户。"; pause; return 0; }
   clear
-  print_rect_title "生成绑定链接"
+  print_rect_title "绑定用户查流量" 54
+  echo -e "  ${D}说明：为指定用户生成一次性链接（10 分钟有效），对方在 Telegram 点开即可自助查流量和接收到期提醒。${NC}"
+  echo ""
   local i=1
   for username in "${usernames[@]}"; do
-    echo " [$i] $username"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${username}${NC}"
     i=$((i+1))
   done
-  read -r -p "请选择用户（回车返回上一级）: " ans
-  [ -z "${ans:-}" ] && return 0
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  read -r -p "  请选择用户（回车返回）: " ans
+  [ -z "${ans:-}" ] || [ "$ans" = "0" ] && return 0
   if ! [[ "$ans" =~ ^[0-9]+$ ]] || [ "$ans" -lt 1 ] || [ "$ans" -gt "${#usernames[@]}" ]; then
     warn "无效输入：$ans"
     pause
@@ -972,13 +1029,15 @@ tg_generate_bind_link_menu() {
     '{vps_id:$vps_id,vps_name:$vps_name,username:$username}')"
   resp="$(tg_center_api_post "$center_url" "$secret" "/api/bind-token" "$payload" 2>/dev/null || true)"
   link="$(echo "$resp" | jq -r '.link // empty' 2>/dev/null || true)"
+  echo ""
   if [ -n "$link" ]; then
-    ok "绑定链接已生成，有效期 10 分钟。"
+    ok "查询绑定链接已生成（有效期 10 分钟）："
     param_echo "用户" "$username"
     param_echo "链接" "$link"
   else
-    err "绑定链接生成失败，请检查主控服务和接入密钥。"
+    err "链接生成失败，请检查主控机服务与接入密钥。"
   fi
+  echo ""
   pause
 }
 
@@ -987,7 +1046,7 @@ tg_notify_test() {
   cfg="$(tg_config_load)"
   enabled="$(tg_config_enabled_value "$cfg")"
   role="$(echo "$cfg" | jq -r '.role // empty')"
-  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设置/启动TG Bot。"; pause; return 0; }
+  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设为主控机或接入主控机。"; pause; return 0; }
   if [ "$role" = "center" ]; then
     center_url="http://127.0.0.1:$(echo "$cfg" | jq -r '.listen_port // 25888')"
     secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
@@ -1002,13 +1061,13 @@ tg_notify_test() {
   resp="$(tg_center_api_post "$center_url" "$secret" "/api/test" "$payload" 2>/dev/null || true)"
   ok_value="$(echo "$resp" | jq -r '.ok // false' 2>/dev/null || echo false)"
   if [ "$ok_value" = "true" ]; then
-    ok "通知测试已发送到管理员。"
+    ui_flash_ok "测试消息已发送到管理员 Telegram。"
   else
     err_msg="$(echo "$resp" | jq -r '(.errors // []) | join("; ")' 2>/dev/null || true)"
-    [ -n "$err_msg" ] || err_msg="请检查主控服务、Bot Token、管理员 TG ID，且管理员需先向 Bot 发送 /start。"
-    err "通知测试失败：$err_msg"
+    [ -n "$err_msg" ] || err_msg="请检查主控机服务、Bot Token、管理员 TG ID，且管理员需先向 Bot 发送 /start。"
+    err "发送测试消息失败：$err_msg"
+    pause
   fi
-  pause
 }
 
 tg_prune_offline_reports() {
@@ -1017,112 +1076,147 @@ tg_prune_offline_reports() {
   _tg_prune_reports_with_lock "$now"
 }
 
-tg_reload_center_service_menu() {
-  local cfg enabled role pruned_count
-  cfg="$(tg_config_load)"
-  enabled="$(tg_config_enabled_value "$cfg")"
-  role="$(echo "$cfg" | jq -r '.role // empty')"
-  if [ "$enabled" != "true" ] || [ "$role" != "center" ]; then
-    warn "只有已启动的主控节点需要重启/刷新 TG Bot 服务。"
-    pause
-    return 1
-  fi
-  tg_install_center_service || { err "TG Bot 服务重启/刷新失败。"; pause; return 1; }
-  install_tg_agent_cron >/dev/null 2>&1 || true
-  if tg_agent_sync_now; then
-    ok "TG Bot 服务已重启刷新，本机数据已立即上报。"
-  else
-    ok "TG Bot 服务已重启刷新。"
-    warn "本机立即上报失败，定时任务会继续自动上报。"
-  fi
-  pruned_count="$(tg_prune_offline_reports 2>/dev/null || echo 0)"
-  if [ "${pruned_count:-0}" -gt 0 ]; then
-    ok "已隐藏 ${pruned_count} 个已下线节点。"
-  fi
-  pause
-}
-
 tg_disable_menu() {
   clear
-  print_rect_title "卸载/停止TG Bot"
-  warn "该操作将停止 TG Bot 服务和上报任务。"
-  local keep_cfg
-  read -r -p "是否保留 TG Bot 配置？[Y/n]: " keep_cfg
-  remove_tg_agent_cron || true
-  tg_stop_center_service || true
-  rm -f "$TG_CENTER_APP" >/dev/null 2>&1 || true
-  rmdir "${TG_AGENT_LOCK_FILE}.d" >/dev/null 2>&1 || true
-  case "${keep_cfg:-Y}" in
-    [Nn]*)
-      rm -f "$TG_CONFIG_FILE" >/dev/null 2>&1 || true
-      ok "TG Bot 已停止，配置已删除。"
-      ;;
-    *)
+  print_rect_title "卸载 TG Bot" 48
+  echo -e "  ${C}1.${NC} ${UI_TXT}仅停用（保留配置与用户绑定）${NC}"
+  echo -e "  ${R}2.${NC} ${UI_TXT}彻底卸载（清空全部 TG 配置）${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  local mode
+  read -r -p "  请选择操作（回车返回）: " mode
+  case "${mode:-}" in
+    1)
+      ask_confirm_yn "  确认停用 TG Bot 并保留配置吗？[y/N]: " || return 0
+      remove_tg_agent_cron || true
+      tg_stop_center_service || true
+      rm -f "$TG_CENTER_APP" >/dev/null 2>&1 || true
+      rmdir "${TG_AGENT_LOCK_FILE}.d" >/dev/null 2>&1 || true
       tg_mark_disabled_keep_config || warn "TG Bot 配置状态保存失败。"
-      ok "TG Bot 已停止，配置已保留。"
+      ui_flash_ok "TG Bot 已停用，配置与绑定关系已保留。"
       ;;
+    2)
+      ask_confirm_yes "  输入 yes 确认彻底卸载并清空全部 TG 配置（回车取消）: " || return 0
+      remove_tg_agent_cron || true
+      tg_stop_center_service || true
+      rm -f "$TG_CENTER_APP" "$TG_CONFIG_FILE" "$TG_TASK_RECEIPTS_FILE" >/dev/null 2>&1 || true
+      rmdir "${TG_AGENT_LOCK_FILE}.d" >/dev/null 2>&1 || true
+      ui_flash_ok "TG Bot 已彻底卸载并清空全部配置。"
+      ;;
+    ""|0|q|Q) return 0 ;;
+    *) warn "无效输入：$mode"; sleep 1 ;;
   esac
-  pause
 }
 
 telegram_bot_manager_menu() {
   while true; do
     clear
-    print_rect_title "Telegram Bot 管理"
-    echo -e "  ${D}说明：单机查流量选「设置/启动 TG Bot」；想让用户自助查流量选「生成用户绑定链接」。${NC}"
+    print_rect_title "Telegram Bot" 54
+    echo -e "  ${D}说明：选一台 VPS 设为主控机，其余机器粘贴接入串即可集中管理。${NC}"
     echo ""
-    local cfg enabled role role_label vps_name center_url access_secret
+    local cfg enabled role role_label vps_name center_url access_secret join_uri
     cfg="$(tg_config_load)"
     enabled="$(tg_config_enabled_value "$cfg")"
-    role="$(echo "$cfg" | jq -r '.role // "未设置"')"
+    role="$(echo "$cfg" | jq -r '.role // ""')"
     vps_name="$(echo "$cfg" | jq -r '.vps_name // ""')"
     center_url="$(echo "$cfg" | jq -r '.center_url // ""')"
     access_secret="$(echo "$cfg" | jq -r '.access_secret // ""')"
     if [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
-      install_tg_agent_cron >/dev/null 2>&1 || true
+      tg_ensure_unified_sync_cron || true
     fi
     case "$role" in
-      center) role_label="主控节点" ;;
-      agent) role_label="普通节点" ;;
-      ""|"未设置") role_label="未设置" ;;
-      *) role_label="$role" ;;
-    esac
-    if [ "$enabled" != "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
-      role_label="${role_label}（已停止）"
-    fi
-    echo -e "  ${D}当前模式：${NC}${W}${role_label}${NC}"
-    [ -n "$vps_name" ] && echo -e "  ${D}本机名称：${NC}${vps_name}"
-    [ -n "$center_url" ] && echo -e "  ${D}主控地址：${NC}${center_url}"
-    if [ "$role" = "center" ] && [ -n "$access_secret" ]; then
-      echo -e "  ${D}接入密钥：${NC}${C}${access_secret}${NC}"
-    fi
-    ui_hr
-    echo -e "  ${C}1.${NC} 设置 / 启动 TG Bot"
-    echo -e "  ${C}2.${NC} 生成用户绑定链接"
-    echo -e "  ${C}3.${NC} 发送通知测试"
-    if [ "$enabled" = "true" ] && [ "$role" = "center" ]; then
-      echo -e "  ${C}4.${NC} 重启 / 刷新 TG Bot"
-      echo -e "  ${R}5.${NC} 停止 / 卸载 TG Bot"
-    else
-      echo -e "  ${R}4.${NC} 停止 / 卸载 TG Bot"
-    fi
-    echo -e "  ${D}0. 返回主菜单${NC}"
-    ui_hr
-    local act
-    read -r -p "请选择操作（回车返回）: " act
-    case "${act:-}" in
-      1) tg_setup_menu ;;
-      2) tg_generate_bind_link_menu ;;
-      3) tg_notify_test ;;
-      4)
-        if [ "$enabled" = "true" ] && [ "$role" = "center" ]; then
-          tg_reload_center_service_menu
+      center)
+        if [ "$enabled" = "true" ]; then
+          role_label="${G}● 主控机（运行中）${NC}"
         else
-          tg_disable_menu
+          role_label="${Y}○ 主控机（已停用）${NC}"
         fi
         ;;
+      agent)
+        if [ "$enabled" = "true" ]; then
+          role_label="${G}● 被控机（运行中）${NC}"
+        else
+          role_label="${Y}○ 被控机（已停用）${NC}"
+        fi
+        ;;
+      *)
+        role_label="${D}○ 未启用${NC}"
+        ;;
+    esac
+
+    join_uri=""
+    if [ "$role" = "center" ] && [ -n "$center_url" ] && [ -n "$access_secret" ]; then
+      join_uri="$(tg_build_join_uri "$center_url" "$access_secret" 2>/dev/null || true)"
+    fi
+
+    local _tg_sum _tg_line _tg_w _tg_max=54
+    _tg_sum="$(ui_kv_line "当前角色" "$role_label")"
+    [ -n "$vps_name" ] && _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "本机名称" "${W}${vps_name}${NC}")"
+    if [ "$role" = "agent" ] && [ -n "$center_url" ]; then
+      _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "主控地址" "${UI_TXT}${center_url}${NC}")"
+    fi
+    if [ -n "$join_uri" ]; then
+      _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "接入串" "${C}${join_uri}${NC}")"
+    fi
+    while IFS= read -r _tg_line; do
+      _tg_w="$(text_display_width "$_tg_line")"
+      _tg_w=$((_tg_w - 2))
+      [ "$_tg_w" -gt "$_tg_max" ] && _tg_max="$_tg_w"
+    done <<< "$_tg_sum"
+    ui_thin_hr "$_tg_max"
+    printf '%s\n' "$_tg_sum"
+    ui_thin_hr "$_tg_max"
+    echo ""
+
+    local opt1_label="设为主控机" opt2_label="接入主控机"
+    if [ "$role" = "center" ]; then
+      if [ "$enabled" = "true" ]; then
+        opt1_label="修改 / 刷新主控机"
+      else
+        opt1_label="启动 / 修改主控机"
+      fi
+    elif [ "$role" = "agent" ]; then
+      if [ "$enabled" = "true" ]; then
+        opt2_label="修改被控机配置"
+      else
+        opt2_label="启动 / 修改被控机"
+      fi
+    fi
+
+    echo -e "  ${C}1.${NC} ${UI_TXT}${opt1_label}${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}${opt2_label}${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}绑定用户查流量${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}发送测试消息${NC}"
+    if [ "$role" = "center" ] || [ "$role" = "agent" ]; then
+      echo -e "  ${R}5.${NC} ${UI_TXT}卸载 TG Bot${NC}"
+    fi
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
+    local act
+    read -r -p "  请选择操作（回车返回）: " act
+    case "${act:-}" in
+      1)
+        if [ "$role" = "center" ] && [ "$enabled" != "true" ]; then
+          if ask_confirm_default_yes "  检测到已保留主控机配置，是否直接重新启动？[Y/n]: "; then
+            tg_start_existing_config && pause
+            continue
+          fi
+        fi
+        tg_setup_center
+        ;;
+      2)
+        if [ "$role" = "agent" ] && [ "$enabled" != "true" ]; then
+          if ask_confirm_default_yes "  检测到已保留被控机配置，是否直接重新启动？[Y/n]: "; then
+            tg_start_existing_config && pause
+            continue
+          fi
+        fi
+        tg_setup_agent
+        ;;
+      3) tg_generate_bind_link_menu ;;
+      4) tg_notify_test ;;
       5)
-        if [ "$enabled" = "true" ] && [ "$role" = "center" ]; then
+        if [ "$role" = "center" ] || [ "$role" = "agent" ]; then
           tg_disable_menu
         else
           warn "无效输入：$act"; sleep 1

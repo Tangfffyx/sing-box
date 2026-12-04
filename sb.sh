@@ -603,7 +603,7 @@ download_file() {
   fi
 
   local total tmp_err curl_pid rc size prev_size=0 speed=0 tick=0
-  printf '\r%b⠋%b %s（连接中...）\033[K' "$C" "$NC" "$label" >&2
+  printf '\r  %b⠋%b %s（连接中...）\033[K' "$C" "$NC" "$label" >&2
   total="$(download_file_total_bytes "$url" "$connect_timeout")"
   tmp_err="$(mktemp /tmp/sb-download-err.XXXXXX)" || return 1
   rm -f "$output" >/dev/null 2>&1 || true
@@ -632,9 +632,9 @@ download_file() {
   clear_download_progress
   if [ "$rc" -eq 0 ]; then
     size="$(file_size_bytes "$output")"
-    printf '%b✓%b %s完成 %b(%s)%b\n' "$G" "$NC" "$label" "$D" "$(format_download_bytes "$size")" "$NC" >&2
+    printf '  %b✓%b %s 完成 %b(%s)%b\n' "$G" "$NC" "$label" "$D" "$(format_download_bytes "$size")" "$NC" >&2
   else
-    printf '%b✗%b %s失败（网络中断、超时或传输过慢，请稍后重试）\n' "$R" "$NC" "$label" >&2
+    printf '  %b✗%b %s 失败（网络中断、超时或传输过慢，请稍后重试）\n' "$R" "$NC" "$label" >&2
     if [ -s "$tmp_err" ]; then
       sed 's/^/  /' "$tmp_err" >&2
     fi
@@ -692,14 +692,14 @@ print_download_progress() {
     empty=$((width - filled))
     for ((i=0; i<filled; i++)); do bar+="█"; done
     for ((i=0; i<empty; i++)); do bar+="░"; done
-    printf '\r%b%s%b [%b%s%b] %3d%%  %s / %s%s%s\033[K' \
+    printf '\r  %b%s%b [%b%s%b] %3d%%  %s / %s%s%s\033[K' \
       "$C" "$label" "$NC" "$G" "$bar" "$NC" "$percent" \
       "$(format_download_bytes "$size")" "$(format_download_bytes "$total")" "$speed_txt" "$eta_txt" >&2
   else
     local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
     local elapsed_txt=""
     [ "${tick:-0}" -gt 0 ] && elapsed_txt="  已用 ${tick}s"
-    printf '\r%b%s%b %s  %s%s%s\033[K' \
+    printf '\r  %b%s%b %s  %s%s%s\033[K' \
       "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$(format_download_bytes "$size")" "$speed_txt" "$elapsed_txt" >&2
   fi
 }
@@ -6513,6 +6513,39 @@ CONFIG_PATH = sys.argv[1] if len(sys.argv) > 1 else "/etc/sing-box-manager/teleg
 LOCK_PATH = os.environ.get("SB_LOCK_FILE") or "/var/lock/singbox-manager.lock"
 REPORT_ONLINE_SECONDS = 900
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB ceiling against malformed/oversized POST payloads
+TASK_EVENTS_LOCK = threading.Lock()
+TASK_EVENTS = {}
+
+
+def get_vps_event(vps_id):
+    with TASK_EVENTS_LOCK:
+        ev = TASK_EVENTS.get(vps_id)
+        if ev is None:
+            ev = threading.Event()
+            TASK_EVENTS[vps_id] = ev
+        return ev
+
+
+def notify_vps_task(vps_id):
+    if not vps_id:
+        return
+    get_vps_event(vps_id).set()
+
+
+def vps_offline_notify_enabled(cfg, vps_id):
+    vcfg = (cfg.get("vps_settings") or {}).get(vps_id) or {}
+    return bool(vcfg.get("offline_notify", True))
+
+
+def admin_notify_enabled(cfg, admin_id):
+    settings = (cfg.get("user_settings") or {}).get(str(admin_id)) or {}
+    return bool(settings.get("notify", True))
+
+
+def send_admin_alert(cfg, text):
+    for admin_id in cfg.get("admin_chat_ids") or []:
+        if admin_notify_enabled(cfg, admin_id):
+            send_message(admin_id, text)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -6964,7 +6997,7 @@ def traffic_detail_lines(user):
     return [
         f"上传：{fmt_bytes(user.get('used_up_bytes') or 0)}",
         f"下载：{fmt_bytes(user.get('used_down_bytes') or 0)}",
-        f"补正：{fmt_bytes(user.get('manual_added_bytes') or 0)}",
+        f"修正：{fmt_bytes(user.get('manual_added_bytes') or 0)}",
     ]
 
 
@@ -6995,8 +7028,8 @@ def user_detail_lines(title, report, user):
         f"状态：{status_text(user)}",
         f"已用：{used_detail_text(user)}",
         *traffic_detail_lines(user),
-        f"重置日期：{reset_day_text(user.get('reset_day') or 0)}",
-        f"到期：{expire_detail_text(user)}",
+        f"重置日：{reset_day_text(user.get('reset_day') or 0)}",
+        f"到期日：{expire_detail_text(user)}",
         f"更新时间：{report.get('updated_at_text') or '未知'}",
     ]
 
@@ -7117,15 +7150,23 @@ def admin_vps(chat_id, vps_id, message_id=None):
         admin_overview(chat_id, message_id)
         return
     users = report.get("users") or []
+    offline_on = vps_offline_notify_enabled(cfg, vps_id)
+    offline_btn = {
+        "text": "关闭本机失联提醒" if offline_on else "开启本机失联提醒",
+        "callback_data": f"a:toggle_vps_offline:{vps_id}",
+    }
     if len(users) == 1:
-        render_page(
-            chat_id,
-            "\n".join(user_detail_lines(report_user_title(report, vps_id, users[0]), report, users[0])),
-            admin_user_keyboard(vps_id, 0, users[0], "a:home"),
-            message_id,
-        )
+        lines = user_detail_lines(report_user_title(report, vps_id, users[0]), report, users[0])
+        lines.append(f"失联提醒：{'已开启' if offline_on else '已关闭'}")
+        kb = admin_user_keyboard(vps_id, 0, users[0], "a:home")
+        kb.insert(-1, [offline_btn])
+        render_page(chat_id, "\n".join(lines), kb, message_id)
         return
-    lines = [report.get("vps_name") or vps_id]
+    lines = [
+        report.get("vps_name") or vps_id,
+        f"失联提醒：{'已开启' if offline_on else '已关闭'}",
+        "",
+    ]
     keyboard = []
     row = []
     for idx, user in enumerate(users):
@@ -7136,8 +7177,19 @@ def admin_vps(chat_id, vps_id, message_id=None):
             row = []
     if row:
         keyboard.append(row)
+    keyboard.append([offline_btn])
     keyboard.append([{"text": "返回", "callback_data": "a:home"}])
     render_page(chat_id, "\n".join(lines), keyboard, message_id)
+
+
+def toggle_vps_offline_notify(chat_id, vps_id, message_id=None):
+    with cfg_lock():
+        cfg = load_config()
+        vsettings = cfg.setdefault("vps_settings", {})
+        item = vsettings.setdefault(vps_id, {})
+        item["offline_notify"] = not bool(item.get("offline_notify", True))
+        save_config_unlocked(cfg)
+    admin_vps(chat_id, vps_id, message_id)
 
 
 def find_report_user_by_index(cfg, vps_id, idx):
@@ -7214,8 +7266,8 @@ def admin_more_menu(chat_id, vps_id, idx, message_id=None):
         return
     text = f"更多操作\n\n{report.get('vps_name') or vps_id} / {user.get('username')}"
     keyboard = [
-        [{"text": "重置流量", "callback_data": f"a:reset:{vps_id}:{idx}"}, {"text": "补正流量", "callback_data": f"a:add_usage:{vps_id}:{idx}"}],
-        [{"text": "到期设置", "callback_data": f"a:expire_set:{vps_id}:{idx}"}, {"text": "重置日期", "callback_data": f"a:reset_day_set:{vps_id}:{idx}"}],
+        [{"text": "清零流量", "callback_data": f"a:reset:{vps_id}:{idx}"}, {"text": "修正流量", "callback_data": f"a:add_usage:{vps_id}:{idx}"}],
+        [{"text": "到期日", "callback_data": f"a:expire_set:{vps_id}:{idx}"}, {"text": "重置日", "callback_data": f"a:reset_day_set:{vps_id}:{idx}"}],
         [{"text": "返回", "callback_data": f"a:user:{vps_id}:{idx}"}],
     ]
     render_page(chat_id, text, keyboard, message_id)
@@ -7246,11 +7298,14 @@ def parse_traffic_input(text):
 
 
 def parse_expire_input(text):
-    raw = (text or "").strip()
+    raw = (text or "").strip().replace("/", "-")
     if raw == "0":
         return "0"
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", raw)
+    if not m:
+        return None
     try:
-        return datetime.date.fromisoformat(raw).isoformat()
+        return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
     except ValueError:
         return None
 
@@ -7313,7 +7368,8 @@ def create_task_from_confirmation(chat_id, tg_id, token, message_id=None):
             "attempts": 0,
         }
         save_config_unlocked(cfg)
-    render_page(chat_id, "任务已提交，等待节点执行，通常 10 秒内完成。", None, message_id)
+    notify_vps_task(action.get("vps_id"))
+    render_page(chat_id, "指令已下发，正在执行…", None, message_id)
 
 
 def start_waiting_input(chat_id, tg_id, action, vps_id, idx, username, prompt, message_id=None):
@@ -7385,10 +7441,10 @@ def handle_waiting_input(chat_id, tg_id, text):
         if user:
             lines += usage_summary(user) + [""]
         lines += [
-            f"补正变化：{signed_gb_text(bytes_value)}",
+            f"修正变化：{signed_gb_text(bytes_value)}",
             "",
             f"确认给 {title}",
-            "补正流量？",
+            "修正流量？",
         ]
         create_admin_confirmation(chat_id, tg_id, "\n".join(lines), "add_usage", vps_id, username, {"bytes": bytes_value}, back_data)
         return True
@@ -7401,11 +7457,11 @@ def handle_waiting_input(chat_id, tg_id, text):
         current = expire_display(user.get("expire_at") if user else "")
         new_value = expire_display(expire_at)
         create_admin_confirmation(chat_id, tg_id, "\n".join([
-            f"当前到期：{current}",
+            f"当前到期日：{current}",
             f"修改后：{new_value}",
             "",
             f"确认修改 {title}",
-            "的到期时间？",
+            "的到期日？",
         ]), "set_expire", vps_id, username, {"expire_at": expire_at}, back_data)
         return True
     if action == "set_reset_day":
@@ -7417,11 +7473,11 @@ def handle_waiting_input(chat_id, tg_id, text):
         current = reset_day_text(user.get("reset_day") if user else 0)
         new_value = reset_day_text(reset_day)
         create_admin_confirmation(chat_id, tg_id, "\n".join([
-            f"当前重置日期：{current}",
+            f"当前重置日：{current}",
             f"修改后：{new_value}",
             "",
             f"确认修改 {title}",
-            "的重置日期？",
+            "的重置日？",
         ]), "set_reset_day", vps_id, username, {"reset_day": reset_day}, back_data)
         return True
     clear_waiting_input(tg_id)
@@ -7491,6 +7547,9 @@ def handle_callback(cb):
     elif admin and data == "a:toggle_notify":
         clear_waiting_input(tg_id)
         toggle_notify(chat_id, tg_id, admin=True, message_id=message_id)
+    elif admin and data.startswith("a:toggle_vps_offline:"):
+        clear_waiting_input(tg_id)
+        toggle_vps_offline_notify(chat_id, data.split(":", 2)[2], message_id)
     elif admin and data.startswith("a:vps:"):
         clear_waiting_input(tg_id)
         admin_vps(chat_id, data.split(":", 2)[2], message_id)
@@ -7506,6 +7565,15 @@ def handle_callback(cb):
         report, user = find_report_user_by_index(cfg, vps_id, idx)
         if user:
             target = not bool(user.get("enabled") is True)
+            if target:
+                exp = parse_date(user.get("expire_at") or "0")
+                quota = int(user.get("quota_gb") or 0)
+                if exp is not None and today() >= exp:
+                    render_page(chat_id, f"无法启用：该用户已过期（{exp.isoformat()}），请先续期或修改到期日。", back_keyboard(f"a:user:{vps_id}:{idx}"), message_id)
+                    return
+                if quota > 0 and user_total(user) >= quota * (1024 ** 3):
+                    render_page(chat_id, "无法启用：该用户已超流量，请先清零流量或调大套餐。", back_keyboard(f"a:user:{vps_id}:{idx}"), message_id)
+                    return
             word = "启用" if target else "停用"
             create_admin_confirmation(chat_id, tg_id, f"确认{word}用户 {report.get('vps_name') or vps_id} / {user.get('username')}？", "set_enabled", vps_id, user.get("username"), {"enabled": target}, f"a:user:{vps_id}:{idx}", message_id)
     elif admin and data.startswith("a:renew_menu:"):
@@ -7574,8 +7642,8 @@ def handle_callback(cb):
             create_admin_confirmation(chat_id, tg_id, "\n".join(
                 usage_summary(user) + [
                     "",
-                    f"确认重置 {report_user_title(report, vps_id, user)}",
-                    "的流量？",
+                    f"确认清零 {report_user_title(report, vps_id, user)}",
+                    "的已用流量？",
                 ]
             ), "reset_usage", vps_id, user.get("username"), {}, f"a:user:{vps_id}:{idx}", message_id)
     elif admin and data.startswith("a:add_usage:"):
@@ -7587,10 +7655,10 @@ def handle_callback(cb):
             start_waiting_input(chat_id, tg_id, "add_usage", vps_id, idx, user.get("username"), "\n".join(
                 usage_summary(user) + [
                     "",
-                    "单位G，精确到小数点后1位",
+                    "单位 G，精确到小数点后 1 位",
                     "例如 +10.1 或 -5.5",
                     "",
-                    "请输入补正流量：",
+                    "请输入修正流量：",
                 ]
             ), message_id)
     elif admin and data.startswith("a:expire_set:"):
@@ -7600,10 +7668,10 @@ def handle_callback(cb):
         report, user = find_report_user_by_index(cfg, vps_id, idx)
         if user:
             start_waiting_input(chat_id, tg_id, "set_expire", vps_id, idx, user.get("username"), "\n".join([
-                f"当前到期：{expire_display(user.get('expire_at') or '0')}",
+                f"当前到期日：{expire_display(user.get('expire_at') or '0')}",
                 "",
-                "请输入新的到期日期：",
-                "YYYY-MM-DD，输入 0 表示永久。",
+                "请输入新的到期日：",
+                "YYYY-MM-DD（支持自动补零），输入 0 表示永久。",
             ]), message_id)
     elif admin and data.startswith("a:reset_day_set:"):
         _, _, vps_id, idx = data.split(":", 3)
@@ -7612,11 +7680,11 @@ def handle_callback(cb):
         report, user = find_report_user_by_index(cfg, vps_id, idx)
         if user:
             start_waiting_input(chat_id, tg_id, "set_reset_day", vps_id, idx, user.get("username"), "\n".join([
-                f"当前重置日期：{reset_day_text(user.get('reset_day') or 0)}",
+                f"当前重置日：{reset_day_text(user.get('reset_day') or 0)}",
                 "0. 不重置",
                 "1-29. 指定日期",
                 "32. 月底",
-                "请输入重置日期：",
+                "请输入重置日：",
             ]), message_id)
     elif admin and data.startswith("a:confirm:"):
         clear_waiting_input(tg_id)
@@ -7683,9 +7751,21 @@ def evaluate_reminders(cfg, report):
     notify_state = cfg.setdefault("notify_state", {})
     settings = cfg.setdefault("user_settings", {})
     changed = False
+    vps_id = report.get("vps_id") or ""
+    vps_name = report.get("vps_name") or vps_id or "节点"
     users_by_name = {u.get("username"): u for u in report.get("users") or []}
+
+    # 1. 机器从失联恢复上线提醒（受全局开关与单机失联开关双重控制）
+    offline_key = f"admin:offline:{vps_id}"
+    if vps_id and notify_state.get(offline_key):
+        notify_state.pop(offline_key, None)
+        changed = True
+        if vps_offline_notify_enabled(cfg, vps_id):
+            send_admin_alert(cfg, f"✅ 机器恢复在线：{vps_name}")
+
+    # 2. 绑定普通用户的提醒（90% 流量 / 3 天临期 / 到期）
     for b in cfg.get("bindings") or []:
-        if b.get("active") is False or b.get("vps_id") != report.get("vps_id"):
+        if b.get("active") is False or b.get("vps_id") != vps_id:
             continue
         tg_id = str(b.get("tg_user_id"))
         if not settings.get(tg_id, {"notify": True}).get("notify", True):
@@ -7695,14 +7775,14 @@ def evaluate_reminders(cfg, report):
             continue
         if user.get("disabled_reason") == "manual":
             continue
-        title = f"{report.get('vps_name')} / {b.get('username')}"
+        title = f"{vps_name} / {b.get('username')}"
         total = user_total(user)
         quota = int(user.get("quota_gb") or 0)
         if quota > 0:
             ratio = int(total * 100 / (quota * 1024 ** 3))
             if ratio >= threshold:
                 period = user.get("last_reset_period") or today().strftime("%Y-%m")
-                key = f"{tg_id}:{report.get('vps_id')}:{b.get('username')}:traffic:{threshold}:{period}"
+                key = f"{tg_id}:{vps_id}:{b.get('username')}:traffic:{threshold}:{period}"
                 if not notify_state.get(key):
                     send_message(b.get("chat_id"), f"{title}\n流量已使用 {ratio}%，请留意。")
                     notify_state[key] = int(time.time())
@@ -7711,18 +7791,85 @@ def evaluate_reminders(cfg, report):
         if exp is not None:
             days = (exp - today()).days
             if 1 <= days <= expire_days:
-                key = f"{tg_id}:{report.get('vps_id')}:{b.get('username')}:expire:{exp.isoformat()}:{days}"
+                key = f"{tg_id}:{vps_id}:{b.get('username')}:expire:{exp.isoformat()}:{days}"
                 if not notify_state.get(key):
                     send_message(b.get("chat_id"), f"{title}\n距离到期还有 {days} 天。")
                     notify_state[key] = int(time.time())
                     changed = True
             elif days <= 0 and user.get("disabled_reason") == "expired":
-                key = f"{tg_id}:{report.get('vps_id')}:{b.get('username')}:expired:{exp.isoformat()}"
+                key = f"{tg_id}:{vps_id}:{b.get('username')}:expired:{exp.isoformat()}"
                 if not notify_state.get(key):
                     send_message(b.get("chat_id"), f"{title}\n用户已到期。")
                     notify_state[key] = int(time.time())
                     changed = True
+
+    # 3. 管理员预警：用户超流量停用 / 临期（前3天、前1天）/ 已到期停用
+    for uname, user in users_by_name.items():
+        if not uname or uname == "admin":
+            continue
+        reason = user.get("disabled_reason") or ""
+        if reason == "manual":
+            continue
+        title = f"{vps_name} / {uname}"
+        if user.get("enabled") is not True and reason in {"quota_exceeded", "quota"}:
+            period = user.get("last_reset_period") or today().strftime("%Y-%m")
+            akey = f"admin:{vps_id}:{uname}:quota_stopped:{period}"
+            if not notify_state.get(akey):
+                send_admin_alert(cfg, f"⚠️ 超流量停用：{title}\n已用流量达到套餐上限，系统已自动停用。")
+                notify_state[akey] = int(time.time())
+                changed = True
+        exp = parse_date(user.get("expire_at") or "0")
+        if exp is not None:
+            days = (exp - today()).days
+            if days in {3, 1}:
+                akey = f"admin:{vps_id}:{uname}:expire_warn:{exp.isoformat()}:{days}"
+                if not notify_state.get(akey):
+                    send_admin_alert(cfg, f"⏰ 即将到期：{title}\n距离到期还有 {days} 天（到期日 {exp.isoformat()}）。")
+                    notify_state[akey] = int(time.time())
+                    changed = True
+            elif days <= 0 and reason == "expired":
+                akey = f"admin:{vps_id}:{uname}:expired:{exp.isoformat()}"
+                if not notify_state.get(akey):
+                    send_admin_alert(cfg, f"🔴 已到期停用：{title}\n到期日 {exp.isoformat()}，系统已自动停用。")
+                    notify_state[akey] = int(time.time())
+                    changed = True
     return changed
+
+
+def check_offline_nodes_once(now=None):
+    now = int(time.time()) if now is None else int(now)
+    alerts = []
+    with cfg_lock():
+        cfg = load_config()
+        reports = cfg.get("reports") or {}
+        notify_state = cfg.setdefault("notify_state", {})
+        changed = False
+        for vps_id, report in reports.items():
+            received_at = int(report.get("received_at") or 0)
+            if received_at <= 0:
+                continue
+            if now - received_at > REPORT_ONLINE_SECONDS:
+                offline_key = f"admin:offline:{vps_id}"
+                if not notify_state.get(offline_key):
+                    notify_state[offline_key] = now
+                    changed = True
+                    if vps_offline_notify_enabled(cfg, vps_id):
+                        vps_name = report.get("vps_name") or vps_id
+                        alerts.append((cfg, f"🔴 机器失联：{vps_name}\n已超过 15 分钟未上报数据，请检查服务器或网络。"))
+        if changed:
+            save_config_unlocked(cfg)
+    for cfg_snap, msg in alerts:
+        send_admin_alert(cfg_snap, msg)
+    return len(alerts)
+
+
+def monitor_offline_nodes():
+    while True:
+        try:
+            check_offline_nodes_once()
+        except Exception as exc:
+            logger.warning("Offline monitor check failed: %s", exc)
+        time.sleep(60)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -7761,46 +7908,65 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not vps_id:
                 write_json(self, 400, {"ok": False, "error": "vps_id_missing"})
                 return
-            now = int(time.time())
-            available = []
-            expired_notifications = []
-            with cfg_lock():
-                cfg = load_config()
-                tasks = cfg.setdefault("tasks", {})
-                for task_id in list(tasks.keys()):
-                    task = tasks[task_id]
-                    if task.get("status") in {"success", "failed"} and now - int(task.get("completed_at") or now) > 86400:
-                        tasks.pop(task_id, None)
-                for task_id, task in tasks.items():
-                    if task.get("vps_id") != vps_id:
-                        continue
-                    status = task.get("status")
-                    picked_at = int(task.get("picked_at") or 0)
-                    attempts = int(task.get("attempts") or 0)
-                    if status == "running" and picked_at and now - picked_at > 120 and attempts >= 3:
-                        message = "节点超过重试次数仍未回传结果，任务已停止重试。"
-                        task["status"] = "failed"
-                        task["message"] = message
-                        task["completed_at"] = now
-                        expired_notifications.append((
-                            task.get("created_chat_id"),
-                            f"{vps_id} / {task.get('username') or ''}".strip(" /"),
-                            message,
-                        ))
-                        continue
-                    runnable = status == "pending" or (status == "running" and now - picked_at > 120 and attempts < 3)
-                    if not runnable:
-                        continue
-                    task["status"] = "running"
-                    task["picked_at"] = now
-                    task["attempts"] = attempts + 1
-                    available.append({
-                        "id": task_id,
-                        "action": task.get("action"),
-                        "username": task.get("username"),
-                        "params": task.get("params") or {},
-                    })
-                save_config_unlocked(cfg)
+            wait_seconds = 0
+            try:
+                wait_seconds = max(0, min(25, int(payload.get("wait_seconds") or 0)))
+            except (TypeError, ValueError):
+                wait_seconds = 0
+
+            def _claim_tasks():
+                now = int(time.time())
+                available = []
+                expired_notifications = []
+                with cfg_lock():
+                    cfg = load_config()
+                    tasks = cfg.setdefault("tasks", {})
+                    for task_id in list(tasks.keys()):
+                        task = tasks[task_id]
+                        if task.get("status") in {"success", "failed"} and now - int(task.get("completed_at") or now) > 86400:
+                            tasks.pop(task_id, None)
+                    for task_id, task in tasks.items():
+                        if task.get("vps_id") != vps_id:
+                            continue
+                        status = task.get("status")
+                        picked_at = int(task.get("picked_at") or 0)
+                        attempts = int(task.get("attempts") or 0)
+                        if status == "running" and picked_at and now - picked_at > 120 and attempts >= 3:
+                            message = "节点超过重试次数仍未回传结果，任务已停止重试。"
+                            task["status"] = "failed"
+                            task["message"] = message
+                            task["completed_at"] = now
+                            expired_notifications.append((
+                                task.get("created_chat_id"),
+                                f"{vps_id} / {task.get('username') or ''}".strip(" /"),
+                                message,
+                            ))
+                            continue
+                        runnable = status == "pending" or (status == "running" and now - picked_at > 120 and attempts < 3)
+                        if not runnable:
+                            continue
+                        task["status"] = "running"
+                        task["picked_at"] = now
+                        task["attempts"] = attempts + 1
+                        available.append({
+                            "id": task_id,
+                            "action": task.get("action"),
+                            "username": task.get("username"),
+                            "params": task.get("params") or {},
+                        })
+                    save_config_unlocked(cfg)
+                return available, expired_notifications
+
+            ev = get_vps_event(vps_id)
+            ev.clear()
+            available, expired_notifications = _claim_tasks()
+            if not available and wait_seconds > 0:
+                ev.wait(timeout=wait_seconds)
+                ev.clear()
+                more_avail, more_expired = _claim_tasks()
+                available.extend(more_avail)
+                expired_notifications.extend(more_expired)
+
             for chat_id, title, message in expired_notifications:
                 if chat_id:
                     send_message(chat_id, f"执行失败：{title}\n{message}")
@@ -7879,6 +8045,7 @@ def run_http():
 
 if __name__ == "__main__":
     threading.Thread(target=process_updates, daemon=True).start()
+    threading.Thread(target=monitor_offline_nodes, daemon=True).start()
     run_http()
 PY
   fi
@@ -7988,8 +8155,8 @@ tg_collect_report_json() {
 }
 
 tg_center_api_post() {
-  local url="$1" secret="$2" path="$3" payload="$4"
-  curl -sS --connect-timeout 10 --max-time 20 \
+  local url="$1" secret="$2" path="$3" payload="$4" max_time="${5:-20}"
+  curl -sS --connect-timeout 10 --max-time "$max_time" \
     -H "Content-Type: application/json" \
     -H "X-SB-TG-Secret: ${secret}" \
     -d "$payload" \
@@ -8015,9 +8182,11 @@ tg_post_task_result() {
 }
 
 tg_poll_tasks() {
-  local center_url="$1" secret="$2" vps_id="$3" payload resp
-  payload="$(jq -n --arg vps_id "$vps_id" '{vps_id:$vps_id}')"
-  resp="$(tg_center_api_post "$center_url" "$secret" "/api/tasks/poll" "$payload" 2>/dev/null)" || return 1
+  local center_url="$1" secret="$2" vps_id="$3" wait_seconds="${4:-0}" payload resp max_time=15
+  [[ "$wait_seconds" =~ ^[0-9]+$ ]] || wait_seconds=0
+  [ "$wait_seconds" -gt 0 ] && max_time=$((wait_seconds + 10))
+  payload="$(jq -n --arg vps_id "$vps_id" --argjson wait "$wait_seconds" '{vps_id:$vps_id,wait_seconds:$wait}')"
+  resp="$(tg_center_api_post "$center_url" "$secret" "/api/tasks/poll" "$payload" "$max_time" 2>/dev/null)" || return 1
   echo "$resp" | jq -c '.tasks // []'
 }
 
@@ -8030,6 +8199,22 @@ tg_task_apply_db() {
 tg_task_exec_set_enabled() {
   local db_json="$1" username="$2" enabled="$3" new_db
   if [ "$enabled" = "true" ]; then
+    local today exp qgb used
+    today="$(user_today_date)"
+    IFS=$'\x01' read -r exp qgb used < <(
+      printf '%s\n' "$db_json" | jq -r --arg u "$username" '
+        .users[$u] as $v
+        | [($v.expire_at // "0"), (($v.quota_gb // 0) | tostring), (((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0))) | tostring)] | join("\u0001")
+      '
+    )
+    if [ "$exp" != "0" ] && [[ ! "$exp" > "$today" ]]; then
+      echo "无法启用：该用户已过期（${exp}），请先续期或修改到期日。"
+      return 1
+    fi
+    if [ "${qgb:-0}" -gt 0 ] && [ "${used:-0}" -ge $((qgb * 1073741824)) ]; then
+      echo "无法启用：该用户已超流量，请先清零流量或调大套餐。"
+      return 1
+    fi
     new_db="$(echo "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')" || return 1
     tg_task_apply_db "$new_db" && echo "用户已启用。"
   else
@@ -8042,8 +8227,9 @@ tg_task_exec_set_quota() {
   local db_json="$1" username="$2" quota="$3" new_db text
   [[ "$quota" =~ ^[0-9]+$ ]] || return 1
   new_db="$(echo "$db_json" | jq --arg u "$username" --argjson quota "$quota" '.users[$u].quota_gb = $quota')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
   if [ "$quota" = "0" ]; then text="不限"; else text="${quota}GB"; fi
-  tg_task_apply_db "$new_db" && echo "套餐已修改为 ${text}。"
+  tg_task_apply_db "$new_db" && echo "流量上限已修改为 ${text}。"
 }
 
 tg_task_exec_renew() {
@@ -8066,15 +8252,9 @@ tg_task_exec_renew() {
         | .users[$u].used_down_bytes = 0
         | .users[$u].manual_added_bytes = 0
         | .users[$u].last_reset_period = ""
-        | if (.users[$u].disabled_reason // null) == "manual" then .
-          else .users[$u].enabled = true | .users[$u].disabled_reason = null
-          end
-      else
-        if (.users[$u].disabled_reason // null) == "expired" then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      end
+      else . end
   ')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username" "$today")" || return 1
   tg_task_apply_db "$new_db" && echo "已续期至 ${new_expire}。"
 }
 
@@ -8085,39 +8265,33 @@ tg_task_exec_reset_usage() {
     | .users[$u].used_down_bytes = 0
     | .users[$u].manual_added_bytes = 0
   ')" || return 1
-  tg_task_apply_db "$new_db" && echo "流量已重置。"
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
+  tg_task_apply_db "$new_db" && echo "已用流量已清零。"
 }
 
 tg_task_exec_add_usage() {
   local db_json="$1" username="$2" bytes="$3" new_db
   [[ "$bytes" =~ ^-?[0-9]+$ ]] || return 1
-  new_db="$(echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '.users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)')" || return 1
-  tg_task_apply_db "$new_db" && echo "补正流量已更新：$(format_bytes_human "$bytes")。"
+  new_db="$(echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
+    .users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)
+    | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + .users[$u].manual_added_bytes) as $total
+    | if $total < 0 then
+        .users[$u].manual_added_bytes = (.users[$u].manual_added_bytes - $total)
+      else . end
+  ')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
+  tg_task_apply_db "$new_db" && echo "修正流量已更新：$(format_bytes_human "$bytes")。"
 }
 
 tg_task_exec_set_expire() {
-  local db_json="$1" username="$2" expire_at="$3" today active new_db
-  if [ "$expire_at" != "0" ] && ! is_valid_ymd_date "$expire_at"; then
-    return 1
+  local db_json="$1" username="$2" expire_at="$3" norm_exp new_db
+  if [ "$expire_at" != "0" ]; then
+    norm_exp="$(normalize_ymd_date "$expire_at")" || return 1
+    expire_at="$norm_exp"
   fi
-  today="$(user_today_date)"
-  active=false
-  if [ "$expire_at" = "0" ] || [[ "$today" < "$expire_at" ]]; then
-    active=true
-  fi
-  new_db="$(echo "$db_json" | jq --arg u "$username" --arg exp "$expire_at" --argjson active "$active" '
-    .users[$u].expire_at = $exp
-    | if $active == true then
-        if (.users[$u].disabled_reason // null) == "expired" then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      else
-        if (.users[$u].disabled_reason // null) == "manual" then .
-        else .users[$u].enabled = false | .users[$u].disabled_reason = "expired"
-        end
-      end
-  ')" || return 1
-  tg_task_apply_db "$new_db" && echo "到期时间已修改为 $(expire_text "$expire_at")。"
+  new_db="$(echo "$db_json" | jq --arg u "$username" --arg exp "$expire_at" '.users[$u].expire_at = $exp')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
+  tg_task_apply_db "$new_db" && echo "到期日已修改为 $(expire_text "$expire_at")。"
 }
 
 tg_task_exec_set_reset_day() {
@@ -8131,7 +8305,7 @@ tg_task_exec_set_reset_day() {
     | .users[$u].reset_day = $reset
     | if ($old_reset != $reset) then .users[$u].last_reset_period = "" else . end
   ')" || return 1
-  tg_task_apply_db "$new_db" && echo "重置日期已修改为 $(reset_day_text "$reset_day")。"
+  tg_task_apply_db "$new_db" && echo "重置日已修改为 $(reset_day_text "$reset_day")。"
 }
 
 tg_execute_task() {
@@ -8172,9 +8346,9 @@ _tg_execute_task_body() {
 }
 
 tg_process_tasks() {
-  local cfg="$1" center_url="$2" secret="$3" vps_id="$4" tasks task task_id msg ok_value receipt receipt_status
+  local cfg="$1" center_url="$2" secret="$3" vps_id="$4" wait_seconds="${5:-0}" tasks task task_id msg ok_value receipt receipt_status
   TG_TASKS_REPORTED_STATE=0
-  tasks="$(tg_poll_tasks "$center_url" "$secret" "$vps_id")" || return 0
+  tasks="$(tg_poll_tasks "$center_url" "$secret" "$vps_id" "$wait_seconds")" || return 0
   echo "$tasks" | jq -e 'length > 0' >/dev/null 2>&1 || return 0
   while IFS= read -r task; do
     [ -n "$task" ] || continue
@@ -8254,6 +8428,7 @@ tg_agent_sync_once() {
 }
 
 tg_agent_poll_tasks_once() {
+  local wait_seconds="${1:-0}"
   local cfg enabled role center_url secret vps_id
   cfg="$(tg_config_load)"
   enabled="$(tg_config_enabled_value "$cfg")"
@@ -8269,7 +8444,7 @@ tg_agent_poll_tasks_once() {
   secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
   vps_id="$(echo "$cfg" | jq -r '.vps_id // empty')"
   [ -n "$center_url" ] && [ -n "$secret" ] && [ -n "$vps_id" ] || return 1
-  tg_process_tasks "$cfg" "$center_url" "$secret" "$vps_id" || true
+  tg_process_tasks "$cfg" "$center_url" "$secret" "$vps_id" "$wait_seconds" || true
 }
 
 tg_agent_sync_now() {
@@ -8305,8 +8480,53 @@ tg_agent_sync_now() {
   return $rc
 }
 
+tg_ensure_unified_sync_cron() {
+  install_periodic_sync_cron >/dev/null 2>&1 || return 1
+  remove_tg_agent_cron >/dev/null 2>&1 || true
+  return 0
+}
+
+# 生成探针式一键接入串（sb-tg://<secret>@<host>:<port>）
+tg_build_join_uri() {
+  local center_url="$1" secret="$2" scheme="sb-tg" rest
+  [ -n "$center_url" ] && [ -n "$secret" ] || return 1
+  if [[ "$center_url" == https://* ]]; then
+    scheme="sb-tgs"
+    rest="${center_url#https://}"
+  else
+    rest="${center_url#http://}"
+  fi
+  rest="${rest%/}"
+  printf '%s://%s@%s' "$scheme" "$secret" "$rest"
+}
+
+# 解析一键接入串，写入 _TG_PARSED_URL 与 _TG_PARSED_SECRET
+tg_parse_join_uri() {
+  local raw
+  raw="$(trim_ws "${1:-}")"
+  _TG_PARSED_URL=""
+  _TG_PARSED_SECRET=""
+  local proto="http" rest
+  if [[ "$raw" == sb-tgs://* ]]; then
+    proto="https"
+    rest="${raw#sb-tgs://}"
+  elif [[ "$raw" == sb-tg://* ]]; then
+    proto="http"
+    rest="${raw#sb-tg://}"
+  else
+    return 1
+  fi
+  [[ "$rest" == *"@"* ]] || return 1
+  _TG_PARSED_SECRET="${rest%%@*}"
+  local hostport="${rest#*@}"
+  hostport="${hostport%/}"
+  [ -n "$_TG_PARSED_SECRET" ] && [ -n "$hostport" ] || return 1
+  _TG_PARSED_URL="${proto}://${hostport}"
+  return 0
+}
+
 tg_agent_sync() {
-  local cfg lock_fd lock_dir i
+  local cfg lock_fd lock_dir start_ts now_ts elapsed wait_s
   cfg="$(tg_config_load)"
   tg_config_is_enabled "$cfg" || return 0
   mkdir -p "$(dirname "$TG_AGENT_LOCK_FILE")" 2>/dev/null || true
@@ -8317,14 +8537,25 @@ tg_agent_sync() {
     lock_dir="${TG_AGENT_LOCK_FILE}.d"
     mkdir "$lock_dir" 2>/dev/null || return 0
   fi
-  for i in 1 2 3 4 5 6; do
-    if [ "$i" = "1" ]; then
-      tg_agent_sync_once >/dev/null 2>&1 || true
-    else
-      tg_agent_poll_tasks_once >/dev/null 2>&1 || true
+
+  start_ts="$(date +%s)"
+  tg_agent_sync_once >/dev/null 2>&1 || true
+
+  # 在 3 分钟后台周期内持续用长轮询等待主控唤醒（1~2 秒实时生效、空闲零空转）
+  while true; do
+    cfg="$(tg_config_load)"
+    tg_config_is_enabled "$cfg" || break
+    now_ts="$(date +%s)"
+    elapsed=$((now_ts - start_ts))
+    [ "$elapsed" -ge 165 ] && break
+    wait_s=$((165 - elapsed))
+    [ "$wait_s" -gt 25 ] && wait_s=25
+    [ "$wait_s" -lt 1 ] && break
+    if ! tg_agent_poll_tasks_once "$wait_s"; then
+      sleep 5
     fi
-    [ "$i" -lt 6 ] && sleep 10
   done
+
   [ -n "${lock_fd:-}" ] && exec {lock_fd}>&-
   [ -n "${lock_dir:-}" ] && rmdir "$lock_dir" 2>/dev/null || true
 }
@@ -8339,15 +8570,15 @@ tg_refresh_after_singbox_install() {
 
   if [ "$role" = "center" ]; then
     if ! tg_install_center_service; then
-      warn "TG Bot 服务刷新失败，请稍后进入 TG Bot 管理检查。"
+      warn "TG Bot 主控服务刷新失败，请稍后进入 Telegram Bot 检查。"
       return 0
     fi
   fi
-  install_tg_agent_cron >/dev/null 2>&1 || warn "TG Bot 上报任务刷新失败。"
+  tg_ensure_unified_sync_cron || warn "后台同步任务刷新失败。"
   if tg_agent_sync_now; then
     ok "TG Bot 已刷新，本机数据已立即上报。"
   else
-    warn "TG Bot 已刷新，但本机立即上报失败，定时任务会继续自动上报。"
+    warn "TG Bot 已刷新，但本机立即上报失败，后台任务会继续自动上报。"
   fi
 }
 
@@ -8357,9 +8588,9 @@ tg_start_existing_config() {
   role="$(echo "$cfg" | jq -r '.role // empty')"
   [ "$role" = "center" ] || [ "$role" = "agent" ] || { warn "未找到可启动的 TG Bot 配置。"; return 1; }
   if [ "$role" = "center" ]; then
-    tg_install_center_service || { err "主控服务启动失败。"; return 1; }
+    tg_install_center_service || { err "主控机服务启动失败。"; return 1; }
   fi
-  install_tg_agent_cron || { err "TG 节点上报定时任务安装失败。"; return 1; }
+  tg_ensure_unified_sync_cron || { err "后台同步任务写入失败。"; return 1; }
   tg_config_merge_jq '.enabled = true' || { err "TG Bot 配置保存失败。"; return 1; }
   if tg_agent_sync_now; then
     ok "TG Bot 已启动，本机数据已立即上报。"
@@ -8369,8 +8600,12 @@ tg_start_existing_config() {
 }
 
 tg_setup_center() {
-  local cfg token admin_id port public_url secret vps_id vps_name username
+  local cfg token admin_id port public_url secret vps_id vps_name username join_uri
   local cur_token cur_admin cur_port cur_vps_name cur_username
+  clear
+  print_rect_title "设为主控机" 54
+  echo -e "  ${D}说明：主控机负责运行机器人并汇总所有 VPS 的流量，只需填写一次 Bot Token。${NC}"
+  echo ""
   cfg="$(tg_config_load)"
   cur_token="$(echo "$cfg" | jq -r '.bot_token // empty')"
   cur_admin="$(echo "$cfg" | jq -r '.admin_chat_ids[0] // empty')"
@@ -8378,45 +8613,44 @@ tg_setup_center() {
   cur_vps_name="$(echo "$cfg" | jq -r '.vps_name // empty')"
   cur_username="$(echo "$cfg" | jq -r '.bot_username // empty')"
 
-  # Bot Token（敏感字段不显示当前值）
   if [ -n "$cur_token" ]; then
-    read -r -p "Bot Token（回车保持当前值）: " token
+    read -r -p "  Bot Token（回车保持当前值）: " token
     [ -n "$token" ] || token="$cur_token"
   else
-    read -r -p "Bot Token（回车返回）: " token
-    [ -n "$token" ] || { warn "Bot Token 不能为空。"; pause; return 1; }
+    read -r -p "  Bot Token（回车返回）: " token
+    [ -n "$token" ] || { warn "已返回。"; pause; return 1; }
   fi
 
-  # 管理员 TG ID（敏感字段不显示当前值）
   if [ -n "$cur_admin" ]; then
-    read -r -p "管理员 TG ID（回车保持当前值）: " admin_id
+    read -r -p "  管理员 TG ID（回车保持当前值）: " admin_id
     [ -n "$admin_id" ] || admin_id="$cur_admin"
   else
-    read -r -p "管理员 TG ID（回车返回）: " admin_id
+    read -r -p "  管理员 TG ID（回车返回）: " admin_id
+    [ -n "$admin_id" ] || { warn "已返回。"; pause; return 1; }
   fi
   [[ "$admin_id" =~ ^[0-9]+$ ]] || { warn "管理员 TG ID 必须是数字。"; pause; return 1; }
 
-  # 主控监听端口（非敏感，显示当前值/默认值）
   if [ -n "$cur_port" ]; then
-    read -r -p "主控监听端口（回车保持当前值: ${cur_port}）: " port
+    read -r -p "  主控监听端口（回车保持当前值: ${cur_port}）: " port
     port="${port:-$cur_port}"
   else
-    read -r -p "主控监听端口（默认: 25888）: " port
+    read -r -p "  主控监听端口（默认: 25888）: " port
     port="${port:-25888}"
   fi
   is_valid_port "$port" || { warn "端口无效。"; pause; return 1; }
 
-  # 本机名称（非敏感，显示当前值）
   if [ -n "$cur_vps_name" ]; then
-    read -r -p "本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
+    read -r -p "  本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
     [ -n "$vps_name" ] || vps_name="$cur_vps_name"
   else
-    read -r -p "本机名称（支持中文，回车返回）: " vps_name
+    read -r -p "  本机名称（支持中文，如 香港CN2，回车返回）: " vps_name
     [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
   fi
 
-  public_url="$(tg_normalize_url "http://$(get_public_ip):${port}")"
-  # Token 没变时复用已存的 bot_username，跳过在线校验 API
+  local pub_ip pub_host
+  pub_ip="$(get_public_ip)"
+  pub_host="$(format_host_for_uri "$pub_ip")"
+  public_url="$(tg_normalize_url "http://${pub_host}:${port}")"
   if [ "$token" = "$cur_token" ] && [ -n "$cur_username" ]; then
     username="$cur_username"
   else
@@ -8432,53 +8666,70 @@ tg_setup_center() {
     pause
     return 1
   fi
-  tg_install_center_service || { err "主控服务安装失败。"; pause; return 1; }
-  install_tg_agent_cron || warn "TG 节点上报定时任务安装失败。"
+  tg_install_center_service || { err "主控机服务启动失败。"; pause; return 1; }
+  tg_ensure_unified_sync_cron || warn "后台同步任务写入失败。"
   if tg_agent_sync_now; then
     ok "本机数据已立即上报。"
   else
-    warn "TG Bot 已配置，但首次上报失败，请检查服务状态或稍后再试。"
+    warn "主控机已配置，但首次上报失败，后台任务会继续自动重试。"
   fi
-  ok "主控节点已配置。"
-  param_echo "主控地址" "$public_url"
-  param_echo "接入密钥" "$secret"
+  join_uri="$(tg_build_join_uri "$public_url" "$secret" 2>/dev/null || true)"
+  echo ""
+  ok "主控机已就绪！"
   param_echo "Bot 用户名" "@${username}"
+  [ -n "$join_uri" ] && param_echo "被控机接入串" "$join_uri"
+  echo -e "  ${D}提示：复制上方接入串到其他 VPS 的「接入主控机」粘贴即可一键接入。${NC}"
+  echo ""
   pause
 }
 
 tg_setup_agent() {
-  local cfg center_url secret vps_id vps_name
+  local cfg raw center_url secret vps_id vps_name
   local cur_url cur_secret cur_vps_name
+  clear
+  print_rect_title "接入主控机" 54
+  echo -e "  ${D}说明：粘贴主控机生成的接入串即可一键接入，也支持回车后手动填写地址与密钥。${NC}"
+  echo ""
   cfg="$(tg_config_load)"
   cur_url="$(echo "$cfg" | jq -r '.center_url // empty')"
   cur_secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
   cur_vps_name="$(echo "$cfg" | jq -r '.vps_name // empty')"
 
-  # 主控地址（非敏感，显示当前值）
-  if [ -n "$cur_url" ]; then
-    read -r -p "主控地址（回车保持当前值: ${cur_url}）: " center_url
-    [ -n "$center_url" ] || center_url="$cur_url"
+  read -r -p "  粘贴接入串（或直接回车手动填写 / 保留原配置）: " raw
+  raw="$(trim_ws "${raw:-}")"
+  if [ -n "$raw" ] && tg_parse_join_uri "$raw"; then
+    center_url="$_TG_PARSED_URL"
+    secret="$_TG_PARSED_SECRET"
+    ok "已解析主控机地址：${center_url}"
   else
-    read -r -p "主控地址（回车返回）: " center_url
-  fi
-  center_url="$(tg_normalize_url "$center_url")"
-  [ -n "$center_url" ] || { warn "主控地址不能为空。"; pause; return 1; }
+    if [ -n "$raw" ] && [[ "$raw" != http://* ]] && [[ "$raw" != https://* ]]; then
+      warn "未识别为接入串格式，请手动填写主控地址和密钥。"
+    fi
+    if [ -n "$raw" ] && { [[ "$raw" == http://* ]] || [[ "$raw" == https://* ]]; }; then
+      center_url="$raw"
+    elif [ -n "$cur_url" ]; then
+      read -r -p "  主控地址（回车保持当前值: ${cur_url}）: " center_url
+      [ -n "$center_url" ] || center_url="$cur_url"
+    else
+      read -r -p "  主控地址（如 http://1.2.3.4:25888，回车返回）: " center_url
+    fi
+    center_url="$(tg_normalize_url "$center_url")"
+    [ -n "$center_url" ] || { warn "已返回。"; pause; return 1; }
 
-  # 接入密钥（敏感字段不显示当前值）
-  if [ -n "$cur_secret" ]; then
-    read -r -p "接入密钥（回车保持当前值）: " secret
-    [ -n "$secret" ] || secret="$cur_secret"
-  else
-    read -r -p "接入密钥（回车返回）: " secret
-    [ -n "$secret" ] || { warn "接入密钥不能为空。"; pause; return 1; }
+    if [ -n "$cur_secret" ]; then
+      read -r -p "  接入密钥（回车保持当前值）: " secret
+      [ -n "$secret" ] || secret="$cur_secret"
+    else
+      read -r -p "  接入密钥（回车返回）: " secret
+      [ -n "$secret" ] || { warn "接入密钥不能为空。"; pause; return 1; }
+    fi
   fi
 
-  # 本机名称（非敏感，显示当前值）
   if [ -n "$cur_vps_name" ]; then
-    read -r -p "本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
+    read -r -p "  本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
     [ -n "$vps_name" ] || vps_name="$cur_vps_name"
   else
-    read -r -p "本机名称（支持中文，回车返回）: " vps_name
+    read -r -p "  本机名称（支持中文，如 日本东京，回车返回）: " vps_name
     [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
   fi
 
@@ -8489,44 +8740,13 @@ tg_setup_agent() {
     pause
     return 1
   fi
-  install_tg_agent_cron || { err "TG 节点上报定时任务安装失败。"; pause; return 1; }
+  tg_ensure_unified_sync_cron || { err "后台同步任务写入失败。"; pause; return 1; }
   if tg_agent_sync_now; then
-    ok "本机数据已立即上报。"
+    ok "已接入主控机，本机数据已立即上报！"
   else
-    warn "已保存配置，但首次上报失败，请检查主控地址、接入密钥或防火墙。"
+    warn "已保存配置，但首次上报失败，请检查主控机防火墙是否放行端口或接入串是否正确。"
   fi
-  ok "普通节点已配置。"
   pause
-}
-
-tg_setup_menu() {
-  local cfg enabled role ans
-  clear
-  print_rect_title "设置/启动TG Bot"
-  cfg="$(tg_config_load)"
-  enabled="$(tg_config_enabled_value "$cfg")"
-  role="$(echo "$cfg" | jq -r '.role // empty')"
-  if [ "$enabled" != "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
-    read -r -p "检测到已保留配置，是否直接启动？[Y/n]: " ans
-    case "${ans:-Y}" in
-      [Nn]*) ;;
-      *)
-        tg_start_existing_config
-        pause
-        return
-        ;;
-    esac
-  fi
-  echo "  1. 主控节点"
-  echo "  2. 普通节点"
-  echo "  0. 返回上一级"
-  read -r -p "请选择本机模式: " role
-  case "${role:-}" in
-    1) tg_setup_center ;;
-    2) tg_setup_agent ;;
-    0|q|Q|"") return 0 ;;
-    *) warn "无效输入：$role"; pause ;;
-  esac
 }
 
 tg_generate_bind_link_menu() {
@@ -8534,20 +8754,24 @@ tg_generate_bind_link_menu() {
   cfg="$(tg_config_load)"
   enabled="$(tg_config_enabled_value "$cfg")"
   role="$(echo "$cfg" | jq -r '.role // empty')"
-  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设置/启动TG Bot。"; pause; return 0; }
+  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设为主控机或接入主控机。"; pause; return 0; }
   user_db_exists || { warn "用户数据库不存在，请先安装并创建用户。"; pause; return 0; }
   db_json="$(user_db_load)"
   mapfile -t usernames < <(echo "$db_json" | jq -r '.users | keys[] | select(. != "admin")')
   [ ${#usernames[@]} -gt 0 ] || { warn "当前没有可绑定的普通用户。"; pause; return 0; }
   clear
-  print_rect_title "生成绑定链接"
+  print_rect_title "绑定用户查流量" 54
+  echo -e "  ${D}说明：为指定用户生成一次性链接（10 分钟有效），对方在 Telegram 点开即可自助查流量和接收到期提醒。${NC}"
+  echo ""
   local i=1
   for username in "${usernames[@]}"; do
-    echo " [$i] $username"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${username}${NC}"
     i=$((i+1))
   done
-  read -r -p "请选择用户（回车返回上一级）: " ans
-  [ -z "${ans:-}" ] && return 0
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  read -r -p "  请选择用户（回车返回）: " ans
+  [ -z "${ans:-}" ] || [ "$ans" = "0" ] && return 0
   if ! [[ "$ans" =~ ^[0-9]+$ ]] || [ "$ans" -lt 1 ] || [ "$ans" -gt "${#usernames[@]}" ]; then
     warn "无效输入：$ans"
     pause
@@ -8567,13 +8791,15 @@ tg_generate_bind_link_menu() {
     '{vps_id:$vps_id,vps_name:$vps_name,username:$username}')"
   resp="$(tg_center_api_post "$center_url" "$secret" "/api/bind-token" "$payload" 2>/dev/null || true)"
   link="$(echo "$resp" | jq -r '.link // empty' 2>/dev/null || true)"
+  echo ""
   if [ -n "$link" ]; then
-    ok "绑定链接已生成，有效期 10 分钟。"
+    ok "查询绑定链接已生成（有效期 10 分钟）："
     param_echo "用户" "$username"
     param_echo "链接" "$link"
   else
-    err "绑定链接生成失败，请检查主控服务和接入密钥。"
+    err "链接生成失败，请检查主控机服务与接入密钥。"
   fi
+  echo ""
   pause
 }
 
@@ -8582,7 +8808,7 @@ tg_notify_test() {
   cfg="$(tg_config_load)"
   enabled="$(tg_config_enabled_value "$cfg")"
   role="$(echo "$cfg" | jq -r '.role // empty')"
-  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设置/启动TG Bot。"; pause; return 0; }
+  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设为主控机或接入主控机。"; pause; return 0; }
   if [ "$role" = "center" ]; then
     center_url="http://127.0.0.1:$(echo "$cfg" | jq -r '.listen_port // 25888')"
     secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
@@ -8597,13 +8823,13 @@ tg_notify_test() {
   resp="$(tg_center_api_post "$center_url" "$secret" "/api/test" "$payload" 2>/dev/null || true)"
   ok_value="$(echo "$resp" | jq -r '.ok // false' 2>/dev/null || echo false)"
   if [ "$ok_value" = "true" ]; then
-    ok "通知测试已发送到管理员。"
+    ui_flash_ok "测试消息已发送到管理员 Telegram。"
   else
     err_msg="$(echo "$resp" | jq -r '(.errors // []) | join("; ")' 2>/dev/null || true)"
-    [ -n "$err_msg" ] || err_msg="请检查主控服务、Bot Token、管理员 TG ID，且管理员需先向 Bot 发送 /start。"
-    err "通知测试失败：$err_msg"
+    [ -n "$err_msg" ] || err_msg="请检查主控机服务、Bot Token、管理员 TG ID，且管理员需先向 Bot 发送 /start。"
+    err "发送测试消息失败：$err_msg"
+    pause
   fi
-  pause
 }
 
 tg_prune_offline_reports() {
@@ -8612,112 +8838,147 @@ tg_prune_offline_reports() {
   _tg_prune_reports_with_lock "$now"
 }
 
-tg_reload_center_service_menu() {
-  local cfg enabled role pruned_count
-  cfg="$(tg_config_load)"
-  enabled="$(tg_config_enabled_value "$cfg")"
-  role="$(echo "$cfg" | jq -r '.role // empty')"
-  if [ "$enabled" != "true" ] || [ "$role" != "center" ]; then
-    warn "只有已启动的主控节点需要重启/刷新 TG Bot 服务。"
-    pause
-    return 1
-  fi
-  tg_install_center_service || { err "TG Bot 服务重启/刷新失败。"; pause; return 1; }
-  install_tg_agent_cron >/dev/null 2>&1 || true
-  if tg_agent_sync_now; then
-    ok "TG Bot 服务已重启刷新，本机数据已立即上报。"
-  else
-    ok "TG Bot 服务已重启刷新。"
-    warn "本机立即上报失败，定时任务会继续自动上报。"
-  fi
-  pruned_count="$(tg_prune_offline_reports 2>/dev/null || echo 0)"
-  if [ "${pruned_count:-0}" -gt 0 ]; then
-    ok "已隐藏 ${pruned_count} 个已下线节点。"
-  fi
-  pause
-}
-
 tg_disable_menu() {
   clear
-  print_rect_title "卸载/停止TG Bot"
-  warn "该操作将停止 TG Bot 服务和上报任务。"
-  local keep_cfg
-  read -r -p "是否保留 TG Bot 配置？[Y/n]: " keep_cfg
-  remove_tg_agent_cron || true
-  tg_stop_center_service || true
-  rm -f "$TG_CENTER_APP" >/dev/null 2>&1 || true
-  rmdir "${TG_AGENT_LOCK_FILE}.d" >/dev/null 2>&1 || true
-  case "${keep_cfg:-Y}" in
-    [Nn]*)
-      rm -f "$TG_CONFIG_FILE" >/dev/null 2>&1 || true
-      ok "TG Bot 已停止，配置已删除。"
-      ;;
-    *)
+  print_rect_title "卸载 TG Bot" 48
+  echo -e "  ${C}1.${NC} ${UI_TXT}仅停用（保留配置与用户绑定）${NC}"
+  echo -e "  ${R}2.${NC} ${UI_TXT}彻底卸载（清空全部 TG 配置）${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  local mode
+  read -r -p "  请选择操作（回车返回）: " mode
+  case "${mode:-}" in
+    1)
+      ask_confirm_yn "  确认停用 TG Bot 并保留配置吗？[y/N]: " || return 0
+      remove_tg_agent_cron || true
+      tg_stop_center_service || true
+      rm -f "$TG_CENTER_APP" >/dev/null 2>&1 || true
+      rmdir "${TG_AGENT_LOCK_FILE}.d" >/dev/null 2>&1 || true
       tg_mark_disabled_keep_config || warn "TG Bot 配置状态保存失败。"
-      ok "TG Bot 已停止，配置已保留。"
+      ui_flash_ok "TG Bot 已停用，配置与绑定关系已保留。"
       ;;
+    2)
+      ask_confirm_yes "  输入 yes 确认彻底卸载并清空全部 TG 配置（回车取消）: " || return 0
+      remove_tg_agent_cron || true
+      tg_stop_center_service || true
+      rm -f "$TG_CENTER_APP" "$TG_CONFIG_FILE" "$TG_TASK_RECEIPTS_FILE" >/dev/null 2>&1 || true
+      rmdir "${TG_AGENT_LOCK_FILE}.d" >/dev/null 2>&1 || true
+      ui_flash_ok "TG Bot 已彻底卸载并清空全部配置。"
+      ;;
+    ""|0|q|Q) return 0 ;;
+    *) warn "无效输入：$mode"; sleep 1 ;;
   esac
-  pause
 }
 
 telegram_bot_manager_menu() {
   while true; do
     clear
-    print_rect_title "Telegram Bot 管理"
-    echo -e "  ${D}说明：单机查流量选「设置/启动 TG Bot」；想让用户自助查流量选「生成用户绑定链接」。${NC}"
+    print_rect_title "Telegram Bot" 54
+    echo -e "  ${D}说明：选一台 VPS 设为主控机，其余机器粘贴接入串即可集中管理。${NC}"
     echo ""
-    local cfg enabled role role_label vps_name center_url access_secret
+    local cfg enabled role role_label vps_name center_url access_secret join_uri
     cfg="$(tg_config_load)"
     enabled="$(tg_config_enabled_value "$cfg")"
-    role="$(echo "$cfg" | jq -r '.role // "未设置"')"
+    role="$(echo "$cfg" | jq -r '.role // ""')"
     vps_name="$(echo "$cfg" | jq -r '.vps_name // ""')"
     center_url="$(echo "$cfg" | jq -r '.center_url // ""')"
     access_secret="$(echo "$cfg" | jq -r '.access_secret // ""')"
     if [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
-      install_tg_agent_cron >/dev/null 2>&1 || true
+      tg_ensure_unified_sync_cron || true
     fi
     case "$role" in
-      center) role_label="主控节点" ;;
-      agent) role_label="普通节点" ;;
-      ""|"未设置") role_label="未设置" ;;
-      *) role_label="$role" ;;
-    esac
-    if [ "$enabled" != "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
-      role_label="${role_label}（已停止）"
-    fi
-    echo -e "  ${D}当前模式：${NC}${W}${role_label}${NC}"
-    [ -n "$vps_name" ] && echo -e "  ${D}本机名称：${NC}${vps_name}"
-    [ -n "$center_url" ] && echo -e "  ${D}主控地址：${NC}${center_url}"
-    if [ "$role" = "center" ] && [ -n "$access_secret" ]; then
-      echo -e "  ${D}接入密钥：${NC}${C}${access_secret}${NC}"
-    fi
-    ui_hr
-    echo -e "  ${C}1.${NC} 设置 / 启动 TG Bot"
-    echo -e "  ${C}2.${NC} 生成用户绑定链接"
-    echo -e "  ${C}3.${NC} 发送通知测试"
-    if [ "$enabled" = "true" ] && [ "$role" = "center" ]; then
-      echo -e "  ${C}4.${NC} 重启 / 刷新 TG Bot"
-      echo -e "  ${R}5.${NC} 停止 / 卸载 TG Bot"
-    else
-      echo -e "  ${R}4.${NC} 停止 / 卸载 TG Bot"
-    fi
-    echo -e "  ${D}0. 返回主菜单${NC}"
-    ui_hr
-    local act
-    read -r -p "请选择操作（回车返回）: " act
-    case "${act:-}" in
-      1) tg_setup_menu ;;
-      2) tg_generate_bind_link_menu ;;
-      3) tg_notify_test ;;
-      4)
-        if [ "$enabled" = "true" ] && [ "$role" = "center" ]; then
-          tg_reload_center_service_menu
+      center)
+        if [ "$enabled" = "true" ]; then
+          role_label="${G}● 主控机（运行中）${NC}"
         else
-          tg_disable_menu
+          role_label="${Y}○ 主控机（已停用）${NC}"
         fi
         ;;
+      agent)
+        if [ "$enabled" = "true" ]; then
+          role_label="${G}● 被控机（运行中）${NC}"
+        else
+          role_label="${Y}○ 被控机（已停用）${NC}"
+        fi
+        ;;
+      *)
+        role_label="${D}○ 未启用${NC}"
+        ;;
+    esac
+
+    join_uri=""
+    if [ "$role" = "center" ] && [ -n "$center_url" ] && [ -n "$access_secret" ]; then
+      join_uri="$(tg_build_join_uri "$center_url" "$access_secret" 2>/dev/null || true)"
+    fi
+
+    local _tg_sum _tg_line _tg_w _tg_max=54
+    _tg_sum="$(ui_kv_line "当前角色" "$role_label")"
+    [ -n "$vps_name" ] && _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "本机名称" "${W}${vps_name}${NC}")"
+    if [ "$role" = "agent" ] && [ -n "$center_url" ]; then
+      _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "主控地址" "${UI_TXT}${center_url}${NC}")"
+    fi
+    if [ -n "$join_uri" ]; then
+      _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "接入串" "${C}${join_uri}${NC}")"
+    fi
+    while IFS= read -r _tg_line; do
+      _tg_w="$(text_display_width "$_tg_line")"
+      _tg_w=$((_tg_w - 2))
+      [ "$_tg_w" -gt "$_tg_max" ] && _tg_max="$_tg_w"
+    done <<< "$_tg_sum"
+    ui_thin_hr "$_tg_max"
+    printf '%s\n' "$_tg_sum"
+    ui_thin_hr "$_tg_max"
+    echo ""
+
+    local opt1_label="设为主控机" opt2_label="接入主控机"
+    if [ "$role" = "center" ]; then
+      if [ "$enabled" = "true" ]; then
+        opt1_label="修改 / 刷新主控机"
+      else
+        opt1_label="启动 / 修改主控机"
+      fi
+    elif [ "$role" = "agent" ]; then
+      if [ "$enabled" = "true" ]; then
+        opt2_label="修改被控机配置"
+      else
+        opt2_label="启动 / 修改被控机"
+      fi
+    fi
+
+    echo -e "  ${C}1.${NC} ${UI_TXT}${opt1_label}${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}${opt2_label}${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}绑定用户查流量${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}发送测试消息${NC}"
+    if [ "$role" = "center" ] || [ "$role" = "agent" ]; then
+      echo -e "  ${R}5.${NC} ${UI_TXT}卸载 TG Bot${NC}"
+    fi
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
+    local act
+    read -r -p "  请选择操作（回车返回）: " act
+    case "${act:-}" in
+      1)
+        if [ "$role" = "center" ] && [ "$enabled" != "true" ]; then
+          if ask_confirm_default_yes "  检测到已保留主控机配置，是否直接重新启动？[Y/n]: "; then
+            tg_start_existing_config && pause
+            continue
+          fi
+        fi
+        tg_setup_center
+        ;;
+      2)
+        if [ "$role" = "agent" ] && [ "$enabled" != "true" ]; then
+          if ask_confirm_default_yes "  检测到已保留被控机配置，是否直接重新启动？[Y/n]: "; then
+            tg_start_existing_config && pause
+            continue
+          fi
+        fi
+        tg_setup_agent
+        ;;
+      3) tg_generate_bind_link_menu ;;
+      4) tg_notify_test ;;
       5)
-        if [ "$enabled" = "true" ] && [ "$role" = "center" ]; then
+        if [ "$role" = "center" ] || [ "$role" = "agent" ]; then
           tg_disable_menu
         else
           warn "无效输入：$act"; sleep 1

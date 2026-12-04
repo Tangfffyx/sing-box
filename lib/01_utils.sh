@@ -90,7 +90,7 @@ download_file() {
   fi
 
   local total tmp_err curl_pid rc size prev_size=0 speed=0 tick=0
-  printf '\r%b⠋%b %s（连接中...）\033[K' "$C" "$NC" "$label" >&2
+  printf '\r  %b⠋%b %s（连接中...）\033[K' "$C" "$NC" "$label" >&2
   total="$(download_file_total_bytes "$url" "$connect_timeout")"
   tmp_err="$(mktemp /tmp/sb-download-err.XXXXXX)" || return 1
   rm -f "$output" >/dev/null 2>&1 || true
@@ -119,9 +119,9 @@ download_file() {
   clear_download_progress
   if [ "$rc" -eq 0 ]; then
     size="$(file_size_bytes "$output")"
-    printf '%b✓%b %s完成 %b(%s)%b\n' "$G" "$NC" "$label" "$D" "$(format_download_bytes "$size")" "$NC" >&2
+    printf '  %b✓%b %s 完成 %b(%s)%b\n' "$G" "$NC" "$label" "$D" "$(format_download_bytes "$size")" "$NC" >&2
   else
-    printf '%b✗%b %s失败（网络中断、超时或传输过慢，请稍后重试）\n' "$R" "$NC" "$label" >&2
+    printf '  %b✗%b %s 失败（网络中断、超时或传输过慢，请稍后重试）\n' "$R" "$NC" "$label" >&2
     if [ -s "$tmp_err" ]; then
       sed 's/^/  /' "$tmp_err" >&2
     fi
@@ -179,14 +179,14 @@ print_download_progress() {
     empty=$((width - filled))
     for ((i=0; i<filled; i++)); do bar+="█"; done
     for ((i=0; i<empty; i++)); do bar+="░"; done
-    printf '\r%b%s%b [%b%s%b] %3d%%  %s / %s%s%s\033[K' \
+    printf '\r  %b%s%b [%b%s%b] %3d%%  %s / %s%s%s\033[K' \
       "$C" "$label" "$NC" "$G" "$bar" "$NC" "$percent" \
       "$(format_download_bytes "$size")" "$(format_download_bytes "$total")" "$speed_txt" "$eta_txt" >&2
   else
     local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
     local elapsed_txt=""
     [ "${tick:-0}" -gt 0 ] && elapsed_txt="  已用 ${tick}s"
-    printf '\r%b%s%b %s  %s%s%s\033[K' \
+    printf '\r  %b%s%b %s  %s%s%s\033[K' \
       "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$(format_download_bytes "$size")" "$speed_txt" "$elapsed_txt" >&2
   fi
 }

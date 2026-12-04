@@ -69,6 +69,56 @@ class TestTgCenterBot(unittest.TestCase):
         with open(self.cfg_path, "r", encoding="utf-8") as f:
             self.assertEqual(json.load(f), payload)
 
+    def test_parse_expire_input_padding(self):
+        self.assertEqual(self.bot.parse_expire_input("0"), "0")
+        self.assertEqual(self.bot.parse_expire_input("2026-12-5"), "2026-12-05")
+        self.assertEqual(self.bot.parse_expire_input("2026/6/5"), "2026-06-05")
+        self.assertIsNone(self.bot.parse_expire_input("2026-02-30"))
+
+    def test_admin_alerts_and_per_vps_offline_mute(self):
+        sent = []
+        orig_send = self.bot.send_message
+        self.bot.send_message = lambda cid, text, keyboard=None: (sent.append((cid, text)), {"ok": True})[1]
+        try:
+            cfg = {
+                "admin_chat_ids": ["1001"],
+                "reports": {
+                    "v1": {"vps_id": "v1", "vps_name": "主力香港", "received_at": 1000},
+                    "v2": {"vps_id": "v2", "vps_name": "抢占日本", "received_at": 1000},
+                },
+                "vps_settings": {"v2": {"offline_notify": False}},
+                "notify_state": {},
+            }
+            self.bot.save_config(cfg)
+            # 超过 15 分钟失联：v1 报警，v2 已单机静音不报
+            count = self.bot.check_offline_nodes_once(now=3000)
+            self.assertEqual(count, 1)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("主力香港", sent[0][1])
+            # 重复巡检不刷屏
+            self.assertEqual(self.bot.check_offline_nodes_once(now=3100), 0)
+            # v1 恢复上报：触发恢复通知 + 用户超流量停用提醒
+            cfg_now = self.bot.load_config()
+            report_v1 = {
+                "vps_id": "v1",
+                "vps_name": "主力香港",
+                "users": [
+                    {"username": "hann", "enabled": False, "disabled_reason": "quota_exceeded", "quota_gb": 10, "used_up_bytes": 11 * 1024**3, "used_down_bytes": 0, "manual_added_bytes": 0, "last_reset_period": "2026-12", "expire_at": "0"}
+                ],
+            }
+            self.bot.evaluate_reminders(cfg_now, report_v1)
+            self.assertTrue(any("恢复在线" in t and "主力香港" in t for _, t in sent))
+            self.assertTrue(any("超流量停用" in t and "hann" in t for _, t in sent))
+        finally:
+            self.bot.send_message = orig_send
+
+    def test_vps_event_wakeup(self):
+        ev = self.bot.get_vps_event("v-wake")
+        ev.clear()
+        self.assertFalse(ev.is_set())
+        self.bot.notify_vps_task("v-wake")
+        self.assertTrue(ev.is_set())
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestTgCenterBot)
