@@ -73,25 +73,23 @@ build_v2rayn_anytls_link() {
   # password 不做 url_encode：AnyTLS 客户端（mihomo/QX）实际未对 userinfo 做
   # URL 解码，编码后的 %2B/%3D 会被当成字面字符导致密码不匹配。
   # base64 字符集（A-Za-z0-9+/=）在 URL userinfo 中无歧义，可直接使用。
-  printf 'anytls://%s@%s:%s?sni=%s&fp=chrome&alpn=%s&allowInsecure=1#%s' \
+  printf 'anytls://%s@%s:%s?sni=%s&fp=chrome&insecure=1#%s' \
     "$password" "$server" "$port" \
     "$(url_encode "$sni")" \
-    "$(url_encode "h2,http/1.1")" \
     "$(url_encode "$name")"
 }
 
 build_v2rayn_trojan_link() {
   local server="$1" port="$2" password="$3" sni="$4" name="$5"
-  printf 'trojan://%s@%s:%s?security=tls&sni=%s&alpn=%s&allowInsecure=1#%s' \
+  printf 'trojan://%s@%s:%s?security=tls&sni=%s&allowInsecure=1#%s' \
     "$(url_encode "$password")" "$server" "$port" \
     "$(url_encode "$sni")" \
-    "$(url_encode "h2,http/1.1")" \
     "$(url_encode "$name")"
 }
 
 build_v2rayn_tuic_link() {
   local server="$1" port="$2" uuid="$3" password="$4" sni="$5" name="$6"
-  printf 'tuic://%s:%s@%s:%s?sni=%s&alpn=%s&allow_insecure=1&congestion_control=bbr#%s' \
+  printf 'tuic://%s:%s@%s:%s?sni=%s&alpn=%s&allow_insecure=1&congestion_control=bbr&udp_relay_mode=native#%s' \
     "$uuid" "$(url_encode "$password")" "$server" "$port" \
     "$(url_encode "$sni")" \
     "$(url_encode "h3")" \
@@ -99,13 +97,15 @@ build_v2rayn_tuic_link() {
 }
 
 build_v2rayn_hysteria2_link() {
-  local server="$1" port="$2" password="$3" sni="$4" obfs_type="$5" obfs_pass="$6" name="$7"
+  local server="$1" port="$2" password="$3" sni="$4" obfs_type="$5" obfs_pass="$6" name="$7" hop_range="${8:-}"
   local query="sni=$(url_encode "$sni")&insecure=1"
   if [ -n "$obfs_type" ]; then
     query="${query}&obfs=$(url_encode "$obfs_type")&obfs-password=$(url_encode "$obfs_pass")"
   fi
-  # 按 Hysteria2 官方 URI 规范对认证密码做 URL 编码（新密码为纯字母数字不受影响，兼容含 / 的存量密码）。
-  # port 可能是单个端口（443）或跳跃范围（42310-45545），由调用方决定。
+  if [ -n "$hop_range" ]; then
+    query="${query}&mport=$(url_encode "$hop_range")"
+  fi
+  # 按 Hysteria2 官方 URI 规范：主端口保持监听端口，跳跃范围通过 mport 参数传递。
   printf 'hysteria2://%s@%s:%s/?%s#%s' \
     "$(url_encode "$password")" "$server" "$port" "$query" "$(url_encode "$name")"
 }
@@ -193,53 +193,49 @@ _export_build_node_lines() {
         return 0
       fi
       _EXP_LINK="$(build_v2rayn_vless_reality_link "$host_fmt" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$out_name")"
-      _EXP_CLASH="- {name: ${out_name}, type: vless, server: $ip, port: $port, uuid: $uuid, network: tcp, udp: true, tls: true, flow: ${flow}, servername: $sni, reality-opts: {public-key: $reality_public_key, short-id: '$sid'}, client-fingerprint: chrome}"
-      _EXP_QX="vless=$ip:$port, method=none, password=$uuid, obfs=over-tls, obfs-host=$sni, reality-base64-pubkey=$reality_public_key, reality-hex-shortid=$sid, vless-flow=${flow}, udp-relay=true, tag=${out_name}"
+      _EXP_CLASH="- {name: \"${out_name}\", type: vless, server: \"${ip}\", port: ${port}, uuid: \"${uuid}\", network: tcp, udp: true, tls: true, flow: ${flow}, servername: \"${sni}\", reality-opts: {public-key: \"${reality_public_key}\", short-id: \"${sid}\"}, client-fingerprint: chrome}"
+      _EXP_QX="vless=${host_fmt}:${port}, method=none, password=${uuid}, obfs=over-tls, obfs-host=${sni}, reality-base64-pubkey=${reality_public_key}, reality-hex-shortid=${sid}, vless-flow=${flow}, udp-relay=true, tag=${out_name}"
       ;;
     anytls)
       [ -z "$pass" ] && return 1
       _EXP_LINK="$(build_v2rayn_anytls_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
-      _EXP_CLASH="- {name: ${out_name}, type: anytls, server: $ip, port: $port, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
-      _EXP_QX="anytls=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, udp-relay=true, tag=${out_name}"
+      _EXP_CLASH="- {name: \"${out_name}\", type: anytls, server: \"${ip}\", port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", skip-cert-verify: true}"
+      _EXP_QX="anytls=${host_fmt}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, udp-relay=true, tag=${out_name}"
       ;;
     shadowsocks)
       [ -z "$pass" ] && return 1
       if [ -n "$server_p" ]; then pw_out="${server_p}:${pass}"; else pw_out="$pass"; fi
       _EXP_LINK="$(build_v2rayn_ss_link "$host_fmt" "$port" "$method" "$pw_out" "$out_name")"
-      _EXP_CLASH="- {name: \"${out_name}\", type: ss, server: $ip, port: ${port}, cipher: ${method}, password: \"${pw_out}\", udp: true}"
-      _EXP_QX="shadowsocks=$ip:${port}, method=${method}, password=${pw_out}, udp-relay=true, tag=${out_name}"
+      _EXP_CLASH="- {name: \"${out_name}\", type: ss, server: \"${ip}\", port: ${port}, cipher: ${method}, password: \"${pw_out}\", udp: true}"
+      _EXP_QX="shadowsocks=${host_fmt}:${port}, method=${method}, password=${pw_out}, udp-relay=true, tag=${out_name}"
       ;;
     trojan)
       [ -z "$pass" ] && return 1
       _EXP_LINK="$(build_v2rayn_trojan_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
-      _EXP_CLASH="- {name: \"${out_name}\", type: trojan, server: $ip, port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
-      _EXP_QX="trojan=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, fast-open=false, udp-relay=true, tag=${out_name}"
+      _EXP_CLASH="- {name: \"${out_name}\", type: trojan, server: \"${ip}\", port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", skip-cert-verify: true}"
+      _EXP_QX="trojan=${host_fmt}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, fast-open=false, udp-relay=true, tag=${out_name}"
       ;;
     vmess-ws)
       [ -z "$uuid" ] && return 1
-      _EXP_LINK="$(build_v2rayn_vmess_ws_link "$ip" "$uuid" "$vm_domain" "${path}?ed=2048" "$out_name")"
-      _EXP_CLASH="- {name: ${out_name}, type: vmess, server: $ip, port: 443, uuid: ${uuid}, alterId: 0, cipher: auto, udp: true, tls: true, network: ws, servername: ${vm_domain}, ws-opts: {path: \"${path}\", headers: {Host: ${vm_domain}}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
-      _EXP_QX="vmess=$ip:443, method=chacha20-poly1305, password=${uuid}, obfs=wss, obfs-host=${vm_domain}, obfs-uri=${path}?ed=2048, fast-open=false, udp-relay=true, tag=${out_name}"
+      _EXP_LINK="$(build_v2rayn_vmess_ws_link "$ip" "$uuid" "$vm_domain" "${path}" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: vmess, server: \"${ip}\", port: 443, uuid: \"${uuid}\", alterId: 0, cipher: auto, udp: true, tls: true, network: ws, servername: \"${vm_domain}\", ws-opts: {path: \"${path}\", headers: {Host: \"${vm_domain}\"}}}"
+      _EXP_QX="vmess=${host_fmt}:443, method=chacha20-poly1305, password=${uuid}, obfs=wss, obfs-host=${vm_domain}, obfs-uri=${path}, fast-open=false, udp-relay=true, tag=${out_name}"
       ;;
     vless-ws)
       [ -z "$uuid" ] && return 1
-      _EXP_LINK="$(build_v2rayn_vless_ws_link "$ip" "$uuid" "$ws_domain" "${path}?ed=2048" "$out_name")"
-      _EXP_CLASH="- {name: ${out_name}, type: vless, server: $ip, port: 443, uuid: ${uuid}, udp: true, tls: true, network: ws, servername: ${ws_domain}, ws-opts: {path: \"${path}\", headers: {Host: ${ws_domain}}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
-      _EXP_QX="vless=$ip:443,method=none,password=${uuid},obfs=wss,obfs-host=${ws_domain},obfs-uri=${path}?ed=2048,fast-open=false,udp-relay=true,tag=${out_name}"
+      _EXP_LINK="$(build_v2rayn_vless_ws_link "$host_fmt" "$uuid" "$ws_domain" "${path}" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: vless, server: \"${ip}\", port: 443, uuid: \"${uuid}\", udp: true, tls: true, network: ws, servername: \"${ws_domain}\", ws-opts: {path: \"${path}\", headers: {Host: \"${ws_domain}\"}}}"
+      _EXP_QX="vless=${host_fmt}:443, method=none, password=${uuid}, obfs=wss, obfs-host=${ws_domain}, obfs-uri=${path}, fast-open=false, udp-relay=true, tag=${out_name}"
       ;;
     hysteria2)
       [ -z "$pass" ] && return 1
       hop_range="$(hy2_export_hop_range "$tag" "$meta_json")"
-      if [ -n "$hop_range" ]; then
-        _EXP_LINK="$(build_v2rayn_hysteria2_link "$host_fmt" "$hop_range" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
-      else
-        _EXP_LINK="$(build_v2rayn_hysteria2_link "$host_fmt" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
-      fi
-      _EXP_CLASH="- {name: ${out_name}, type: hysteria2, server: $ip, port: $port, password: $pass, sni: $sni, skip-cert-verify: true"
-      [ -n "$obfs_type" ] && _EXP_CLASH="${_EXP_CLASH}, obfs: ${obfs_type}, obfs-password: ${obfs_pass}"
+      _EXP_LINK="$(build_v2rayn_hysteria2_link "$host_fmt" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name" "$hop_range")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: hysteria2, server: \"${ip}\", port: ${port}, password: \"${pass}\", sni: \"${sni}\", skip-cert-verify: true"
+      [ -n "$obfs_type" ] && _EXP_CLASH="${_EXP_CLASH}, obfs: ${obfs_type}, obfs-password: \"${obfs_pass}\""
       [ -n "$hop_range" ] && _EXP_CLASH="${_EXP_CLASH}, ports: \"${hop_range}\", hop-interval: 30"
       _EXP_CLASH="${_EXP_CLASH}}"
-      _EXP_QX="hysteria2=${ip}:${port}, password=${pass}, tls-host=${sni}, tls-verification=false, udp-relay=true"
+      _EXP_QX="hysteria2=${host_fmt}:${port}, password=${pass}, tls-host=${sni}, tls-verification=false, udp-relay=true"
       [ -n "$hop_range" ] && _EXP_QX="${_EXP_QX}, port-hopping=${hop_range}, port-hopping-interval=30"
       [ "$obfs_type" = "gecko" ] && _EXP_QX="${_EXP_QX}, gecko-password=${obfs_pass}"
       [ "$obfs_type" = "salamander" ] && _EXP_QX="${_EXP_QX}, salamander-password=${obfs_pass}"
@@ -249,7 +245,7 @@ _export_build_node_lines() {
       [ -z "$uuid" ] && return 1
       [ -z "$pass" ] && return 1
       _EXP_LINK="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$out_name")"
-      _EXP_CLASH="- {name: ${out_name}, type: tuic, server: $ip, port: $port, uuid: $uuid, password: $pass, alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: $sni}"
+      _EXP_CLASH="- {name: \"${out_name}\", type: tuic, server: \"${ip}\", port: ${port}, uuid: \"${uuid}\", password: \"${pass}\", alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: \"${sni}\"}"
       ;;
     socks)
       [ -z "$out_name" ] && return 1
@@ -425,7 +421,11 @@ export_configs() {
   # 缺少公网 IP 时绝不输出字面量 IP 假链接和废二维码
   if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
     clear
-    print_rect_title "导出配置" 50
+    if [ "$locked_user" -eq 1 ] && [ -n "$filter_user" ]; then
+      print_rect_title "导出配置 · ${filter_user}" 50
+    else
+      print_rect_title "导出配置" 50
+    fi
     err "未能获取本机公网 IP，暂未生成链接和二维码。"
     warn "请检查服务器网络连接后重试。"
     pause
@@ -459,7 +459,11 @@ export_configs() {
     rm -f "$user_dir"/*.tmp 2>/dev/null || true
 
     clear
-    print_rect_title "导出配置" 50
+    if [ "$locked_user" -eq 1 ] && [ -n "$filter_user" ]; then
+      print_rect_title "导出配置 · ${filter_user}" 50
+    else
+      print_rect_title "导出配置" 50
+    fi
 
     # 若指定导出某个已停用用户，显式提醒避免误以为当前可直接连
     if [ -n "$filter_user" ] && [ -n "$db_json" ]; then

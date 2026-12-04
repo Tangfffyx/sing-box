@@ -545,7 +545,7 @@ route_rebuild(){
 
   preserved_rules_json="$(
     echo "$normalized" | jq -c '
-      [ .route.rules[]? | select(.auth_user? == null and .inbound? == null and . != {action:"reject"}) ]
+      [ .route.rules[]? | select(.auth_user? == null and .inbound? == null and . != {action:"reject"} and . != {action:"sniff"}) ]
     '
   )" || return 1
 
@@ -557,7 +557,8 @@ route_rebuild(){
     --argjson warp_tags "$warp_available_tags_json" \
     --arg warp_mode "$warp_mode" '
     .route.rules = (
-      ($kept // [])
+      [{action:"sniff"}]
+      + ($kept // [])
       + (($relay // []) | group_by(.o) | map({auth_user:(map(.u) | unique | sort), outbound:.[0].o}))
       + (if ($core_auth | length) > 0 then (($relay_rule_groups // []) | map(select((.tags // []) | length > 0) | {auth_user:($core_auth | unique | sort),rule_set:(.tags | unique | sort),outbound:.o})) else [] end)
       + (if (($core_auth | length) > 0 and $warp_mode == "rules" and ($warp_tags | length) > 0) then [{auth_user:($core_auth | unique | sort),rule_set:$warp_tags,outbound:"warp"}] else [] end)

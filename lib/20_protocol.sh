@@ -340,8 +340,7 @@ build_anytls_inbound() {
         "enabled":true,
         "server_name":$sni,
         "certificate_path":$crt,
-        "key_path":$key,
-        "alpn":["h2","http/1.1"]
+        "key_path":$key
       }
     }
   '
@@ -384,7 +383,6 @@ build_trojan_inbound() {
       "tls":{
         "enabled":true,
         "server_name":$sni,
-        "alpn":["h2","http/1.1"],
         "certificate_path":$crt,
         "key_path":$key
       }
@@ -404,7 +402,7 @@ build_vmess_ws_inbound() {
       "listen":$listen,
       "listen_port":$port,
       "users":[{"name":$tag,"uuid":$uuid,"alterId":0}],
-      "transport":{"type":"ws","path":$path,"max_early_data":2048,"early_data_header_name":"Sec-WebSocket-Protocol"}
+      "transport":{"type":"ws","path":$path}
     }
   '
 }
@@ -421,7 +419,7 @@ build_vless_ws_inbound() {
       "listen":$listen,
       "listen_port":$port,
       "users":[{"name":$tag,"uuid":$uuid}],
-      "transport":{"type":"ws","path":$path,"max_early_data":2048,"early_data_header_name":"Sec-WebSocket-Protocol"}
+      "transport":{"type":"ws","path":$path}
     }
   '
 }

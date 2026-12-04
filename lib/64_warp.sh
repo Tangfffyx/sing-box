@@ -491,7 +491,8 @@ warp_config_project_json() {
                       address: ($acc.endpoint_host // "engage.cloudflareclient.com"),
                       port: ($acc.endpoint_port // 2408),
                       public_key: $acc.peer_public_key,
-                      allowed_ips: ["0.0.0.0/0", "::/0"]
+                      allowed_ips: ["0.0.0.0/0", "::/0"],
+                      persistent_keepalive_interval: 25
                     }
                     + (if (($acc.reserved // []) | length) == 3 then {reserved: $acc.reserved} else {} end)
                   )
@@ -740,6 +741,7 @@ warp_print_header() {
 warp_print_status() {
   local w_mode
   w_mode="$(warp_mode_now)"
+  ui_thin_hr 54
   if [ "$w_mode" = "all" ]; then
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
@@ -760,7 +762,8 @@ warp_print_status() {
     ui_kv_line "当前状态" "${D}○ 未开启（选择下方任意项将自动配置）${NC}"
   fi
   echo ""
-  split_rule_overview_lines
+  split_rule_overview_lines | sed 's/^/  /'
+  ui_thin_hr 54
   echo ""
 }
 

@@ -15,10 +15,20 @@ link=$(printf '%s\n' "$result"|sed -n 's/.*ss:\/\/\([^@]*\)@.*/\1/p')
 ! printf '%s\n' "$result" | grep -q 'Surge:'
 echo 'PASS SS2022 equal server/user keys export both password components (no Surge)'
 
-# Hysteria2 自签链接包含 insecure=1，且保留字符按规范编码
-hy2_link="$(build_v2rayn_hysteria2_link "127.0.0.1" "443" "ab/cd+ef" "www.bing.com" "gecko" "obfs123" "hy2-443")"
+# Hysteria2 自签链接包含 insecure=1、端口跳跃走 mport，且保留字符按规范编码
+hy2_link="$(build_v2rayn_hysteria2_link "127.0.0.1" "443" "ab/cd+ef" "www.bing.com" "gecko" "obfs123" "hy2-443" "42310-45545")"
 printf '%s\n' "$hy2_link" | grep -q 'insecure=1'
 printf '%s\n' "$hy2_link" | grep -q 'hysteria2://ab%2Fcd%2Bef@127.0.0.1:443/'
+printf '%s\n' "$hy2_link" | grep -q 'mport=42310-45545'
+
+# AnyTLS / Trojan / TUIC 通用链接规范检查
+anytls_link="$(build_v2rayn_anytls_link "127.0.0.1" "443" "pass123" "www.bing.com" "anytls-443")"
+printf '%s\n' "$anytls_link" | grep -q 'insecure=1'
+! printf '%s\n' "$anytls_link" | grep -q 'alpn='
+trojan_link="$(build_v2rayn_trojan_link "127.0.0.1" "443" "pass123" "www.bing.com" "trojan-443")"
+! printf '%s\n' "$trojan_link" | grep -q 'alpn='
+tuic_link="$(build_v2rayn_tuic_link "127.0.0.1" "443" "11111111-1111-1111-1111-111111111111" "pass123" "www.bing.com" "tuic-443")"
+printf '%s\n' "$tuic_link" | grep -q 'udp_relay_mode=native'
 
 # SOCKS5 对接串对含 / 的存量密码进行 URL 编码，且解码还原一致
 socks_uri="$(build_socks_pairing_uri "127.0.0.1" "1080" "socks-1080" "p/w+1=2")"

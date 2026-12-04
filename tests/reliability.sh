@@ -31,8 +31,9 @@ test_routes() {
   local config result again
   config='{"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"domain_suffix":["a.example"],"outbound":"direct"},{"domain_suffix":["b.example"],"outbound":"direct"},{"ip_cidr":["192.0.2.0/24"],"action":"reject"},{"port":25,"action":"reject"}]}}'
   result="$(route_rebuild "$config" '{}')"
-  assert_json "$result" '.route.rules|length == 5'
-  assert_json "$result" '.route.rules[1].domain_suffix == ["b.example"]'
+  assert_json "$result" '.route.rules|length == 6'
+  assert_json "$result" '.route.rules[0] == {"action":"sniff"}'
+  assert_json "$result" '.route.rules[2].domain_suffix == ["b.example"]'
   again="$(route_rebuild "$result" '{}')"
   [ "$(echo "$again"|jq -Sc .)" = "$(echo "$result"|jq -Sc .)" ]
 }
@@ -263,7 +264,7 @@ test_v71_fixes() {
   rules='[{"tag":"relay-geosite-google","file":"geosite-google.srs","url":"https://example.com/geosite-google.srs"}]'
   acc='{"private_key":"priv==","peer_public_key":"pub==","address":["172.16.0.2/32","2606:4700::2/128"],"reserved":[1,2,3],"endpoint_host":"engage.cloudflareclient.com","endpoint_port":2408}'
   projected="$(warp_config_project_json "$base" "$rules" true 0 "$acc")"
-  assert_json "$projected" '.endpoints | length == 1 and .[0].type == "wireguard" and .[0].tag == "warp" and .[0].peers[0].reserved == [1,2,3]'
+  assert_json "$projected" '.endpoints | length == 1 and .[0].type == "wireguard" and .[0].tag == "warp" and .[0].peers[0].reserved == [1,2,3] and .[0].peers[0].persistent_keepalive_interval == 25'
   assert_json "$projected" '([.outbounds[] | select(.tag == "warp")] | length) == 0'
   rebuilt="$(route_rebuild "$projected" '{"warp":{"mode":"rules","rules":[{"file":"geosite-google.srs"}]}}')"
   assert_json "$rebuilt" '[.route.rules[] | select(.outbound == "warp")] | length == 1'

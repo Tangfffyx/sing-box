@@ -1239,8 +1239,10 @@ install_and_uninstall_menu() {
       core_action_label="更新 sing-box"
     fi
     print_rect_title "$page_title" 46
+    ui_thin_hr 46
     ui_kv_line "脚本版本" "${C}v${SCRIPT_VERSION}${NC}"
     singbox_status_summary
+    ui_thin_hr 46
     echo ""
     echo -e "  ${C}1.${NC} ${UI_TXT}${core_action_label}${NC}"
     echo -e "  ${C}2.${NC} ${UI_TXT}更新脚本${NC}"

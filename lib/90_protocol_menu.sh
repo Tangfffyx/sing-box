@@ -843,10 +843,8 @@ protocol_manager() {
     local _proto_tmp
     _proto_tmp="$(mktemp)"
     if protocol_status_summary "$json" >"$_proto_tmp" && [ -s "$_proto_tmp" ]; then
-      local c1 c2 c3
-      c1="$(pad_display_text "${D}协议${NC}" 18)"
-      c2="$(pad_display_text "${D}状态${NC}" 14)"
-      printf '  %b%b%b\n' "$c1" "$c2" "${D}端口${NC}"
+      local c1 c2 c3 row_line row_w tbl_w=44
+      local -a proto_rows=()
       while IFS=$'\t' read -r proto status ports; do
         if [ "$status" = "已安装" ]; then
           c1="$(pad_display_text "${W}${proto}${NC}" 18)"
@@ -857,8 +855,20 @@ protocol_manager() {
           c2="$(pad_display_text "${D}○ 未安装${NC}" 14)"
           c3="${D}—${NC}"
         fi
-        printf '  %b%b%b\n' "$c1" "$c2" "$c3"
+        row_line="$(printf '  %b%b%b' "$c1" "$c2" "$c3")"
+        proto_rows+=("$row_line")
+        row_w="$(text_display_width "$row_line")"
+        row_w=$((row_w - 2))
+        [ "$row_w" -gt "$tbl_w" ] && tbl_w="$row_w"
       done < "$_proto_tmp"
+      c1="$(pad_display_text "${D}协议${NC}" 18)"
+      c2="$(pad_display_text "${D}状态${NC}" 14)"
+      printf '  %b%b%b\n' "$c1" "$c2" "${D}端口${NC}"
+      ui_thin_hr "$tbl_w"
+      for row_line in "${proto_rows[@]}"; do
+        printf '%s\n' "$row_line"
+      done
+      ui_thin_hr "$tbl_w"
     else
       echo -e "  ${Y}这台机器还没有节点，输入 1 即可快速添加。${NC}"
     fi
@@ -1230,8 +1240,10 @@ system_tools_menu() {
   while true; do
     clear
     print_rect_title "系统工具" 46
+    ui_thin_hr 46
     singbox_status_summary
     cron_job_status_line "后台任务" "$PERIODIC_SYNC_CRON_MARK"
+    ui_thin_hr 46
     echo ""
     local toggle_label
     if singbox_service_active; then

@@ -989,6 +989,7 @@ manage_relay_nodes() {
     print_rect_title "中转管理" 54
     echo -e "  ${D}说明：先在落地机安装 SOCKS5 并复制对接串，再到这里粘贴即可对接。${NC}"
     echo ""
+    ui_thin_hr 54
     echo -e "  ${D}当前中转规则：${NC}"
     while IFS= read -r line; do
       echo "  $line"
@@ -997,6 +998,7 @@ manage_relay_nodes() {
     while IFS= read -r line; do
       echo "  $line"
     done < <(split_rule_overview_lines)
+    ui_thin_hr 54
     ui_section "全部流量转发至落地机"
     echo -e "    ${C}1.${NC} ${UI_TXT}本机作为中转机${NC}"
     ui_section "部分流量转发至落地机"

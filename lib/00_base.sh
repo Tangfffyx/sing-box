@@ -96,6 +96,13 @@ ui_hr() {
   printf '%b%s%b\n' "$D" "$line" "$NC"
 }
 
+# 摘要区统一细横线：2 格缩进 + 冷灰等宽细线（用于摘要带上下边界，宽度与内容/顶栏对齐）
+ui_thin_hr() {
+  local width="${1:-50}" line="" i
+  for ((i=0; i<width; i++)); do line+="─"; done
+  printf '  %b%s%b\n' "$D" "$line" "$NC"
+}
+
 ui_section() {
   printf '\n  %b%s%b\n' "$B" "$1" "$NC"
 }
