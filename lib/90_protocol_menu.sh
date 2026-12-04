@@ -713,15 +713,11 @@ protocol_install_menu() {
       hy2_hop_restore_sync || warn "开机自恢复服务同步失败：重启后跳跃规则可能丢失，请手动检查。"
     fi
 
-    # 装完即用：直接展示本次新增节点的配置（通用链接 + Clash + QX + 二维码）
-    local _fresh_json _fresh_meta _added_k
+    # 装完即用：展示本次新增节点的链接（默认不刷二维码，按 m 进入独立二维码页）
+    local _fresh_json _fresh_meta
     _fresh_json="$(config_load 2>/dev/null || echo "$updated_json")"
     _fresh_meta="$(meta_load 2>/dev/null || echo "$candidate_meta")"
-    for _added_k in "${added_node_keys[@]}"; do
-      export_single_node_after_install "$_fresh_json" "$_added_k" "$_fresh_meta" || true
-    done
-    echo ""
-    pause
+    export_nodes_after_install "$_fresh_json" "$_fresh_meta" "${added_node_keys[@]}" || true
     return 0
   fi
   pause
@@ -843,36 +839,33 @@ protocol_manager() {
     clear
     local json
     json="$(config_load)"
-    print_rect_title "协议管理"
+    print_rect_title "节点管理"
     local _proto_tmp
     _proto_tmp="$(mktemp)"
     if protocol_status_summary "$json" >"$_proto_tmp" && [ -s "$_proto_tmp" ]; then
-      local proto_width=15 proto_pad status_color port_text
-      echo -e "${C}当前状态${NC}"
-      echo -e "${B}--------------------------------------------------------${NC}"
+      local proto_width=15 proto_pad status_txt port_text
+      printf '  %b%-15s %-10s %s%b\n' "$D" "协议" "状态" "端口" "$NC"
       while IFS=$'\t' read -r proto status ports; do
-        proto_pad=$(printf "%-${proto_width}s" "$proto")
+        proto_pad="$(printf "%-${proto_width}s" "$proto")"
         if [ "$status" = "已安装" ]; then
-          status_color="$G"
+          status_txt="${G}● 已安装${NC}"
+          port_text="${C}${ports//|/, }${NC}"
         else
-          status_color="$Y"
+          status_txt="${D}○ 未安装${NC}"
+          port_text="${D}—${NC}"
         fi
-        if [ -n "$ports" ]; then
-          port_text="（端口${ports//|/|端口}）"
-          printf "  - %b%s%b  %b【%s】%b%b%s%b\n" "$W" "$proto_pad" "$NC" "$status_color" "$status" "$NC" "$C" "$port_text" "$NC"
-        else
-          printf "  - %b%s%b  %b【%s】%b\n" "$W" "$proto_pad" "$NC" "$status_color" "$status" "$NC"
-        fi
+        printf '  %b%s%b %b  %b\n' "$W" "$proto_pad" "$NC" "$status_txt" "$port_text"
       done < "$_proto_tmp"
     else
-      echo -e "  ${Y}这台机器还没有节点，输入 1 即可快速添加第一个。${NC}"
+      echo -e "  ${Y}这台机器还没有节点，输入 1 即可快速添加。${NC}"
     fi
     rm -f "$_proto_tmp" >/dev/null 2>&1 || true
-    echo -e "${B}--------------------------------------------------------${NC}"
-    echo -e "  ${C}1.${NC} 安装协议"
-    echo -e "  ${C}2.${NC} 卸载协议"
-    echo -e "  ${R}0.${NC} 返回主菜单"
-    read -r -p "请选择操作: " act
+    ui_hr
+    echo -e "  ${C}1.${NC} 安装节点"
+    echo -e "  ${R}2.${NC} 卸载节点"
+    echo -e "  ${D}0. 返回${NC}"
+    ui_hr
+    read -r -p "请选择操作（回车返回）: " act
     case "${act:-}" in
       1) protocol_install_menu "$json" || true ;;
       2) protocol_remove_menu "$json" || true ;;
@@ -918,7 +911,7 @@ clear_config_json() {
 
 view_realtime_log() {
   clear
-  print_rect_title "查看实时日志"
+  print_rect_title "系统工具 › 查看实时日志"
   if [ ! -f "$SCRIPT_LOG_FILE" ]; then
     warn "当前暂无日志文件：$SCRIPT_LOG_FILE"
     pause
@@ -945,7 +938,7 @@ view_realtime_log() {
 view_config_formatted() {
   init_manager_env || { pause; return 0; }
   clear
-  echo -e "${C}--- 查看格式化配置 ---${NC}"
+  print_rect_title "系统工具 › 当前配置文件"
   sing-box format -c "$CONFIG_FILE" || err "sing-box format 执行失败。"
   echo ""
   pause
@@ -1001,9 +994,9 @@ singbox_status_summary() {
   fi
 
   if [ "$_version" = "未安装" ]; then
-    printf '  %b运行状态：%b%b  %b(未安装内核)%b\n' "$D" "$NC" "$_status" "$Y" "$NC"
+    printf '  %b状态%b  %b  %b(未安装 sing-box)%b\n' "$D" "$NC" "$_status" "$Y" "$NC"
   else
-    printf '  %b运行状态：%b%b  %bv%s%b%b\n' "$D" "$NC" "$_status" "$C" "$_version" "$NC" "$_suffix"
+    printf '  %b状态%b  %b  %bv%s%b%b\n' "$D" "$NC" "$_status" "$C" "$_version" "$NC" "$_suffix"
   fi
 }
 
@@ -1011,7 +1004,7 @@ singbox_status_summary() {
 # 优化：合并多次 jq 调用为单次处理
 singbox_dashboard_summary() {
   singbox_status_summary
-  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0 w_cnt=0 tg_en="" tg_role=""
+  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0 w_mode="off" w_cnt=0 tg_en="" tg_role=""
 
   # 单次 jq 读取所有配置数据
   if [ -s "$CONFIG_FILE" ] && [ -s "$USER_DB_FILE" ] && has_cmd jq; then
@@ -1034,27 +1027,30 @@ singbox_dashboard_summary() {
     )
   fi
 
-  local user_txt="${user_cnt} 位用户"
-  [ "${disabled_cnt:-0}" -gt 0 ] && user_txt="${user_cnt} 位用户 (${disabled_cnt} 停用)"
-  printf '  %b节点概览：%b%b%s%b 个节点 · %b%s%b 条中转 · %b%s%b\n' \
-    "$D" "$NC" "$W" "${node_cnt:-0}" "$NC" "$W" "${relay_cnt:-0}" "$NC" "$W" "$user_txt" "$NC"
-
-  local warp_txt="${D}未开启${NC}" tg_txt="${D}未启用${NC}"
+  local warp_seg="" tg_seg=""
   if [ -s "$META_FILE" ] && has_cmd jq; then
-    w_cnt="$(jq -r 'if (.warp.mode // "off") == "rules" then ((.warp.rules // []) | length) else 0 end' "$META_FILE" 2>/dev/null || echo 0)"
-    [ "${w_cnt:-0}" -gt 0 ] && warp_txt="${G}已开启(${w_cnt}条)${NC}"
+    read -r w_mode w_cnt < <(
+      jq -r '[(.warp.mode // "off"), ((.warp.rules // []) | length | tostring)] | @tsv' "$META_FILE" 2>/dev/null || printf 'off\t0\n'
+    )
+    if [ "$w_mode" = "all" ]; then
+      warp_seg=" · ${G}WARP 全局${NC}"
+    elif [ "$w_mode" = "rules" ] && [ "${w_cnt:-0}" -gt 0 ]; then
+      warp_seg=" · ${G}WARP ${w_cnt}条${NC}"
+    fi
   fi
   if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
     read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
     if [ "$tg_en" = "true" ]; then
       case "$tg_role" in
-        center) tg_txt="${G}中心端${NC}" ;;
-        agent)  tg_txt="${G}节点端${NC}" ;;
-        *)      tg_txt="${G}已启用${NC}" ;;
+        center) tg_seg=" · ${G}TG 中心端${NC}" ;;
+        agent)  tg_seg=" · ${G}TG 节点端${NC}" ;;
+        *)      tg_seg=" · ${G}TG 已启用${NC}" ;;
       esac
     fi
   fi
-  printf '  %b扩展功能：%bWARP 分流 %b  ·  Telegram %b\n' "$D" "$NC" "$warp_txt" "$tg_txt"
+
+  printf '  %b概览%b  节点 %b%s%b · 中转 %b%s%b · 用户 %b%s%b%b%b\n' \
+    "$D" "$NC" "$W" "${node_cnt:-0}" "$NC" "$W" "${relay_cnt:-0}" "$NC" "$W" "${user_cnt:-0}" "$NC" "$warp_seg" "$tg_seg"
 }
 
 singbox_restart() {
@@ -1115,9 +1111,7 @@ singbox_stop() {
 # 精简只读诊断页（零网络请求、天然脱敏：不含链接/密码/UUID/IP/密钥/私钥）
 show_system_diagnostics() {
   clear
-  print_rect_title "运行诊断与反馈摘要"
-  echo -e "  ${D}说明：以下摘要已自动去除 IP、密码、UUID、节点链接和密钥，可直接复制反馈问题。${NC}"
-  ui_hr
+  print_rect_title "系统工具 › 运行诊断与反馈摘要"
 
   local core_ver="未安装" svc_state="已停止" cfg_state="未找到"
   local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0
@@ -1163,9 +1157,15 @@ show_system_diagnostics() {
     fi
   fi
   if [ -s "$META_FILE" ] && has_cmd jq; then
-    local w_cnt
-    w_cnt="$(jq -r 'if (.warp.mode // "off") == "rules" then ((.warp.rules // []) | length) else 0 end' "$META_FILE" 2>/dev/null || echo 0)"
-    [ "${w_cnt:-0}" -gt 0 ] && warp_state="已配置（${w_cnt} 条规则）"
+    local w_mode w_cnt
+    read -r w_mode w_cnt < <(
+      jq -r '[(.warp.mode // "off"), ((.warp.rules // []) | length | tostring)] | @tsv' "$META_FILE" 2>/dev/null || printf 'off\t0\n'
+    )
+    if [ "$w_mode" = "all" ]; then
+      warp_state="全部出口流量走 WARP"
+    elif [ "$w_mode" = "rules" ] && [ "${w_cnt:-0}" -gt 0 ]; then
+      warp_state="已配置（${w_cnt} 条规则）"
+    fi
   fi
   if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
     local tg_en tg_role
@@ -1177,7 +1177,7 @@ show_system_diagnostics() {
 
   echo "===== Sing-box 诊断摘要（已脱敏）====="
   echo "脚本版本: v${SCRIPT_VERSION}"
-  echo "内核版本: ${core_ver}"
+  echo "sing-box: ${core_ver}"
   echo "系统环境: $(uname -s)/$(uname -m) | init=${INIT_SYSTEM:-unknown} | pkg=${PKG_MANAGER:-unknown}"
   echo "服务状态: ${svc_state} | 配置检查: ${cfg_state}"
   echo "定时任务: 实时同步=${cron_sync} | 日常维护=${cron_daily}"
@@ -1209,8 +1209,8 @@ system_tools_menu() {
     echo -e "  ${C}3.${NC} 查看实时运行日志"
     echo -e "  ${C}4.${NC} 查看当前配置文件"
     echo -e "  ${C}5.${NC} 运行诊断与反馈摘要"
-    echo -e "  ${Y}6.${NC} 重置全部节点配置"
-    echo -e "  ${D}0. 返回主菜单${NC}"
+    echo -e "  ${R}6.${NC} 重置全部节点配置"
+    echo -e "  ${D}0. 返回${NC}"
     ui_hr
     local act
     read -r -p "请选择操作（回车返回）: " act

@@ -190,7 +190,7 @@ text_display_width() {
           # UTF-8 多字节字符：判断首字节字节数
           b2 = substr($0, i, 2)
           b3 = substr($0, i, 3)
-          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯") {
+          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯" || b3 == "▎" || b3 == "›" || b3 == "●" || b3 == "○" || b3 == "·") {
             w += 1
             i += 3
           } else if (c >= "\360") {
@@ -231,33 +231,8 @@ pad_display_text() {
 
 print_rect_title() {
   local title="$1"
-  # 终端宽度自适应：根据当前终端列数动态调整
-  local term_cols inner_width
-  if [ -t 1 ] && [ -t 2 ] && command -v tput >/dev/null 2>&1; then
-    term_cols="$(tput cols 2>/dev/null || echo 52)"
-    inner_width=$(( term_cols - 2 ))
-    # 限制在合理范围：最小 38，最大 58
-    [ "$inner_width" -lt 38 ] && inner_width=38
-    [ "$inner_width" -gt 58 ] && inner_width=58
-  else
-    inner_width=52
-  fi
-
-  local title_width pad left right line
-  title_width=$(text_display_width "$title")
-  pad=$(( inner_width - title_width ))
-  (( pad < 0 )) && pad=0
-
-  left=$(( pad / 2 ))
-  right=$(( pad - left ))
-
-  line=""
-  local i
-  for ((i=0; i<inner_width; i++)); do line+="─"; done
-
-  printf "%b╭%s╮%b\n" "$C" "$line" "$NC"
-  printf "%b│%b%*s%b%s%b%*s%b│%b\n" "$C" "$NC" "$left" "" "$W" "$title" "$NC" "$right" "" "$C" "$NC"
-  printf "%b╰%s╯%b\n" "$C" "$line" "$NC"
+  printf '%b▎%b %b%s%b\n' "$C" "$NC" "$W" "$title" "$NC"
+  ui_hr
 
   # 显示顶部状态条（如果有，展示一次后自动清空）
   if [ -n "${_UI_FLASH_MSG:-}" ]; then

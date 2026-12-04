@@ -199,7 +199,7 @@ text_display_width() {
           # UTF-8 多字节字符：判断首字节字节数
           b2 = substr($0, i, 2)
           b3 = substr($0, i, 3)
-          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯") {
+          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯" || b3 == "▎" || b3 == "›" || b3 == "●" || b3 == "○" || b3 == "·") {
             w += 1
             i += 3
           } else if (c >= "\360") {
@@ -240,33 +240,8 @@ pad_display_text() {
 
 print_rect_title() {
   local title="$1"
-  # 终端宽度自适应：根据当前终端列数动态调整
-  local term_cols inner_width
-  if [ -t 1 ] && [ -t 2 ] && command -v tput >/dev/null 2>&1; then
-    term_cols="$(tput cols 2>/dev/null || echo 52)"
-    inner_width=$(( term_cols - 2 ))
-    # 限制在合理范围：最小 38，最大 58
-    [ "$inner_width" -lt 38 ] && inner_width=38
-    [ "$inner_width" -gt 58 ] && inner_width=58
-  else
-    inner_width=52
-  fi
-
-  local title_width pad left right line
-  title_width=$(text_display_width "$title")
-  pad=$(( inner_width - title_width ))
-  (( pad < 0 )) && pad=0
-
-  left=$(( pad / 2 ))
-  right=$(( pad - left ))
-
-  line=""
-  local i
-  for ((i=0; i<inner_width; i++)); do line+="─"; done
-
-  printf "%b╭%s╮%b\n" "$C" "$line" "$NC"
-  printf "%b│%b%*s%b%s%b%*s%b│%b\n" "$C" "$NC" "$left" "" "$W" "$title" "$NC" "$right" "" "$C" "$NC"
-  printf "%b╰%s╯%b\n" "$C" "$line" "$NC"
+  printf '%b▎%b %b%s%b\n' "$C" "$NC" "$W" "$title" "$NC"
+  ui_hr
 
   # 显示顶部状态条（如果有，展示一次后自动清空）
   if [ -n "${_UI_FLASH_MSG:-}" ]; then
@@ -1625,7 +1600,7 @@ _config_apply_body() {
   if ! sing-box check -c "$tmp_file" >/dev/null 2>&1; then
     local _check_err
     _check_err="$(sing-box check -c "$tmp_file" 2>&1 | head -n 6)"
-    err "新配置未通过内核校验，已保留原配置，当前服务不受影响。"
+    err "新配置未通过 sing-box 校验，已保留原配置，当前服务不受影响。"
     warn "建议：检查刚输入的端口、域名或规则参数是否正确。"
     [ -n "$_check_err" ] && printf '%s\n' "$_check_err" | sed "s/^/  /" >&2
     rm -f "$tmp_file" >/dev/null 2>&1 || true
@@ -1728,7 +1703,7 @@ init_manager_env() {
   has_cmd sing-box || { err "未找到 sing-box，请先安装。"; return 1; }
   local core_version
   core_version="$(sing-box version | awk '/^sing-box version / {print $3; exit}')"
-  version_ge "$core_version" "1.14.0" || { err "此脚本需要 sing-box 1.14.0 或更新版本，请先在安装/更新菜单升级内核。"; return 1; }
+  version_ge "$core_version" "1.14.0" || { err "此脚本需要 sing-box 1.14.0 或更新版本，请先在「安装与卸载」中更新 sing-box。"; return 1; }
   [ "$INIT_SYSTEM" = "unknown" ] && { err "未识别的 init 系统（需要 systemd 或 OpenRC）。"; return 1; }
   config_ensure_exists || return 1
   ensure_manager_file_permissions
@@ -2739,15 +2714,17 @@ route_rebuild(){
   [ -n "$meta_json" ] || meta_json="$(meta_load)"
 
   if echo "$meta_json" | jq -e . >/dev/null 2>&1; then
-    warp_mode="$(echo "$meta_json" | jq -r 'if (.warp.mode // "off") == "rules" then "rules" else "off" end' 2>/dev/null || echo "off")"
-    warp_tags_json="$(echo "$meta_json" | jq -c '
-      [
-        .warp.rules[]?
-        | (.file // "") as $file
-        | select($file != "")
-        | "relay-" + (($file | sub("\\.srs$"; "")) | gsub("[^A-Za-z0-9_-]"; "-"))
-      ] | unique
-    ' 2>/dev/null || echo '[]')"
+    warp_mode="$(echo "$meta_json" | jq -r 'if (.warp.mode // "off") == "all" then "all" elif (.warp.mode // "off") == "rules" then "rules" else "off" end' 2>/dev/null || echo "off")"
+    if [ "$warp_mode" = "rules" ]; then
+      warp_tags_json="$(echo "$meta_json" | jq -c '
+        [
+          .warp.rules[]?
+          | (.file // "") as $file
+          | select($file != "")
+          | "relay-" + (($file | sub("\\.srs$"; "")) | gsub("[^A-Za-z0-9_-]"; "-"))
+        ] | unique
+      ' 2>/dev/null || echo '[]')"
+    fi
   fi
   if ! echo "$normalized" | jq -e '((.outbounds // []) + (.endpoints // []))[]? | select((.tag // "") == "warp")' >/dev/null 2>&1; then
     warp_mode="off"
@@ -2830,13 +2807,14 @@ route_rebuild(){
     --argjson relay "$relay_pairs_json" \
     --argjson kept "$preserved_rules_json" \
     --argjson relay_rule_groups "$relay_available_groups_json" \
-    --argjson warp_tags "$warp_available_tags_json" '
+    --argjson warp_tags "$warp_available_tags_json" \
+    --arg warp_mode "$warp_mode" '
     .route.rules = (
       ($kept // [])
       + (($relay // []) | group_by(.o) | map({auth_user:(map(.u) | unique | sort), outbound:.[0].o}))
       + (if ($core_auth | length) > 0 then (($relay_rule_groups // []) | map(select((.tags // []) | length > 0) | {auth_user:($core_auth | unique | sort),rule_set:(.tags | unique | sort),outbound:.o})) else [] end)
-      + (if (($core_auth | length) > 0 and ($warp_tags | length) > 0) then [{auth_user:($core_auth | unique | sort),rule_set:$warp_tags,outbound:"warp"}] else [] end)
-      + (if ($core_auth | length) > 0 then [{auth_user:($core_auth | unique | sort),outbound:"direct"}] else [] end)
+      + (if (($core_auth | length) > 0 and $warp_mode == "rules" and ($warp_tags | length) > 0) then [{auth_user:($core_auth | unique | sort),rule_set:$warp_tags,outbound:"warp"}] else [] end)
+      + (if ($core_auth | length) > 0 then [{auth_user:($core_auth | unique | sort),outbound:(if $warp_mode == "all" then "warp" else "direct" end)}] else [] end)
     )
     # 保留规则的完整条件和顺序；生成的用户列表已在上面 unique。
     # 不可用 outbound/auth_user/rule_set 三字段对用户规则做全局去重。
@@ -3962,11 +3940,10 @@ relay_custom_rule_menu() {
   init_manager_env || return 1
   json="$(config_load)"
   clear
-  print_rect_title "自定义网站规则"
-  echo "请先在以下页面查找规则名："
-  echo "$RELAY_RULE_LOOKUP_URL"
-  echo
-  echo "例如：openai 或 geosite-openai 或 geosite-openai.srs"
+  print_rect_title "中转管理 › 自定义网站规则"
+  echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将转发至所选落地机。${NC}"
+  echo -e "  ${D}规则列表：${RELAY_RULE_LOOKUP_URL}${NC}"
+  echo ""
   read -r -p "请输入规则名（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   file="$(relay_normalize_rule_file "$raw")" || { pause; return 1; }
@@ -4027,8 +4004,7 @@ relay_delete() {
   fi
 
   clear
-  print_rect_title "删除中转规则"
-  relay_hr
+  print_rect_title "中转管理 › 删除中转规则"
   local i=1
   if [ ${#node_lines[@]} -gt 0 ]; then
     echo "全部流量转发至落地机："
@@ -4184,25 +4160,24 @@ manage_relay_nodes() {
       echo "  $line"
     done < <(split_rule_overview_lines)
     relay_hr
-    echo "----- 全部流量转发至落地机 -----"
-    echo -e "  ${C}1.${NC} 本机作为中转机"
-    echo
-    echo "----- 部分流量转发至落地机 -----"
-    echo -e "  ${C}2.${NC} AI 服务"
-    echo -e "  ${C}3.${NC} Google"
-    echo -e "  ${C}4.${NC} Netflix"
-    echo -e "  ${C}5.${NC} Disney+"
-    echo -e "  ${C}6.${NC} YouTube"
-    echo -e "  ${C}7.${NC} TikTok"
-    echo -e "  ${C}8.${NC} 自定义网站规则"
+    ui_section "全部流量转发至落地机"
+    echo -e "    ${C}1.${NC} 本机作为中转机"
+    ui_section "部分流量转发至落地机"
+    echo -e "    ${C}2.${NC} AI 服务"
+    echo -e "    ${C}3.${NC} Google"
+    echo -e "    ${C}4.${NC} Netflix"
+    echo -e "    ${C}5.${NC} Disney+"
+    echo -e "    ${C}6.${NC} YouTube"
+    echo -e "    ${C}7.${NC} TikTok"
+    echo -e "    ${C}8.${NC} 自定义网站规则"
     count="$(relay_rules_count)"
     if [ "$count" -gt 0 ] || relay_list_table "$json" | awk 'NF {found=1} END {exit !found}'; then
-      echo -e "  ${C}9.${NC} 删除中转规则"
+      echo -e "    ${R}9.${NC} 删除中转规则"
     fi
-    echo -e "  ${R}0.${NC} 返回主菜单"
-    echo
-    echo "2-7支持用+连接，例如：2+4+7"
-    read -r -p "请选择操作: " act
+    echo -e "    ${D}0. 返回${NC}"
+    ui_hr
+    echo -e "  ${D}提示：2-7 支持多选（如 2+4+7）${NC}"
+    read -r -p "请选择操作（回车返回）: " act
     case "${act:-}" in
       1) relay_add || true ;;
       8) relay_custom_rule_menu || true ;;
@@ -5396,7 +5371,7 @@ user_add_menu() {
   before_db="$db_json"
   json="$(config_load)"
   clear
-  print_rect_title "新增用户"
+  print_rect_title "用户管理 › 新增用户"
   show_user_status_table "$db_json"
   read -r -p "请输入用户名（回车返回）: " username
   if ! is_valid_user_name "$username"; then
@@ -5459,7 +5434,7 @@ user_manage_permission_menu() {
   local nodes=() node i raw picks=() invalid=0 sel idx selected_json new_db
 
   clear >&2
-  print_rect_title "节点权限" >&2
+  print_rect_title "用户管理 › ${username} › 节点权限" >&2
   show_user_status_table "$db_json" >&2
   current_nodes_json="$(echo "$db_json" | jq -c --arg u "$username" '(.users[$u].nodes // [])')"
 
@@ -5470,7 +5445,7 @@ user_manage_permission_menu() {
   if ! echo "$current_nodes_json" | jq -e 'length > 0' >/dev/null 2>&1; then
     ui_echo "- （无）"
   fi
-  ui_echo "${B}--------------------------------------------------------${NC}"
+  ui_hr >&2
 
   # 节点列表按协议顺序排序
   mapfile -t nodes < <(list_all_node_keys "$json")
@@ -5521,7 +5496,7 @@ user_manage_package_menu() {
   local db_json="$1" username="$2"
   local current_quota current_reset current_expire quota_in reset_in expire_in quota_val reset_val expire_val
   clear >&2
-  print_rect_title "套餐设置" >&2
+  print_rect_title "用户管理 › ${username} › 套餐设置" >&2
   show_user_status_table "$db_json" >&2
 
   IFS=$'\x01' read -r current_quota current_reset current_expire < <(
@@ -5612,11 +5587,10 @@ user_manage_package_menu() {
 user_add_usage_menu() {
   local db_json="$1" username="$2" raw bytes
   clear >&2
-  print_rect_title "手动添加流量" >&2
+  print_rect_title "用户管理 › ${username} › 补正流量" >&2
   show_user_status_table "$db_json" >&2
-  ui_echo "此操作会增加该用户的手动补正流量，用于对齐总量。"
-  ui_echo "支持负值输入（如 -100MB）减少补正流量。"
-  read -r -p "请输入要增添的流量（精确到小数点后一位，需带单位 MB、GB、TB，回车返回）: " raw
+  ui_echo "${D}支持正负数，如 5GB 或 -100MB${NC}"
+  read -r -p "请输入要调整的流量（带单位 MB/GB/TB，回车返回）: " raw
   bytes="$(parse_traffic_to_bytes "$raw")" || {
     warn "输入无效，未作修改，已返回上一级。"
     pause >&2
@@ -5635,10 +5609,9 @@ user_add_usage_menu() {
 user_reset_usage_menu() {
   local db_json="$1" username="$2"
   clear >&2
-  print_rect_title "手动重置流量" >&2
+  print_rect_title "用户管理 › ${username} › 清零流量" >&2
   show_user_status_table "$db_json" >&2
-  ui_echo "将清零该用户的上传流量、下载流量和手动补正流量。"
-  ui_echo "此操作不会修改用户的启用状态、套餐设置、到期时间或重置日。"
+  ui_echo "${D}清零已用流量，不影响套餐和到期时间${NC}"
   local ans
   ask_confirm_yes "输入 yes 确认清零该用户流量（回车取消）: " || return 1
   echo "$db_json" | jq --arg u "$username" '
@@ -5682,7 +5655,7 @@ user_renew_menu() {
   local current_expire today base_date expired=0 choice months custom_months new_expire
 
   clear >&2
-  print_rect_title "一键续期" >&2
+  print_rect_title "用户管理 › ${username} › 一键续期" >&2
   show_user_status_table "$db_json" >&2
 
   current_expire="$(echo "$db_json" | jq -r --arg u "$username" '.users[$u].expire_at // "0"')"
@@ -5766,9 +5739,8 @@ user_manage_single() {
     db_json="$(user_db_load)"
     json="$(config_load)"
     clear
-    print_rect_title "管理用户 · ${username}"
+    print_rect_title "用户管理 › ${username}"
     show_user_detail_card "$db_json" "$username"
-    [ $is_admin -eq 1 ] && echo -e "  ${D}admin 为系统默认管理员，不可删除，拥有全部节点权限。${NC}"
     show_user_allowed_nodes "$db_json" "$username"
     ui_hr
     local toggle_txt
@@ -5784,7 +5756,7 @@ user_manage_single() {
     echo -e "  ${C}5.${NC} 补正 / 调整流量"
     echo -e "  ${C}6.${NC} 一键续期"
     echo -e "  ${C}7.${NC} 导出该用户配置"
-    echo -e "  ${D}0. 返回上一级${NC}"
+    echo -e "  ${D}0. 返回${NC}"
     ui_hr
     read -r -p "请选择操作（回车返回）: " act
     case "${act:-}" in
@@ -5845,7 +5817,7 @@ user_select_and_manage_menu() {
   local db_json usernames=() ans idx username
   db_json="$(user_db_load)"
   clear
-  print_rect_title "管理用户"
+  print_rect_title "用户管理 › 管理用户"
   show_user_status_table "$db_json"
   mapfile -t usernames < <(user_db_all_users "$db_json")
   local i=1
@@ -5869,7 +5841,7 @@ user_delete_menu() {
   db_json="$(user_db_load)"
   json="$(config_load)"
   clear
-  print_rect_title "删除用户"
+  print_rect_title "用户管理 › 删除用户"
   show_user_status_table "$db_json"
   mapfile -t usernames < <(echo "$db_json" | jq -r '.users | keys[] | select(. != "admin")')
   if [ ${#usernames[@]} -eq 0 ]; then
@@ -5930,12 +5902,12 @@ user_manager_menu() {
     [ "$page" -gt "$total_pages" ] && page="$total_pages"
     [ "$page" -lt 1 ] && page=1
     clear
-    print_rect_title "用户与流量管理"
+    print_rect_title "用户管理"
     show_user_status_table "$db_json" "$page" "$page_size"
     echo -e "  ${C}1.${NC} 新增用户"
     echo -e "  ${C}2.${NC} 管理用户"
     echo -e "  ${R}3.${NC} 删除用户"
-    echo -e "  ${D}0. 返回主菜单${NC}"
+    echo -e "  ${D}0. 返回${NC}"
     ui_hr
     read -r -p "请选择操作（回车返回）: " act
     case "${act:-}" in
@@ -8508,13 +8480,17 @@ warp_hr() {
 warp_meta_json() {
   meta_load | jq -c '
     (.warp // {mode:"off", rules:[]})
-    | .mode = (if (.mode // "off") == "rules" then "rules" else "off" end)
+    | .mode = (if (.mode // "off") == "all" then "all" elif (.mode // "off") == "rules" then "rules" else "off" end)
     | .rules = [
         (.rules // [])[]?
         | select((.file // "") != "")
         | .tag = ("relay-" + ((.file // "" | sub("\\.srs$"; "")) | gsub("[^A-Za-z0-9_-]"; "-")))
       ]
   '
+}
+
+warp_mode_now() {
+  warp_meta_json | jq -r '.mode // "off"' 2>/dev/null || echo "off"
 }
 
 warp_meta_rules_json() {
@@ -8531,7 +8507,7 @@ warp_meta_save_obj() {
 warp_meta_save_rules_obj() {
   local warp_json="$1"
   warp_json="$(echo "$warp_json" | jq '
-    .mode = (if ((.rules // []) | length) > 0 then "rules" else "off" end)
+    .mode = (if (.mode // "off") == "all" then "all" elif ((.rules // []) | length) > 0 then "rules" else "off" end)
     | .rules = (.rules // [])
   ')" || return 1
   warp_meta_save_obj "$warp_json"
@@ -8540,7 +8516,7 @@ warp_meta_save_rules_obj() {
 warp_meta_normalize_obj() {
   local warp_json="$1"
   echo "$warp_json" | jq -c '
-    .mode = (if ((.rules // []) | length) > 0 then "rules" else "off" end)
+    .mode = (if (.mode // "off") == "all" then "all" elif ((.rules // []) | length) > 0 then "rules" else "off" end)
     | .rules = (.rules // [])
   '
 }
@@ -8685,10 +8661,11 @@ warp_enable_native_account() {
   warp_json="$(warp_meta_json)"
   warp_json="$(printf '%s' "$warp_json" | jq --argjson acc "$acc_json" '.account = $acc')" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
-  # 若已有分流规则，立即把出站切换并应用到 sing-box；否则先保存凭证
-  local r_cnt
+  # 若已有分流规则或处于全局模式，立即把出站切换并应用到 sing-box；否则先保存凭证
+  local r_cnt w_mode
   r_cnt="$(printf '%s' "$warp_json" | jq '(.rules // []) | length')"
-  if [ "${r_cnt:-0}" -gt 0 ]; then
+  w_mode="$(printf '%s' "$warp_json" | jq -r '.mode // "off"')"
+  if [ "$w_mode" = "all" ] || [ "${r_cnt:-0}" -gt 0 ]; then
     warp_apply_meta_json_state "$meta_json" || return 1
   else
     meta_save "$meta_json" || return 1
@@ -8748,7 +8725,8 @@ warp_rule_add_meta_to_json() {
   tag="$(warp_rule_tag_for_file "$file")"
   url="$(warp_rule_url_for_file "$file")"
   echo "$warp_json" | jq --arg name "$name" --arg file "$file" --arg tag "$tag" --arg url "$url" '
-    .rules = ((.rules // []) + [{name:$name,file:$file,tag:$tag,url:$url}])
+    .mode = "rules"
+    | .rules = ((.rules // []) + [{name:$name,file:$file,tag:$tag,url:$url}])
     | .rules |= unique_by(.tag)
   '
 }
@@ -8993,11 +8971,11 @@ warp_config_project_json() {
 }
 
 warp_apply_meta_json_state() {
-  local meta_json="$1" json warp_json rules_json ready port acc_json projected rebuilt
+  local meta_json="$1" json warp_json rules_json ready port acc_json projected rebuilt w_mode
   warp_require_singbox || return 1
   warp_json="$(echo "$meta_json" | jq -c '
     (.warp // {mode:"off", rules:[]})
-    | .mode = (if (.mode // "off") == "rules" then "rules" else "off" end)
+    | .mode = (if (.mode // "off") == "all" then "all" elif (.mode // "off") == "rules" then "rules" else "off" end)
     | .rules = [
         (.rules // [])[]?
         | select((.file // "") != "")
@@ -9006,7 +8984,12 @@ warp_apply_meta_json_state() {
   ')" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
   json="$(config_load)"
-  rules_json="$(echo "$warp_json" | jq -c '[.rules[]? | select((.tag // "") != "" and (.file // "") != "")] | unique_by(.tag)')" || return 1
+  w_mode="$(echo "$warp_json" | jq -r '.mode // "off"')"
+  if [ "$w_mode" = "rules" ]; then
+    rules_json="$(echo "$warp_json" | jq -c '[.rules[]? | select((.tag // "") != "" and (.file // "") != "")] | unique_by(.tag)')" || return 1
+  else
+    rules_json='[]'
+  fi
   ready=false
   port=0
   acc_json="$(warp_account_from_meta "$meta_json")"
@@ -9020,6 +9003,38 @@ warp_apply_meta_json_state() {
   projected="$(warp_config_project_json "$json" "$rules_json" "$ready" "$port" "$acc_json")" || return 1
   rebuilt="$(route_rebuild "$projected" "$meta_json")" || return 1
   _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$rebuilt" "$meta_json"
+}
+
+warp_toggle_all_mode() {
+  local meta_json warp_json cur_mode r_cnt
+  warp_require_singbox || return 1
+  cur_mode="$(warp_mode_now)"
+  if [ "$cur_mode" = "all" ]; then
+    meta_json="$(meta_load)"
+    warp_json="$(warp_meta_json)"
+    r_cnt="$(printf '%s' "$warp_json" | jq '(.rules // []) | length')"
+    if [ "${r_cnt:-0}" -gt 0 ]; then
+      warp_json="$(printf '%s' "$warp_json" | jq '.mode = "rules"')" || return 1
+    else
+      warp_json="$(printf '%s' "$warp_json" | jq '.mode = "off"')" || return 1
+    fi
+    meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+    warp_apply_meta_json_state "$meta_json" || { pause; return 1; }
+    if [ "${r_cnt:-0}" -gt 0 ]; then
+      ui_flash_ok "已关闭全部流量走 WARP，恢复按网站分流。"
+    else
+      ui_flash_ok "已关闭全部流量走 WARP，恢复直连。"
+    fi
+    return 0
+  fi
+
+  warp_require_wireproxy_ready || return 1
+  meta_json="$(meta_load)"
+  warp_json="$(warp_meta_json | jq '.mode = "all"')" || return 1
+  meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+  warp_apply_meta_json_state "$meta_json" || { pause; return 1; }
+  ui_flash_ok "已开启全部出口流量走 WARP（已有中转规则仍优先生效）。"
+  return 0
 }
 
 warp_apply_current_state() {
@@ -9042,9 +9057,10 @@ warp_require_wireproxy_ready() {
 }
 
 warp_add_preset_rules() {
-  local raw="$1" picks=() names=() files=() pick item name file files_json meta_json relay_json warp_json
+  local raw="$1" picks=() names=() files=() pick item name file files_json meta_json relay_json warp_json was_all=0
   warp_require_singbox || return 1
   warp_require_wireproxy_ready || return 1
+  [ "$(warp_mode_now)" = "all" ] && was_all=1
   mapfile -t picks < <(parse_plus_selections "$raw")
   [ "${#picks[@]}" -gt 0 ] || return 1
   for pick in "${picks[@]}"; do
@@ -9076,20 +9092,23 @@ warp_add_preset_rules() {
   meta_json="$(relay_meta_replace_in_meta_json "$meta_json" "$relay_json")" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
   warp_apply_meta_json_state "$meta_json" || return 1
-  ok "WARP 分流规则已应用。"
-  pause
+  if [ "$was_all" -eq 1 ]; then
+    ui_flash_ok "原为全部流量走 WARP（无需单独添加），已切回按网站分流并应用所选规则。"
+  else
+    ui_flash_ok "WARP 分流规则已应用。"
+  fi
 }
 
 warp_custom_rule_menu() {
-  local raw file name files_json meta_json relay_json warp_json
+  local raw file name files_json meta_json relay_json warp_json was_all=0
   warp_require_singbox || return 1
   warp_require_wireproxy_ready || return 1
+  [ "$(warp_mode_now)" = "all" ] && was_all=1
   clear
-  print_rect_title "自定义网站规则"
-  echo "请先在以下页面查找规则名："
-  echo "$WARP_RULE_LOOKUP_URL"
-  echo
-  echo "例如：openai 或 geosite-openai 或 geosite-openai.srs"
+  print_rect_title "WARP 分流 › 自定义网站规则"
+  echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将走 WARP。${NC}"
+  echo -e "  ${D}规则列表：${WARP_RULE_LOOKUP_URL}${NC}"
+  echo ""
   read -r -p "请输入规则名（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   file="$(warp_normalize_rule_file "$raw")" || { pause; return 1; }
@@ -9111,8 +9130,11 @@ warp_custom_rule_menu() {
   meta_json="$(relay_meta_replace_in_meta_json "$meta_json" "$relay_json")" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
   warp_apply_meta_json_state "$meta_json" || return 1
-  ok "自定义 WARP 分流已添加：$file"
-  pause
+  if [ "$was_all" -eq 1 ]; then
+    ui_flash_ok "原为全部流量走 WARP（无需单独添加），已切回按网站分流并添加：$file"
+  else
+    ui_flash_ok "自定义 WARP 分流已添加：$file"
+  fi
 }
 
 warp_rules_delete_menu() {
@@ -9124,16 +9146,15 @@ warp_rules_delete_menu() {
   [ "$count" -gt 0 ] || { warn "当前没有可删除的 WARP 分流。"; pause; return 0; }
 
   clear
-  print_rect_title "删除 WARP 分流"
-  warp_hr
+  print_rect_title "WARP 分流 › 删除分流规则"
   echo "当前分流至 WARP 的服务："
   warp_rules_print_numbered
   warp_hr
-  echo -e "  ${C}99.${NC} 删除全部分流"
-  echo -e "  ${R}0.${NC} 返回上一级"
-  echo
-  echo "多个编号用+连接，例如：1+3"
-  read -r -p "请输入要删除的编号：" raw
+  echo -e "  ${R}99.${NC} 删除全部分流"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
+  read -r -p "请输入要删除的编号（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   [ "$raw" = "0" ] && return 0
 
@@ -9173,40 +9194,72 @@ warp_rules_delete_menu() {
 }
 
 warp_print_header() {
-  print_rect_title "WARP 分流管理"
-  echo -e "  ${C}说明：${NC}让指定网站（如 ChatGPT、Netflix）改走 Cloudflare IP，其他流量不受影响。"
+  print_rect_title "WARP 分流"
+  echo -e "  ${C}说明：${NC}让指定网站或全部出口流量改走 Cloudflare IP，其他流量不受影响。"
   warp_hr
 }
 
 warp_print_status() {
-  if warp_native_ready; then
+  local w_mode
+  w_mode="$(warp_mode_now)"
+  if [ "$w_mode" = "all" ]; then
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
     ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
-    echo -e "  ${D}WARP 状态：${NC}${G}● 内置原生 WARP 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    echo -e "  ${D}WARP 状态：${NC}${G}● 全部出口流量走 WARP${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    echo -e "  ${D}当前所有直连出口均已走 WARP，无需单独添加网站；若选择下方网站将自动切回按网站分流。${NC}"
+  elif warp_native_ready; then
+    local ep_host ep_port
+    ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
+    ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
+    echo -e "  ${D}WARP 状态：${NC}${G}● 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
     if warp_wireproxy_ready; then
       echo -e "  ${Y}! 提示：已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
     fi
   elif warp_wireproxy_ready; then
-    echo -e "  ${D}WARP 状态：${NC}${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display)) — 可按 9 一键切换为内置 WARP${NC}"
+    echo -e "  ${D}WARP 状态：${NC}${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display))${NC}"
   else
-    echo -e "  ${D}WARP 状态：${NC}${D}○ 未启用（选择下方网站将自动注册，或按 9 手动启用）${NC}"
+    echo -e "  ${D}WARP 状态：${NC}${D}○ 未开启（选择下方任意项将自动配置）${NC}"
   fi
   echo ""
   split_rule_overview_lines
   warp_hr
 }
 
+warp_advanced_menu() {
+  clear
+  print_rect_title "WARP 分流 › 高级设置"
+  echo -e "  ${D}说明：若默认连接不稳定，可更换 Cloudflare 优选地址或重新注册免费凭证。${NC}"
+  echo ""
+  echo -e "  ${C}1.${NC} 修改 WARP 连接地址（优选 IP:端口）"
+  echo -e "  ${C}2.${NC} 重新注册免费 WARP 凭证"
+  echo -e "  ${D}0. 返回${NC}"
+  ui_hr
+  local w_sub
+  read -r -p "请选择（回车返回）: " w_sub
+  case "$(trim_ws "${w_sub:-}")" in
+    1) warp_set_custom_endpoint_menu || true ;;
+    2)
+      if warp_enable_native_account; then
+        ui_flash_ok "已重新注册 WARP 凭证。"
+      else
+        pause
+      fi
+      ;;
+  esac
+}
+
 warp_manager_menu() {
-  local act count
+  local act count w_mode
   warp_init_env || { pause; return 0; }
   while true; do
     clear
     warp_print_header
     warp_print_status
     count="$(warp_rules_count)"
+    w_mode="$(warp_mode_now)"
 
-    echo -e "  ${C}1.${NC} AI 服务 ${D}(ChatGPT / Claude / Gemini)${NC}"
+    echo -e "  ${C}1.${NC} AI 服务 ${D}(ChatGPT / Claude / Gemini 等)${NC}"
     echo -e "  ${C}2.${NC} Google"
     echo -e "  ${C}3.${NC} Netflix"
     echo -e "  ${C}4.${NC} Disney+"
@@ -9216,46 +9269,23 @@ warp_manager_menu() {
     if [ "$count" -gt 0 ]; then
       echo -e "  ${R}8.${NC} 删除分流规则"
     fi
-    if warp_native_ready; then
-      echo -e "  ${C}9.${NC} 修改 WARP Endpoint / 重新注册凭证"
+    if [ "$w_mode" = "all" ]; then
+      echo -e "  ${Y}9.${NC} 关闭全部流量走 WARP"
     else
-      echo -e "  ${G}9.${NC} 一键启用内置 WARP（自动向 Cloudflare 注册免费凭证）"
+      echo -e "  ${G}9.${NC} 全部出口流量走 WARP"
     fi
-    echo -e "  ${D}0. 返回主菜单${NC}"
+    echo -e "  ${D}e. 高级设置（换优选地址 / 重注册）${NC}"
+    echo -e "  ${D}0. 返回${NC}"
     ui_hr
-    echo -e "  ${D}提示：1-6 支持多选（支持 +、逗号或空格，如 1+3 或 1 3）${NC}"
+    echo -e "  ${D}提示：1-6 支持多选（如 1+3）${NC}"
     read -r -p "请选择操作（回车返回）: " act
     act="$(trim_ws "${act:-}")"
     case "$act" in
       0|q|Q|"") return 0 ;;
       7) warp_custom_rule_menu || true ;;
       8) [ "$count" -gt 0 ] && warp_rules_delete_menu || { warn "当前没有可删除的分流规则。"; sleep 1; } ;;
-      9)
-        if warp_native_ready; then
-          echo ""
-          echo -e "  ${C}1.${NC} 自定义 Endpoint 地址（优选 IP:端口）"
-          echo -e "  ${C}2.${NC} 重新注册新的免费 WARP 凭证"
-          echo -e "  ${D}0. 返回${NC}"
-          local w_sub
-          read -r -p "请选择（回车返回）: " w_sub
-          case "$(trim_ws "${w_sub:-}")" in
-            1) warp_set_custom_endpoint_menu || true ;;
-            2)
-              if warp_enable_native_account; then
-                ui_flash_ok "已重新注册内置 WARP 凭证。"
-              else
-                pause
-              fi
-              ;;
-          esac
-        else
-          if warp_enable_native_account; then
-            ui_flash_ok "内置 WARP 已启用，现在可直接选择要分流的网站。"
-          else
-            pause
-          fi
-        fi
-        ;;
+      9) warp_toggle_all_mode || true ;;
+      e|E) warp_advanced_menu || true ;;
       *)
         if [[ "$act" =~ ^[1-6]([+,\ ]+[1-6])*$ ]]; then
           warp_add_preset_rules "$act" || true
@@ -9536,14 +9566,30 @@ _export_build_node_lines() {
   return 0
 }
 
-# 渲染单个节点卡片（供刚安装完节点时立即输出：通用链接 + Clash + QX + 二维码）
+# 独立清屏二维码视图（导出页与装完节点展示页共用）
+show_qr_codes_page() {
+  local title="$1" qr_idx_file="$2"
+  local qr_id qr_label qr_uri _ret
+  clear
+  print_rect_title "${title} › 二维码"
+  while IFS=$'\x01' read -r qr_id qr_label qr_uri; do
+    [ -n "$qr_uri" ] || continue
+    echo -e "\n${C}▸ ${qr_label}${NC}"
+    print_terminal_qr "$qr_uri" || true
+  done < "$qr_idx_file"
+  echo ""
+  ui_hr
+  read -r -p "按回车返回: " _ret || true
+}
+
+# 渲染单个节点卡片（只输出链接，不直接刷二维码；可选把可扫码项追加到 $4 文件）
 export_single_node_after_install() {
-  local json="$1" entry_key="$2" meta_json="${3:-}"
+  local json="$1" entry_key="$2" meta_json="${3:-}" qr_out_file="${4:-}"
   [ -n "$meta_json" ] || meta_json="$(meta_load 2>/dev/null || echo '{}')"
   ensure_public_ip_cached 0
   local ip="${_CACHED_PUBLIC_IP:-IP}"
   if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
-    warn "未能获取本机公网 IP，暂不生成链接与二维码；可稍后在「导出配置」中按 r 刷新重试。"
+    warn "未能获取本机公网 IP，暂不生成链接；请检查网络后在「导出配置」中查看。"
     return 0
   fi
   local host_fmt
@@ -9574,7 +9620,7 @@ export_single_node_after_install() {
   fi
 
   if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
-    echo -e "\n${C}▸ ${name}${NC} ${D}（落地机中转对接串，直接复制粘贴到中转机）${NC}"
+    echo -e "\n${C}▸ ${name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
     echo -e "  ${G}${_EXP_LINK}${NC}"
     return 0
   fi
@@ -9583,10 +9629,68 @@ export_single_node_after_install() {
   [ -n "$_EXP_LINK" ]  && echo -e "  ${D}通用${NC}  ${_EXP_LINK}"
   [ -n "$_EXP_CLASH" ] && echo -e "  ${D}Clash${NC} ${_EXP_CLASH}"
   [ -n "$_EXP_QX" ]    && echo -e "  ${D}QX${NC}    ${_EXP_QX}"
-  if [ -n "$_EXP_LINK" ] && [ -t 1 ]; then
-    echo ""
-    print_terminal_qr "$_EXP_LINK" || true
+  if [ -n "$qr_out_file" ] && [ -n "$_EXP_LINK" ]; then
+    printf '0\x01%s\x01%s\n' "$name" "$_EXP_LINK" >> "$qr_out_file"
   fi
+}
+
+# 装完节点后统一展示本次新增节点链接（默认不显示二维码，按 m 进入独立二维码页）
+export_nodes_after_install() {
+  local json="$1" meta_json="$2"
+  shift 2
+  local -a keys=("$@")
+  [ "${#keys[@]}" -gt 0 ] || return 0
+
+  local qr_tmp body_tmp k act
+  qr_tmp="$(mktemp)"
+  body_tmp="$(mktemp)"
+  _after_install_cleanup() {
+    rm -f "$qr_tmp" "$body_tmp" >/dev/null 2>&1 || true
+  }
+  trap '_after_install_cleanup; trap - RETURN' RETURN
+
+  for k in "${keys[@]}"; do
+    export_single_node_after_install "$json" "$k" "$meta_json" "$qr_tmp" >> "$body_tmp" || true
+  done
+
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    cat "$body_tmp"
+    echo ""
+    return 0
+  fi
+
+  if [ ! -s "$qr_tmp" ]; then
+    cat "$body_tmp"
+    echo ""
+    pause
+    return 0
+  fi
+
+  local first_render=1
+  while true; do
+    if [ "$first_render" -eq 1 ]; then
+      first_render=0
+      cat "$body_tmp"
+    else
+      clear
+      print_rect_title "节点管理 › 新增节点配置"
+      cat "$body_tmp"
+    fi
+    echo ""
+    ui_hr
+    read -r -p "输入 m 查看二维码，回车返回: " act || return 0
+    act="$(trim_ws "${act:-}")"
+    case "$act" in
+      ""|0|q|Q) return 0 ;;
+      m|M)
+        show_qr_codes_page "新增节点配置" "$qr_tmp"
+        ;;
+      *)
+        warn "无效输入：$act"
+        sleep 1
+        ;;
+    esac
+  done
 }
 
 # ---------- 主导出函数 ----------
@@ -9625,7 +9729,7 @@ export_configs() {
   # 缺少公网 IP 时绝不输出字面量 IP 假链接和废二维码
   if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
     clear
-    print_rect_title "导出节点配置"
+    print_rect_title "导出配置"
     echo ""
     err "未能获取本机公网 IP，暂未生成链接和二维码。"
     warn "请检查服务器网络连接后重试。"
@@ -9660,7 +9764,13 @@ export_configs() {
     rm -f "$user_dir"/*.tmp 2>/dev/null || true
 
     clear
-    print_rect_title "导出节点配置"
+    local _page_title="导出配置"
+    if [ "$filter_user" = "admin" ]; then
+      _page_title="导出配置 › 管理员"
+    elif [ -n "$filter_user" ]; then
+      _page_title="导出配置 › ${filter_user}"
+    fi
+    print_rect_title "$_page_title"
 
     # 若指定导出某个已停用用户，显式提醒避免误以为当前可直接连
     if [ -n "$filter_user" ] && [ -n "$db_json" ]; then
@@ -9726,7 +9836,7 @@ export_configs() {
 
       if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
         {
-          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串）${NC}"
+          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
           echo -e "  ${D}对接串${NC} ${_EXP_LINK}"
         } >> "$target_file"
         continue
@@ -9807,10 +9917,10 @@ export_configs() {
       break
     fi
 
-    # 交互模式：数字切换用户，m 展示当前用户的全部二维码
+    # 交互模式：数字切换用户，m 进入独立清屏二维码页
     if [ "$can_switch_users" -eq 1 ]; then
       ui_hr
-      local u_idx=2 u_name switch_line="" cur_mark=""
+      local u_idx=2 u_name cur_mark=""
       [ "$filter_user" = "admin" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
       echo -e "  ${C}1.${NC} 管理员 ${cur_mark}"
       for u_name in "${biz_users[@]}"; do
@@ -9818,11 +9928,9 @@ export_configs() {
         echo -e "  ${C}${u_idx}.${NC} ${u_name} ${cur_mark}"
         u_idx=$((u_idx + 1))
       done
-      [ -z "$filter_user" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
-      echo -e "  ${C}a.${NC} 全部用户 ${cur_mark}"
     fi
 
-    local act qr_id qr_label qr_uri switched=0
+    local act switched=0
     while true; do
       ui_hr
       if [ "$can_switch_users" -eq 1 ]; then
@@ -9837,21 +9945,10 @@ export_configs() {
           if [ "$qr_seq" -le 0 ]; then
             warn "当前暂无可生成二维码的节点。"
           else
-            while IFS=$'\x01' read -r qr_id qr_label qr_uri; do
-              [ -n "$qr_uri" ] || continue
-              echo -e "\n${C}▸ ${qr_label}${NC}"
-              print_terminal_qr "$qr_uri" || true
-            done < "$qr_idx_file"
-            echo ""
-          fi
-          ;;
-        a|A)
-          if [ "$can_switch_users" -eq 1 ]; then
-            filter_user=""
+            show_qr_codes_page "$_page_title" "$qr_idx_file"
             switched=1
             break
           fi
-          warn "无效输入：$act"
           ;;
         *)
           if [ "$can_switch_users" -eq 1 ] && [[ "$act" =~ ^[0-9]+$ ]]; then
@@ -10448,7 +10545,7 @@ prepare_script_runtime() {
 
 install_or_update_singbox() {
   clear
-  print_rect_title "安装 / 更新 sing-box"
+  print_rect_title "安装与卸载 › 安装 / 更新 sing-box"
 
   ui_step 1 5 "准备环境与检查版本"
   ensure_deps_for_installer || { pause; return 1; }
@@ -10534,10 +10631,10 @@ install_or_update_singbox() {
   download_url="${base_url}/${file}"
   sha_url="${base_url}/sha256sum.txt"
 
-  ui_step 2 5 "下载 sing-box 内核"
+  ui_step 2 5 "下载 sing-box"
   if ! download_file "$download_url" "$tmp_dir/$file" 20 3 "下载 sing-box"; then
     rm -rf "$tmp_dir"
-    err "内核下载失败，请检查网络连接后重试。"
+    err "sing-box 下载失败，请检查网络连接后重试。"
     pause
     return 1
   fi
@@ -10579,7 +10676,7 @@ install_or_update_singbox() {
   chmod +x "$tmp_dir/sing-box" 2>/dev/null || true
   if ! "$tmp_dir/sing-box" version 2>/dev/null | grep -q 'with_v2ray_api'; then
     rm -rf "$tmp_dir"
-    err "下载的内核不支持流量统计，已取消替换。"
+    err "下载的 sing-box 不支持流量统计，已取消替换。"
     if [ "$PKG_MANAGER" = "apk" ]; then
       warn "Alpine 系统如果提示无法运行，请先执行：apk add gcompat"
     fi
@@ -10595,8 +10692,8 @@ install_or_update_singbox() {
     return 1
   fi
 
-  ui_step 5 5 "写入内核并启动服务"
-  if ! run_with_spinner "正在部署内核并验证服务运行..." with_manager_lock install_candidate_singbox "$tmp_dir/sing-box" "$tag"; then
+  ui_step 5 5 "写入 sing-box 并启动服务"
+  if ! run_with_spinner "正在部署 sing-box 并验证服务运行..." with_manager_lock install_candidate_singbox "$tmp_dir/sing-box" "$tag"; then
     rm -rf "$tmp_dir"
     pause
     return 1
@@ -10646,7 +10743,7 @@ install_candidate_singbox() {
   fi
   if ! "$candidate" check -c "$next_config"; then
     rm -f "$next_config"
-    err "新内核不接受当前配置，正式文件未替换。"
+    err "新版 sing-box 不接受当前配置，正式文件未替换。"
     return 1
   fi
   sync_user_usage_counters || { rm -f "$next_config"; return 1; }
@@ -10674,7 +10771,7 @@ install_candidate_singbox() {
       prepare_script_runtime && _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
       mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then
     if [ "$had_bin" = 1 ]; then
-      mv -f "$old_bin" "${SINGBOX_BIN}.bak" || warn "旧内核保留于 $old_bin"
+      mv -f "$old_bin" "${SINGBOX_BIN}.bak" || warn "旧版 sing-box 保留于 $old_bin"
     else
       rm -f "$old_bin"
     fi
@@ -10689,7 +10786,7 @@ install_candidate_singbox() {
     esac
     return 0
   fi
-  err "升级未通过运行检查，正在恢复旧内核及配置。"
+  err "升级未通过运行检查，正在恢复旧版 sing-box 及配置。"
   rm -f "$next_bin" "$next_config" "$stamp_tmp"
   if [ "$had_config" = 1 ]; then
     mv -f "$old_config" "$CONFIG_FILE" || { err "配置回滚失败，备份：$old_config"; return 1; }
@@ -10697,8 +10794,8 @@ install_candidate_singbox() {
     rm -f "$CONFIG_FILE" "$old_config"
   fi
   if [ "$had_bin" = 1 ]; then
-    mv -f "$old_bin" "$SINGBOX_BIN" || { err "内核回滚失败，备份：$old_bin"; return 1; }
-    _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧内核恢复后启动失败，请检查服务日志。"
+    mv -f "$old_bin" "$SINGBOX_BIN" || { err "sing-box 回滚失败，备份：$old_bin"; return 1; }
+    _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧版 sing-box 恢复后启动失败，请检查服务日志。"
   else
     case "$INIT_SYSTEM" in
       systemd) systemctl stop sing-box >/dev/null 2>&1 || true ;;
@@ -10928,7 +11025,7 @@ chrony_repair_service() {
 sync_system_time_chrony() {
   require_root
   clear
-  echo -e "${R}--- 一键同步系统时间 ---${NC}"
+  print_rect_title "系统工具 › 同步系统时间"
   if ! has_cmd chronyc; then
     warn "未检测到 chrony，开始安装..."
     install_pkg chrony || { err "chrony 安装失败。"; pause; return 1; }
@@ -11050,11 +11147,10 @@ _uninstall_core_runtime() {
 uninstall_singbox_keep_config() {
   require_root
   clear
-  print_rect_title "卸载 sing-box"
-  echo ""
-  echo -e "  ${C}1.${NC} 仅卸载程序（保留节点配置与用户数据，方便重装）"
-  echo -e "  ${R}2.${NC} 彻底卸载并清空全部数据（删除配置、用户、日志、端口跳跃规则与脚本）"
-  echo -e "  ${D}0. 返回上一级${NC}"
+  print_rect_title "安装与卸载 › 卸载 sing-box"
+  echo -e "  ${C}1.${NC} 仅卸载程序（保留配置与用户数据）"
+  echo -e "  ${R}2.${NC} 彻底卸载并清空全部数据"
+  echo -e "  ${D}0. 返回${NC}"
   ui_hr
   local mode
   read -r -p "请选择卸载方式（回车返回）: " mode
@@ -11088,18 +11184,18 @@ uninstall_singbox_keep_config() {
 install_and_uninstall_menu() {
   while true; do
     clear
-    print_rect_title "安装 / 更新 / 卸载"
+    print_rect_title "安装与卸载"
     printf '  %b脚本版本：%b%bv%s%b\n' "$D" "$NC" "$C" "$SCRIPT_VERSION" "$NC"
     singbox_status_summary
     ui_hr
-    local core_action_label="安装 sing-box 内核"
+    local core_action_label="安装 sing-box"
     if singbox_command_exists; then
-      core_action_label="更新 sing-box 内核"
+      core_action_label="更新 sing-box"
     fi
     echo -e "  ${C}1.${NC} ${core_action_label}"
     echo -e "  ${C}2.${NC} 更新脚本"
     echo -e "  ${R}3.${NC} 卸载 sing-box"
-    echo -e "  ${D}0. 返回主菜单${NC}"
+    echo -e "  ${D}0. 返回${NC}"
     ui_hr
     local opt
     read -r -p "请选择操作（回车返回）: " opt
@@ -11830,15 +11926,11 @@ protocol_install_menu() {
       hy2_hop_restore_sync || warn "开机自恢复服务同步失败：重启后跳跃规则可能丢失，请手动检查。"
     fi
 
-    # 装完即用：直接展示本次新增节点的配置（通用链接 + Clash + QX + 二维码）
-    local _fresh_json _fresh_meta _added_k
+    # 装完即用：展示本次新增节点的链接（默认不刷二维码，按 m 进入独立二维码页）
+    local _fresh_json _fresh_meta
     _fresh_json="$(config_load 2>/dev/null || echo "$updated_json")"
     _fresh_meta="$(meta_load 2>/dev/null || echo "$candidate_meta")"
-    for _added_k in "${added_node_keys[@]}"; do
-      export_single_node_after_install "$_fresh_json" "$_added_k" "$_fresh_meta" || true
-    done
-    echo ""
-    pause
+    export_nodes_after_install "$_fresh_json" "$_fresh_meta" "${added_node_keys[@]}" || true
     return 0
   fi
   pause
@@ -11960,36 +12052,33 @@ protocol_manager() {
     clear
     local json
     json="$(config_load)"
-    print_rect_title "协议管理"
+    print_rect_title "节点管理"
     local _proto_tmp
     _proto_tmp="$(mktemp)"
     if protocol_status_summary "$json" >"$_proto_tmp" && [ -s "$_proto_tmp" ]; then
-      local proto_width=15 proto_pad status_color port_text
-      echo -e "${C}当前状态${NC}"
-      echo -e "${B}--------------------------------------------------------${NC}"
+      local proto_width=15 proto_pad status_txt port_text
+      printf '  %b%-15s %-10s %s%b\n' "$D" "协议" "状态" "端口" "$NC"
       while IFS=$'\t' read -r proto status ports; do
-        proto_pad=$(printf "%-${proto_width}s" "$proto")
+        proto_pad="$(printf "%-${proto_width}s" "$proto")"
         if [ "$status" = "已安装" ]; then
-          status_color="$G"
+          status_txt="${G}● 已安装${NC}"
+          port_text="${C}${ports//|/, }${NC}"
         else
-          status_color="$Y"
+          status_txt="${D}○ 未安装${NC}"
+          port_text="${D}—${NC}"
         fi
-        if [ -n "$ports" ]; then
-          port_text="（端口${ports//|/|端口}）"
-          printf "  - %b%s%b  %b【%s】%b%b%s%b\n" "$W" "$proto_pad" "$NC" "$status_color" "$status" "$NC" "$C" "$port_text" "$NC"
-        else
-          printf "  - %b%s%b  %b【%s】%b\n" "$W" "$proto_pad" "$NC" "$status_color" "$status" "$NC"
-        fi
+        printf '  %b%s%b %b  %b\n' "$W" "$proto_pad" "$NC" "$status_txt" "$port_text"
       done < "$_proto_tmp"
     else
-      echo -e "  ${Y}这台机器还没有节点，输入 1 即可快速添加第一个。${NC}"
+      echo -e "  ${Y}这台机器还没有节点，输入 1 即可快速添加。${NC}"
     fi
     rm -f "$_proto_tmp" >/dev/null 2>&1 || true
-    echo -e "${B}--------------------------------------------------------${NC}"
-    echo -e "  ${C}1.${NC} 安装协议"
-    echo -e "  ${C}2.${NC} 卸载协议"
-    echo -e "  ${R}0.${NC} 返回主菜单"
-    read -r -p "请选择操作: " act
+    ui_hr
+    echo -e "  ${C}1.${NC} 安装节点"
+    echo -e "  ${R}2.${NC} 卸载节点"
+    echo -e "  ${D}0. 返回${NC}"
+    ui_hr
+    read -r -p "请选择操作（回车返回）: " act
     case "${act:-}" in
       1) protocol_install_menu "$json" || true ;;
       2) protocol_remove_menu "$json" || true ;;
@@ -12035,7 +12124,7 @@ clear_config_json() {
 
 view_realtime_log() {
   clear
-  print_rect_title "查看实时日志"
+  print_rect_title "系统工具 › 查看实时日志"
   if [ ! -f "$SCRIPT_LOG_FILE" ]; then
     warn "当前暂无日志文件：$SCRIPT_LOG_FILE"
     pause
@@ -12062,7 +12151,7 @@ view_realtime_log() {
 view_config_formatted() {
   init_manager_env || { pause; return 0; }
   clear
-  echo -e "${C}--- 查看格式化配置 ---${NC}"
+  print_rect_title "系统工具 › 当前配置文件"
   sing-box format -c "$CONFIG_FILE" || err "sing-box format 执行失败。"
   echo ""
   pause
@@ -12118,9 +12207,9 @@ singbox_status_summary() {
   fi
 
   if [ "$_version" = "未安装" ]; then
-    printf '  %b运行状态：%b%b  %b(未安装内核)%b\n' "$D" "$NC" "$_status" "$Y" "$NC"
+    printf '  %b状态%b  %b  %b(未安装 sing-box)%b\n' "$D" "$NC" "$_status" "$Y" "$NC"
   else
-    printf '  %b运行状态：%b%b  %bv%s%b%b\n' "$D" "$NC" "$_status" "$C" "$_version" "$NC" "$_suffix"
+    printf '  %b状态%b  %b  %bv%s%b%b\n' "$D" "$NC" "$_status" "$C" "$_version" "$NC" "$_suffix"
   fi
 }
 
@@ -12128,7 +12217,7 @@ singbox_status_summary() {
 # 优化：合并多次 jq 调用为单次处理
 singbox_dashboard_summary() {
   singbox_status_summary
-  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0 w_cnt=0 tg_en="" tg_role=""
+  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0 w_mode="off" w_cnt=0 tg_en="" tg_role=""
 
   # 单次 jq 读取所有配置数据
   if [ -s "$CONFIG_FILE" ] && [ -s "$USER_DB_FILE" ] && has_cmd jq; then
@@ -12151,27 +12240,30 @@ singbox_dashboard_summary() {
     )
   fi
 
-  local user_txt="${user_cnt} 位用户"
-  [ "${disabled_cnt:-0}" -gt 0 ] && user_txt="${user_cnt} 位用户 (${disabled_cnt} 停用)"
-  printf '  %b节点概览：%b%b%s%b 个节点 · %b%s%b 条中转 · %b%s%b\n' \
-    "$D" "$NC" "$W" "${node_cnt:-0}" "$NC" "$W" "${relay_cnt:-0}" "$NC" "$W" "$user_txt" "$NC"
-
-  local warp_txt="${D}未开启${NC}" tg_txt="${D}未启用${NC}"
+  local warp_seg="" tg_seg=""
   if [ -s "$META_FILE" ] && has_cmd jq; then
-    w_cnt="$(jq -r 'if (.warp.mode // "off") == "rules" then ((.warp.rules // []) | length) else 0 end' "$META_FILE" 2>/dev/null || echo 0)"
-    [ "${w_cnt:-0}" -gt 0 ] && warp_txt="${G}已开启(${w_cnt}条)${NC}"
+    read -r w_mode w_cnt < <(
+      jq -r '[(.warp.mode // "off"), ((.warp.rules // []) | length | tostring)] | @tsv' "$META_FILE" 2>/dev/null || printf 'off\t0\n'
+    )
+    if [ "$w_mode" = "all" ]; then
+      warp_seg=" · ${G}WARP 全局${NC}"
+    elif [ "$w_mode" = "rules" ] && [ "${w_cnt:-0}" -gt 0 ]; then
+      warp_seg=" · ${G}WARP ${w_cnt}条${NC}"
+    fi
   fi
   if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
     read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
     if [ "$tg_en" = "true" ]; then
       case "$tg_role" in
-        center) tg_txt="${G}中心端${NC}" ;;
-        agent)  tg_txt="${G}节点端${NC}" ;;
-        *)      tg_txt="${G}已启用${NC}" ;;
+        center) tg_seg=" · ${G}TG 中心端${NC}" ;;
+        agent)  tg_seg=" · ${G}TG 节点端${NC}" ;;
+        *)      tg_seg=" · ${G}TG 已启用${NC}" ;;
       esac
     fi
   fi
-  printf '  %b扩展功能：%bWARP 分流 %b  ·  Telegram %b\n' "$D" "$NC" "$warp_txt" "$tg_txt"
+
+  printf '  %b概览%b  节点 %b%s%b · 中转 %b%s%b · 用户 %b%s%b%b%b\n' \
+    "$D" "$NC" "$W" "${node_cnt:-0}" "$NC" "$W" "${relay_cnt:-0}" "$NC" "$W" "${user_cnt:-0}" "$NC" "$warp_seg" "$tg_seg"
 }
 
 singbox_restart() {
@@ -12232,9 +12324,7 @@ singbox_stop() {
 # 精简只读诊断页（零网络请求、天然脱敏：不含链接/密码/UUID/IP/密钥/私钥）
 show_system_diagnostics() {
   clear
-  print_rect_title "运行诊断与反馈摘要"
-  echo -e "  ${D}说明：以下摘要已自动去除 IP、密码、UUID、节点链接和密钥，可直接复制反馈问题。${NC}"
-  ui_hr
+  print_rect_title "系统工具 › 运行诊断与反馈摘要"
 
   local core_ver="未安装" svc_state="已停止" cfg_state="未找到"
   local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0
@@ -12280,9 +12370,15 @@ show_system_diagnostics() {
     fi
   fi
   if [ -s "$META_FILE" ] && has_cmd jq; then
-    local w_cnt
-    w_cnt="$(jq -r 'if (.warp.mode // "off") == "rules" then ((.warp.rules // []) | length) else 0 end' "$META_FILE" 2>/dev/null || echo 0)"
-    [ "${w_cnt:-0}" -gt 0 ] && warp_state="已配置（${w_cnt} 条规则）"
+    local w_mode w_cnt
+    read -r w_mode w_cnt < <(
+      jq -r '[(.warp.mode // "off"), ((.warp.rules // []) | length | tostring)] | @tsv' "$META_FILE" 2>/dev/null || printf 'off\t0\n'
+    )
+    if [ "$w_mode" = "all" ]; then
+      warp_state="全部出口流量走 WARP"
+    elif [ "$w_mode" = "rules" ] && [ "${w_cnt:-0}" -gt 0 ]; then
+      warp_state="已配置（${w_cnt} 条规则）"
+    fi
   fi
   if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
     local tg_en tg_role
@@ -12294,7 +12390,7 @@ show_system_diagnostics() {
 
   echo "===== Sing-box 诊断摘要（已脱敏）====="
   echo "脚本版本: v${SCRIPT_VERSION}"
-  echo "内核版本: ${core_ver}"
+  echo "sing-box: ${core_ver}"
   echo "系统环境: $(uname -s)/$(uname -m) | init=${INIT_SYSTEM:-unknown} | pkg=${PKG_MANAGER:-unknown}"
   echo "服务状态: ${svc_state} | 配置检查: ${cfg_state}"
   echo "定时任务: 实时同步=${cron_sync} | 日常维护=${cron_daily}"
@@ -12326,8 +12422,8 @@ system_tools_menu() {
     echo -e "  ${C}3.${NC} 查看实时运行日志"
     echo -e "  ${C}4.${NC} 查看当前配置文件"
     echo -e "  ${C}5.${NC} 运行诊断与反馈摘要"
-    echo -e "  ${Y}6.${NC} 重置全部节点配置"
-    echo -e "  ${D}0. 返回主菜单${NC}"
+    echo -e "  ${R}6.${NC} 重置全部节点配置"
+    echo -e "  ${D}0. 返回${NC}"
     ui_hr
     local act
     read -r -p "请选择操作（回车返回）: " act
@@ -12362,15 +12458,14 @@ system_tools_menu() {
 main_menu() {
   ensure_local_script_entrypoint_once
 
-  # 首次运行冷启动引导：仅在未安装内核且本地无保留配置/用户数据时弹出，避免“仅卸载程序保留数据”后误导新装
+  # 首次运行冷启动引导：仅在未安装 sing-box 且本地无保留配置/用户数据时弹出，避免“仅卸载程序保留数据”后误导新装
   if [ -t 0 ] && [ -t 1 ] && { ! singbox_command_exists || ! is_script_managed_environment; } \
      && [ ! -s "$CONFIG_FILE" ] && [ ! -s "$USER_DB_FILE" ]; then
     while true; do
       clear
       print_rect_title "欢迎使用 Sing-box 管理面板  v${SCRIPT_VERSION}"
       echo ""
-      echo -e "  ${Y}检测到本机尚未安装 sing-box 内核${NC}"
-      echo -e "  ${D}安装完成后将自动引导你添加第一个节点${NC}"
+      echo -e "  ${Y}检测到本机尚未安装 sing-box${NC}"
       echo ""
       local choice
       read -r -p "  直接按回车立即安装（输入 m 进入完整菜单，q 退出）: " choice || exit 0
@@ -12397,37 +12492,32 @@ main_menu() {
     ui_hr
 
     # 计算状态角标
-    local user_badge="" install_badge="" service_badge=""
+    local user_badge="" install_badge=""
     if [ -s "$USER_DB_FILE" ] && has_cmd jq; then
       local disabled_cnt
       disabled_cnt="$(jq -r '[.users // {} | .[] | select(.enabled != true)] | length' "$USER_DB_FILE" 2>/dev/null || echo 0)"
-      [ "${disabled_cnt:-0}" -gt 0 ] && user_badge=" ${Y}(! ${disabled_cnt}人已停用)${NC}"
+      [ "${disabled_cnt:-0}" -gt 0 ] && user_badge="   ${Y}(! ${disabled_cnt}人已停用)${NC}"
     fi
     if [ -s "$UPSTREAM_TAG_CACHE_FILE" ] && has_cmd jq; then
       local cached_ver installed_ver
       cached_ver="$(get_cached_upstream_version 2>/dev/null || true)"
       installed_ver="$(get_installed_version 2>/dev/null || true)"
       if [ -n "$cached_ver" ] && [ -n "$installed_ver" ] && version_ge "$cached_ver" "$installed_ver" && [ "$cached_ver" != "$installed_ver" ]; then
-        install_badge=" ${Y}(↑ v${cached_ver})${NC}"
+        install_badge="   ${Y}(↑ v${cached_ver})${NC}"
       fi
-    fi
-    if ! singbox_service_active 2>/dev/null; then
-      service_badge=" ${Y}(! 服务未运行)${NC}"
     fi
 
     ui_section "核心功能"
-    echo -e "    ${C}1.${NC} 节点管理       ${D}安装 / 查看 / 删除协议节点${NC}"
-    echo -e "    ${C}2.${NC} 中转管理       ${D}全流量转发 / 按网站分流中转${NC}"
-    echo -e "    ${C}3.${NC} 用户管理       ${D}多用户管理 / 套餐限额 / 流量统计${NC}${user_badge}"
-    echo -e "    ${C}4.${NC} 导出配置       ${D}通用链接 / Clash / QX / 二维码${NC}"
+    echo -e "    ${C}1.${NC} 节点管理"
+    echo -e "    ${C}2.${NC} 中转管理"
+    echo -e "    ${C}3.${NC} 用户管理${user_badge}"
+    echo -e "    ${C}4.${NC} 导出配置"
 
-    ui_section "系统维护"
-    echo -e "    ${C}5.${NC} 安装与卸载     ${D}安装内核 / 检查更新 / 一键卸载${NC}${install_badge}"
-    echo -e "    ${C}6.${NC} 系统工具       ${D}重启服务 / 实时日志 / 配置管理${NC}${service_badge}"
-
-    ui_section "扩展功能（可选）"
-    echo -e "    ${C}7.${NC} WARP 分流      ${D}内置 Cloudflare WARP 指定网站分流${NC}"
-    echo -e "    ${C}8.${NC} Telegram Bot   ${D}查流量 / 到期提醒 / 远程管理${NC}"
+    ui_section "系统与扩展"
+    echo -e "    ${C}5.${NC} 安装与卸载${install_badge}"
+    echo -e "    ${C}6.${NC} 系统工具"
+    echo -e "    ${C}7.${NC} WARP 分流"
+    echo -e "    ${C}8.${NC} Telegram Bot"
     echo ""
     echo -e "    ${D}0. 退出${NC}"
     ui_hr

@@ -264,14 +264,30 @@ _export_build_node_lines() {
   return 0
 }
 
-# 渲染单个节点卡片（供刚安装完节点时立即输出：通用链接 + Clash + QX + 二维码）
+# 独立清屏二维码视图（导出页与装完节点展示页共用）
+show_qr_codes_page() {
+  local title="$1" qr_idx_file="$2"
+  local qr_id qr_label qr_uri _ret
+  clear
+  print_rect_title "${title} › 二维码"
+  while IFS=$'\x01' read -r qr_id qr_label qr_uri; do
+    [ -n "$qr_uri" ] || continue
+    echo -e "\n${C}▸ ${qr_label}${NC}"
+    print_terminal_qr "$qr_uri" || true
+  done < "$qr_idx_file"
+  echo ""
+  ui_hr
+  read -r -p "按回车返回: " _ret || true
+}
+
+# 渲染单个节点卡片（只输出链接，不直接刷二维码；可选把可扫码项追加到 $4 文件）
 export_single_node_after_install() {
-  local json="$1" entry_key="$2" meta_json="${3:-}"
+  local json="$1" entry_key="$2" meta_json="${3:-}" qr_out_file="${4:-}"
   [ -n "$meta_json" ] || meta_json="$(meta_load 2>/dev/null || echo '{}')"
   ensure_public_ip_cached 0
   local ip="${_CACHED_PUBLIC_IP:-IP}"
   if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
-    warn "未能获取本机公网 IP，暂不生成链接与二维码；可稍后在「导出配置」中按 r 刷新重试。"
+    warn "未能获取本机公网 IP，暂不生成链接；请检查网络后在「导出配置」中查看。"
     return 0
   fi
   local host_fmt
@@ -302,7 +318,7 @@ export_single_node_after_install() {
   fi
 
   if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
-    echo -e "\n${C}▸ ${name}${NC} ${D}（落地机中转对接串，直接复制粘贴到中转机）${NC}"
+    echo -e "\n${C}▸ ${name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
     echo -e "  ${G}${_EXP_LINK}${NC}"
     return 0
   fi
@@ -311,10 +327,68 @@ export_single_node_after_install() {
   [ -n "$_EXP_LINK" ]  && echo -e "  ${D}通用${NC}  ${_EXP_LINK}"
   [ -n "$_EXP_CLASH" ] && echo -e "  ${D}Clash${NC} ${_EXP_CLASH}"
   [ -n "$_EXP_QX" ]    && echo -e "  ${D}QX${NC}    ${_EXP_QX}"
-  if [ -n "$_EXP_LINK" ] && [ -t 1 ]; then
-    echo ""
-    print_terminal_qr "$_EXP_LINK" || true
+  if [ -n "$qr_out_file" ] && [ -n "$_EXP_LINK" ]; then
+    printf '0\x01%s\x01%s\n' "$name" "$_EXP_LINK" >> "$qr_out_file"
   fi
+}
+
+# 装完节点后统一展示本次新增节点链接（默认不显示二维码，按 m 进入独立二维码页）
+export_nodes_after_install() {
+  local json="$1" meta_json="$2"
+  shift 2
+  local -a keys=("$@")
+  [ "${#keys[@]}" -gt 0 ] || return 0
+
+  local qr_tmp body_tmp k act
+  qr_tmp="$(mktemp)"
+  body_tmp="$(mktemp)"
+  _after_install_cleanup() {
+    rm -f "$qr_tmp" "$body_tmp" >/dev/null 2>&1 || true
+  }
+  trap '_after_install_cleanup; trap - RETURN' RETURN
+
+  for k in "${keys[@]}"; do
+    export_single_node_after_install "$json" "$k" "$meta_json" "$qr_tmp" >> "$body_tmp" || true
+  done
+
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    cat "$body_tmp"
+    echo ""
+    return 0
+  fi
+
+  if [ ! -s "$qr_tmp" ]; then
+    cat "$body_tmp"
+    echo ""
+    pause
+    return 0
+  fi
+
+  local first_render=1
+  while true; do
+    if [ "$first_render" -eq 1 ]; then
+      first_render=0
+      cat "$body_tmp"
+    else
+      clear
+      print_rect_title "节点管理 › 新增节点配置"
+      cat "$body_tmp"
+    fi
+    echo ""
+    ui_hr
+    read -r -p "输入 m 查看二维码，回车返回: " act || return 0
+    act="$(trim_ws "${act:-}")"
+    case "$act" in
+      ""|0|q|Q) return 0 ;;
+      m|M)
+        show_qr_codes_page "新增节点配置" "$qr_tmp"
+        ;;
+      *)
+        warn "无效输入：$act"
+        sleep 1
+        ;;
+    esac
+  done
 }
 
 # ---------- 主导出函数 ----------
@@ -353,7 +427,7 @@ export_configs() {
   # 缺少公网 IP 时绝不输出字面量 IP 假链接和废二维码
   if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
     clear
-    print_rect_title "导出节点配置"
+    print_rect_title "导出配置"
     echo ""
     err "未能获取本机公网 IP，暂未生成链接和二维码。"
     warn "请检查服务器网络连接后重试。"
@@ -388,7 +462,13 @@ export_configs() {
     rm -f "$user_dir"/*.tmp 2>/dev/null || true
 
     clear
-    print_rect_title "导出节点配置"
+    local _page_title="导出配置"
+    if [ "$filter_user" = "admin" ]; then
+      _page_title="导出配置 › 管理员"
+    elif [ -n "$filter_user" ]; then
+      _page_title="导出配置 › ${filter_user}"
+    fi
+    print_rect_title "$_page_title"
 
     # 若指定导出某个已停用用户，显式提醒避免误以为当前可直接连
     if [ -n "$filter_user" ] && [ -n "$db_json" ]; then
@@ -454,7 +534,7 @@ export_configs() {
 
       if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
         {
-          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串）${NC}"
+          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
           echo -e "  ${D}对接串${NC} ${_EXP_LINK}"
         } >> "$target_file"
         continue
@@ -535,10 +615,10 @@ export_configs() {
       break
     fi
 
-    # 交互模式：数字切换用户，m 展示当前用户的全部二维码
+    # 交互模式：数字切换用户，m 进入独立清屏二维码页
     if [ "$can_switch_users" -eq 1 ]; then
       ui_hr
-      local u_idx=2 u_name switch_line="" cur_mark=""
+      local u_idx=2 u_name cur_mark=""
       [ "$filter_user" = "admin" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
       echo -e "  ${C}1.${NC} 管理员 ${cur_mark}"
       for u_name in "${biz_users[@]}"; do
@@ -546,11 +626,9 @@ export_configs() {
         echo -e "  ${C}${u_idx}.${NC} ${u_name} ${cur_mark}"
         u_idx=$((u_idx + 1))
       done
-      [ -z "$filter_user" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
-      echo -e "  ${C}a.${NC} 全部用户 ${cur_mark}"
     fi
 
-    local act qr_id qr_label qr_uri switched=0
+    local act switched=0
     while true; do
       ui_hr
       if [ "$can_switch_users" -eq 1 ]; then
@@ -565,21 +643,10 @@ export_configs() {
           if [ "$qr_seq" -le 0 ]; then
             warn "当前暂无可生成二维码的节点。"
           else
-            while IFS=$'\x01' read -r qr_id qr_label qr_uri; do
-              [ -n "$qr_uri" ] || continue
-              echo -e "\n${C}▸ ${qr_label}${NC}"
-              print_terminal_qr "$qr_uri" || true
-            done < "$qr_idx_file"
-            echo ""
-          fi
-          ;;
-        a|A)
-          if [ "$can_switch_users" -eq 1 ]; then
-            filter_user=""
+            show_qr_codes_page "$_page_title" "$qr_idx_file"
             switched=1
             break
           fi
-          warn "无效输入：$act"
           ;;
         *)
           if [ "$can_switch_users" -eq 1 ] && [[ "$act" =~ ^[0-9]+$ ]]; then

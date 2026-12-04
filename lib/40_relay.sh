@@ -778,11 +778,10 @@ relay_custom_rule_menu() {
   init_manager_env || return 1
   json="$(config_load)"
   clear
-  print_rect_title "自定义网站规则"
-  echo "请先在以下页面查找规则名："
-  echo "$RELAY_RULE_LOOKUP_URL"
-  echo
-  echo "例如：openai 或 geosite-openai 或 geosite-openai.srs"
+  print_rect_title "中转管理 › 自定义网站规则"
+  echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将转发至所选落地机。${NC}"
+  echo -e "  ${D}规则列表：${RELAY_RULE_LOOKUP_URL}${NC}"
+  echo ""
   read -r -p "请输入规则名（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   file="$(relay_normalize_rule_file "$raw")" || { pause; return 1; }
@@ -843,8 +842,7 @@ relay_delete() {
   fi
 
   clear
-  print_rect_title "删除中转规则"
-  relay_hr
+  print_rect_title "中转管理 › 删除中转规则"
   local i=1
   if [ ${#node_lines[@]} -gt 0 ]; then
     echo "全部流量转发至落地机："
@@ -1000,25 +998,24 @@ manage_relay_nodes() {
       echo "  $line"
     done < <(split_rule_overview_lines)
     relay_hr
-    echo "----- 全部流量转发至落地机 -----"
-    echo -e "  ${C}1.${NC} 本机作为中转机"
-    echo
-    echo "----- 部分流量转发至落地机 -----"
-    echo -e "  ${C}2.${NC} AI 服务"
-    echo -e "  ${C}3.${NC} Google"
-    echo -e "  ${C}4.${NC} Netflix"
-    echo -e "  ${C}5.${NC} Disney+"
-    echo -e "  ${C}6.${NC} YouTube"
-    echo -e "  ${C}7.${NC} TikTok"
-    echo -e "  ${C}8.${NC} 自定义网站规则"
+    ui_section "全部流量转发至落地机"
+    echo -e "    ${C}1.${NC} 本机作为中转机"
+    ui_section "部分流量转发至落地机"
+    echo -e "    ${C}2.${NC} AI 服务"
+    echo -e "    ${C}3.${NC} Google"
+    echo -e "    ${C}4.${NC} Netflix"
+    echo -e "    ${C}5.${NC} Disney+"
+    echo -e "    ${C}6.${NC} YouTube"
+    echo -e "    ${C}7.${NC} TikTok"
+    echo -e "    ${C}8.${NC} 自定义网站规则"
     count="$(relay_rules_count)"
     if [ "$count" -gt 0 ] || relay_list_table "$json" | awk 'NF {found=1} END {exit !found}'; then
-      echo -e "  ${C}9.${NC} 删除中转规则"
+      echo -e "    ${R}9.${NC} 删除中转规则"
     fi
-    echo -e "  ${R}0.${NC} 返回主菜单"
-    echo
-    echo "2-7支持用+连接，例如：2+4+7"
-    read -r -p "请选择操作: " act
+    echo -e "    ${D}0. 返回${NC}"
+    ui_hr
+    echo -e "  ${D}提示：2-7 支持多选（如 2+4+7）${NC}"
+    read -r -p "请选择操作（回车返回）: " act
     case "${act:-}" in
       1) relay_add || true ;;
       8) relay_custom_rule_menu || true ;;

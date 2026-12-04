@@ -571,7 +571,7 @@ prepare_script_runtime() {
 
 install_or_update_singbox() {
   clear
-  print_rect_title "安装 / 更新 sing-box"
+  print_rect_title "安装与卸载 › 安装 / 更新 sing-box"
 
   ui_step 1 5 "准备环境与检查版本"
   ensure_deps_for_installer || { pause; return 1; }
@@ -657,10 +657,10 @@ install_or_update_singbox() {
   download_url="${base_url}/${file}"
   sha_url="${base_url}/sha256sum.txt"
 
-  ui_step 2 5 "下载 sing-box 内核"
+  ui_step 2 5 "下载 sing-box"
   if ! download_file "$download_url" "$tmp_dir/$file" 20 3 "下载 sing-box"; then
     rm -rf "$tmp_dir"
-    err "内核下载失败，请检查网络连接后重试。"
+    err "sing-box 下载失败，请检查网络连接后重试。"
     pause
     return 1
   fi
@@ -702,7 +702,7 @@ install_or_update_singbox() {
   chmod +x "$tmp_dir/sing-box" 2>/dev/null || true
   if ! "$tmp_dir/sing-box" version 2>/dev/null | grep -q 'with_v2ray_api'; then
     rm -rf "$tmp_dir"
-    err "下载的内核不支持流量统计，已取消替换。"
+    err "下载的 sing-box 不支持流量统计，已取消替换。"
     if [ "$PKG_MANAGER" = "apk" ]; then
       warn "Alpine 系统如果提示无法运行，请先执行：apk add gcompat"
     fi
@@ -718,8 +718,8 @@ install_or_update_singbox() {
     return 1
   fi
 
-  ui_step 5 5 "写入内核并启动服务"
-  if ! run_with_spinner "正在部署内核并验证服务运行..." with_manager_lock install_candidate_singbox "$tmp_dir/sing-box" "$tag"; then
+  ui_step 5 5 "写入 sing-box 并启动服务"
+  if ! run_with_spinner "正在部署 sing-box 并验证服务运行..." with_manager_lock install_candidate_singbox "$tmp_dir/sing-box" "$tag"; then
     rm -rf "$tmp_dir"
     pause
     return 1
@@ -769,7 +769,7 @@ install_candidate_singbox() {
   fi
   if ! "$candidate" check -c "$next_config"; then
     rm -f "$next_config"
-    err "新内核不接受当前配置，正式文件未替换。"
+    err "新版 sing-box 不接受当前配置，正式文件未替换。"
     return 1
   fi
   sync_user_usage_counters || { rm -f "$next_config"; return 1; }
@@ -797,7 +797,7 @@ install_candidate_singbox() {
       prepare_script_runtime && _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
       mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then
     if [ "$had_bin" = 1 ]; then
-      mv -f "$old_bin" "${SINGBOX_BIN}.bak" || warn "旧内核保留于 $old_bin"
+      mv -f "$old_bin" "${SINGBOX_BIN}.bak" || warn "旧版 sing-box 保留于 $old_bin"
     else
       rm -f "$old_bin"
     fi
@@ -812,7 +812,7 @@ install_candidate_singbox() {
     esac
     return 0
   fi
-  err "升级未通过运行检查，正在恢复旧内核及配置。"
+  err "升级未通过运行检查，正在恢复旧版 sing-box 及配置。"
   rm -f "$next_bin" "$next_config" "$stamp_tmp"
   if [ "$had_config" = 1 ]; then
     mv -f "$old_config" "$CONFIG_FILE" || { err "配置回滚失败，备份：$old_config"; return 1; }
@@ -820,8 +820,8 @@ install_candidate_singbox() {
     rm -f "$CONFIG_FILE" "$old_config"
   fi
   if [ "$had_bin" = 1 ]; then
-    mv -f "$old_bin" "$SINGBOX_BIN" || { err "内核回滚失败，备份：$old_bin"; return 1; }
-    _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧内核恢复后启动失败，请检查服务日志。"
+    mv -f "$old_bin" "$SINGBOX_BIN" || { err "sing-box 回滚失败，备份：$old_bin"; return 1; }
+    _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧版 sing-box 恢复后启动失败，请检查服务日志。"
   else
     case "$INIT_SYSTEM" in
       systemd) systemctl stop sing-box >/dev/null 2>&1 || true ;;
@@ -1051,7 +1051,7 @@ chrony_repair_service() {
 sync_system_time_chrony() {
   require_root
   clear
-  echo -e "${R}--- 一键同步系统时间 ---${NC}"
+  print_rect_title "系统工具 › 同步系统时间"
   if ! has_cmd chronyc; then
     warn "未检测到 chrony，开始安装..."
     install_pkg chrony || { err "chrony 安装失败。"; pause; return 1; }
@@ -1173,11 +1173,10 @@ _uninstall_core_runtime() {
 uninstall_singbox_keep_config() {
   require_root
   clear
-  print_rect_title "卸载 sing-box"
-  echo ""
-  echo -e "  ${C}1.${NC} 仅卸载程序（保留节点配置与用户数据，方便重装）"
-  echo -e "  ${R}2.${NC} 彻底卸载并清空全部数据（删除配置、用户、日志、端口跳跃规则与脚本）"
-  echo -e "  ${D}0. 返回上一级${NC}"
+  print_rect_title "安装与卸载 › 卸载 sing-box"
+  echo -e "  ${C}1.${NC} 仅卸载程序（保留配置与用户数据）"
+  echo -e "  ${R}2.${NC} 彻底卸载并清空全部数据"
+  echo -e "  ${D}0. 返回${NC}"
   ui_hr
   local mode
   read -r -p "请选择卸载方式（回车返回）: " mode
@@ -1211,18 +1210,18 @@ uninstall_singbox_keep_config() {
 install_and_uninstall_menu() {
   while true; do
     clear
-    print_rect_title "安装 / 更新 / 卸载"
+    print_rect_title "安装与卸载"
     printf '  %b脚本版本：%b%bv%s%b\n' "$D" "$NC" "$C" "$SCRIPT_VERSION" "$NC"
     singbox_status_summary
     ui_hr
-    local core_action_label="安装 sing-box 内核"
+    local core_action_label="安装 sing-box"
     if singbox_command_exists; then
-      core_action_label="更新 sing-box 内核"
+      core_action_label="更新 sing-box"
     fi
     echo -e "  ${C}1.${NC} ${core_action_label}"
     echo -e "  ${C}2.${NC} 更新脚本"
     echo -e "  ${R}3.${NC} 卸载 sing-box"
-    echo -e "  ${D}0. 返回主菜单${NC}"
+    echo -e "  ${D}0. 返回${NC}"
     ui_hr
     local opt
     read -r -p "请选择操作（回车返回）: " opt

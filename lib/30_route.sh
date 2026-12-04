@@ -461,15 +461,17 @@ route_rebuild(){
   [ -n "$meta_json" ] || meta_json="$(meta_load)"
 
   if echo "$meta_json" | jq -e . >/dev/null 2>&1; then
-    warp_mode="$(echo "$meta_json" | jq -r 'if (.warp.mode // "off") == "rules" then "rules" else "off" end' 2>/dev/null || echo "off")"
-    warp_tags_json="$(echo "$meta_json" | jq -c '
-      [
-        .warp.rules[]?
-        | (.file // "") as $file
-        | select($file != "")
-        | "relay-" + (($file | sub("\\.srs$"; "")) | gsub("[^A-Za-z0-9_-]"; "-"))
-      ] | unique
-    ' 2>/dev/null || echo '[]')"
+    warp_mode="$(echo "$meta_json" | jq -r 'if (.warp.mode // "off") == "all" then "all" elif (.warp.mode // "off") == "rules" then "rules" else "off" end' 2>/dev/null || echo "off")"
+    if [ "$warp_mode" = "rules" ]; then
+      warp_tags_json="$(echo "$meta_json" | jq -c '
+        [
+          .warp.rules[]?
+          | (.file // "") as $file
+          | select($file != "")
+          | "relay-" + (($file | sub("\\.srs$"; "")) | gsub("[^A-Za-z0-9_-]"; "-"))
+        ] | unique
+      ' 2>/dev/null || echo '[]')"
+    fi
   fi
   if ! echo "$normalized" | jq -e '((.outbounds // []) + (.endpoints // []))[]? | select((.tag // "") == "warp")' >/dev/null 2>&1; then
     warp_mode="off"
@@ -552,13 +554,14 @@ route_rebuild(){
     --argjson relay "$relay_pairs_json" \
     --argjson kept "$preserved_rules_json" \
     --argjson relay_rule_groups "$relay_available_groups_json" \
-    --argjson warp_tags "$warp_available_tags_json" '
+    --argjson warp_tags "$warp_available_tags_json" \
+    --arg warp_mode "$warp_mode" '
     .route.rules = (
       ($kept // [])
       + (($relay // []) | group_by(.o) | map({auth_user:(map(.u) | unique | sort), outbound:.[0].o}))
       + (if ($core_auth | length) > 0 then (($relay_rule_groups // []) | map(select((.tags // []) | length > 0) | {auth_user:($core_auth | unique | sort),rule_set:(.tags | unique | sort),outbound:.o})) else [] end)
-      + (if (($core_auth | length) > 0 and ($warp_tags | length) > 0) then [{auth_user:($core_auth | unique | sort),rule_set:$warp_tags,outbound:"warp"}] else [] end)
-      + (if ($core_auth | length) > 0 then [{auth_user:($core_auth | unique | sort),outbound:"direct"}] else [] end)
+      + (if (($core_auth | length) > 0 and $warp_mode == "rules" and ($warp_tags | length) > 0) then [{auth_user:($core_auth | unique | sort),rule_set:$warp_tags,outbound:"warp"}] else [] end)
+      + (if ($core_auth | length) > 0 then [{auth_user:($core_auth | unique | sort),outbound:(if $warp_mode == "all" then "warp" else "direct" end)}] else [] end)
     )
     # 保留规则的完整条件和顺序；生成的用户列表已在上面 unique。
     # 不可用 outbound/auth_user/rule_set 三字段对用户规则做全局去重。

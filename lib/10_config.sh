@@ -439,7 +439,7 @@ _config_apply_body() {
   if ! sing-box check -c "$tmp_file" >/dev/null 2>&1; then
     local _check_err
     _check_err="$(sing-box check -c "$tmp_file" 2>&1 | head -n 6)"
-    err "新配置未通过内核校验，已保留原配置，当前服务不受影响。"
+    err "新配置未通过 sing-box 校验，已保留原配置，当前服务不受影响。"
     warn "建议：检查刚输入的端口、域名或规则参数是否正确。"
     [ -n "$_check_err" ] && printf '%s\n' "$_check_err" | sed "s/^/  /" >&2
     rm -f "$tmp_file" >/dev/null 2>&1 || true
@@ -542,7 +542,7 @@ init_manager_env() {
   has_cmd sing-box || { err "未找到 sing-box，请先安装。"; return 1; }
   local core_version
   core_version="$(sing-box version | awk '/^sing-box version / {print $3; exit}')"
-  version_ge "$core_version" "1.14.0" || { err "此脚本需要 sing-box 1.14.0 或更新版本，请先在安装/更新菜单升级内核。"; return 1; }
+  version_ge "$core_version" "1.14.0" || { err "此脚本需要 sing-box 1.14.0 或更新版本，请先在「安装与卸载」中更新 sing-box。"; return 1; }
   [ "$INIT_SYSTEM" = "unknown" ] && { err "未识别的 init 系统（需要 systemd 或 OpenRC）。"; return 1; }
   config_ensure_exists || return 1
   ensure_manager_file_permissions

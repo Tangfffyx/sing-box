@@ -268,6 +268,15 @@ test_v71_fixes() {
   rebuilt="$(route_rebuild "$projected" '{"warp":{"mode":"rules","rules":[{"file":"geosite-google.srs"}]}}')"
   assert_json "$rebuilt" '[.route.rules[] | select(.outbound == "warp")] | length == 1'
 
+  # WARP 全局模式（mode=all）：默认直连出口改为 warp，添加网站规则时自动切回 rules
+  local projected_all rebuilt_all switched_warp
+  projected_all="$(warp_config_project_json "$base" '[]' true 0 "$acc")"
+  rebuilt_all="$(route_rebuild "$projected_all" '{"warp":{"mode":"all","rules":[]}}')"
+  assert_json "$rebuilt_all" '[.route.rules[] | select(.outbound == "warp" and (.rule_set? == null))] | length == 1'
+  assert_json "$rebuilt_all" '[.route.rules[] | select(.outbound == "direct")] | length == 0'
+  switched_warp="$(warp_rule_add_meta_to_json '{"mode":"all","rules":[]}' "Google" "geosite-google.srs")"
+  assert_json "$switched_warp" '.mode == "rules" and (.rules | length == 1)'
+
   # 3. IPv6 host 格式化 & 冷启动目标函数存在
   [ "$(format_host_for_uri "2001:db8::1")" = "[2001:db8::1]" ]
   [ "$(format_host_for_uri "1.2.3.4")" = "1.2.3.4" ]
