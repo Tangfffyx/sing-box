@@ -191,10 +191,10 @@ choose_tls_domain() {
   if [ "$mode" = "reality" ]; then
     ui_echo "  ${C}1.${NC} 自动测速选择推荐域名（推荐，真实握手测速）"
     ui_echo "  ${C}2.${NC} 手动输入域名"
-    read -r -p "请选择域名填写方式（回车默认 1）: " choice
+    read -r -p "  请选择域名填写方式（回车默认 1）: " choice
     case "${choice:-1}" in
       2)
-        read -r -p "请输入${proto_label}域名（回车返回）: " manual
+        read -r -p "  请输入${proto_label}域名（回车返回）: " manual
         manual="$(trim_ws "${manual:-}")"
         if [ -z "$manual" ]; then
           warn "输入无效，已返回上一级。"
@@ -230,7 +230,7 @@ choose_tls_domain() {
     # 自签证书协议无需真实握手，直接随机挑选一个推荐域名或允许手动输入
     local suggested
     suggested="$(random_pick_tls_domain)"
-    read -r -p "伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
+    read -r -p "  伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
     manual="$(trim_ws "${manual:-}")"
     [ -n "$manual" ] || manual="$suggested"
     param_echo "SNI" "$manual"

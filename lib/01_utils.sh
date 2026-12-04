@@ -480,6 +480,7 @@ ensure_public_ip_cached() {
 
 ask_confirm_yes() {
   local prompt="${1:-输入 yes 确认继续（直接回车取消）: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -488,6 +489,7 @@ ask_confirm_yes() {
 
 ask_confirm_yn() {
   local prompt="${1:-确认继续吗？[y/N]: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -496,6 +498,7 @@ ask_confirm_yn() {
 
 ask_confirm_default_yes() {
   local prompt="${1:-是否继续？[Y/n]: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -538,6 +541,7 @@ is_valid_port() {
 
 ask_port_or_return() {
   local prompt="$1" default="$2" outvar="$3"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local val
   while true; do
     read -r -p "$prompt" val || return 1

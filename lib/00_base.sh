@@ -65,10 +65,10 @@ UI_BAR='\033[48;5;24m\033[1;97m' # 深海靛蓝实底 + 纯白粗字（通栏顶
 NC='\033[0m'
 
 # -------------------- 日志/UI 函数 --------------------
-say()  { echo -e "${C}•${NC} $*"; }
-ok()   { echo -e "${G}✓${NC} $*"; }
-warn() { echo -e "${Y}!${NC} $*" >&2; }
-err()  { echo -e "${R}✗${NC} $*" >&2; }
+say()  { echo -e "  ${C}•${NC} $*"; }
+ok()   { echo -e "  ${G}✓${NC} $*"; }
+warn() { echo -e "  ${Y}!${NC} $*" >&2; }
+err()  { echo -e "  ${R}✗${NC} $*" >&2; }
 ui_error_friendly() {
   local summary="$1" advice="${2:-}" detail="${3:-}"
   err "$summary"
@@ -77,7 +77,7 @@ ui_error_friendly() {
     echo -e "  ${D}技术详情：${detail}${NC}" >&2
   fi
 }
-pause(){ read -r -n 1 -p "按任意键继续..." || true; echo ""; }
+pause(){ read -r -n 1 -p "  按任意键继续..." || true; echo ""; }
 ui_echo(){ printf '%b\n' "$*" >&2; }
 
 ui_hr() {

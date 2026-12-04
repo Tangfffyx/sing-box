@@ -42,6 +42,7 @@ protocol_entry_table() {
 
 prompt_password_or_return() {
   local prompt="${1:-Password（回车随机生成）: }" outvar="$2" val
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   read -r -p "$prompt" val
   printf -v "$outvar" '%s' "${val:-}"
   return 0
@@ -49,7 +50,7 @@ prompt_password_or_return() {
 
 prompt_ss2022_password_or_return() {
   local outvar="$1" val
-  read -r -p "Password（回车随机生成）: " val
+  read -r -p "  Password（回车随机生成）: " val
   if [ -n "${val:-}" ] && ! ss2022_prepare_password_pair "$val" >/dev/null 2>&1; then
     warn "Shadowsocks 2022 Password 必须是解码后 16 字节的 base64；如需分别设置服务端/用户密码，请使用 base64:base64。"
     return 1
@@ -234,15 +235,15 @@ protocol_install_menu() {
   local -a hy2_meta_ranges=()
   local -a hy2_old_ranges=()
   local i=1 proto desc
-  echo -e "\n${W}可安装的协议${NC} ${D}（支持多选，用 + 连接，如 1+3）${NC}"
-  ui_hr
+  echo -e "\n  ${W}可安装的协议${NC} ${D}（支持多选，用 + 连接，如 1+3）${NC}"
+  ui_thin_hr 46
   for proto in "${INSTALLABLE_PROTOCOLS[@]}"; do
     desc="${PROTO_DESC[$proto]:-}"
     printf '  %b%d.%b %-15s %b%s%b\n' "$C" "$i" "$NC" "$proto" "$D" "$desc" "$NC"
     i=$((i+1))
   done
-  ui_hr
-  read -r -p "请输入协议编号（回车返回）: " sel
+  ui_thin_hr 46
+  read -r -p "  请输入协议编号（回车返回）: " sel
   [ -z "${sel:-}" ] && return 0
   mapfile -t choice_arr < <(parse_plus_selections "${sel:-}")
   [ ${#choice_arr[@]} -eq 0 ] && return 0
@@ -266,7 +267,7 @@ protocol_install_menu() {
 
   local install_mode="fast" mode_ans
   echo ""
-  read -r -p "直接回车 = 极速配置（全自动选端口/密钥/推荐域名），输入 c = 自定义参数: " mode_ans
+  read -r -p "  直接回车 = 极速配置（全自动选端口/密钥/推荐域名），输入 c = 自定义参数: " mode_ans
   mode_ans="$(trim_ws "${mode_ans:-}")"
   if [[ "${mode_ans,,}" == "c" ]]; then
     install_mode="custom"
@@ -307,7 +308,7 @@ protocol_install_menu() {
         else
           install_pick_port vless-reality "Reality 监听端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
           port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-          read -r -p "Private Key（回车自动生成）: " priv
+          read -r -p "  Private Key（回车自动生成）: " priv
           pub=""
           if [ -z "$priv" ]; then
             generated_pair="$(generate_reality_keypair_auto 2>/dev/null || true)"
@@ -321,14 +322,14 @@ protocol_install_menu() {
             param_echo "Private Key" "$priv"
             param_echo "Public Key" "$pub"
           else
-            read -r -p "Public Key（必填，与 Private Key 配对，回车返回）: " pub
+            read -r -p "  Public Key（必填，与 Private Key 配对，回车返回）: " pub
             if [ -z "$pub" ]; then
               warn "手动输入 Private Key 时必须同时提供 Public Key，已返回上一级。"
               pause
               return 0
             fi
           fi
-          read -r -p "Short ID (回车随机生成8位hex): " sid
+          read -r -p "  Short ID (回车随机生成8位hex): " sid
           if [ -z "$sid" ]; then
             sid="$(openssl rand -hex 4 2>/dev/null || true)"
             if [ -z "$sid" ]; then sid="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"; fi
@@ -393,7 +394,7 @@ protocol_install_menu() {
           sni="$(choose_tls_domain "Hysteria2" "selfsigned")" || return 0
           prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
           # 混淆：默认 gecko，可切 salamander 或不启用；混淆密码与认证密码分开两个。
-          read -r -p "混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
+          read -r -p "  混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
           case "${obfs_choice:-1}" in
             2) obfs_type="salamander" ;;
             3) obfs_type="" ;;
@@ -409,12 +410,12 @@ protocol_install_menu() {
           # 端口跳跃：默认开，范围默认 42310-45545；sing-box 只监听 UDP 443，跳跃靠防火墙重定向。
           hop_enabled=1
           hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
-          read -r -p "启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
+          read -r -p "  启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
           if [[ "${hop_answer:-}" =~ ^[Nn]$ ]]; then
             hop_enabled=0
           else
             while true; do
-              read -r -p "端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
+              read -r -p "  端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
               hop_range="${hop_range:-${hop_start}-${hop_end}}"
               if ! hy2_parse_hop_range "$hop_range"; then
                 warn "范围格式不对，应为 起始-结束，如 42310-45545。"
@@ -740,14 +741,15 @@ protocol_remove_menu() {
     pause
     return 0
   fi
-  echo -e "\n${R}已安装协议如下（多个用 + 连接，如 1+2）:${NC}"
+  echo -e "\n  ${R}已安装节点（多个用 + 连接，如 1+2）${NC}"
   local i=1
   for line in "${lines[@]}"; do
     IFS=$'\x01' read -r entry_key type port <<< "$line"
-    echo -e " [$i] ${entry_key}"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${entry_key}${NC}"
     i=$((i+1))
   done
-  read -r -p "请输入要卸载的协议编号（回车返回）: " sel
+  echo ""
+  read -r -p "  请输入要卸载的编号（回车返回）: " sel
   mapfile -t choice_arr < <(parse_plus_selections "${sel:-}")
   [ ${#choice_arr[@]} -eq 0 ] && { warn "未选择任何协议。"; pause; return 0; }
 
@@ -1108,7 +1110,7 @@ singbox_restart() {
   if singbox_service_active && declare -F user_db_exists >/dev/null 2>&1 && user_db_exists; then
     run_with_spinner "重启前结算当前流量..." sync_user_usage_counters || true
   fi
-  if run_with_spinner "正在重启 sing-box 并检查状态..." reload_or_restart_singbox_safe; then
+  if _CONFIG_FORCE_RESTART=1 run_with_spinner "正在重启 sing-box 并检查状态..." reload_or_restart_singbox_safe; then
     ui_flash_ok "sing-box 已重启并运行正常。"
   else
     err "重启失败，请查看实时日志排查原因。"

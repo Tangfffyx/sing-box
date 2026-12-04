@@ -157,12 +157,12 @@ export_collect_context() {
   inventory="$(protocol_entry_inventory "$json")"
 
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vless-ws" {found=1} END{exit !found}'; then
-    read -r -p "请输入 vless-ws 域名（默认: example.com）: " ws_domain
+    read -r -p "  请输入 vless-ws 域名（默认: example.com）: " ws_domain
     ws_domain="$(trim_ws "${ws_domain:-}")"
     ws_domain="${ws_domain:-example.com}"
   fi
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vmess-ws" {found=1} END{exit !found}'; then
-    read -r -p "请输入 vmess-ws 域名（默认: example.com）: " vm_domain
+    read -r -p "  请输入 vmess-ws 域名（默认: example.com）: " vm_domain
     vm_domain="$(trim_ws "${vm_domain:-}")"
     vm_domain="${vm_domain:-example.com}"
   fi
@@ -421,11 +421,7 @@ export_configs() {
   # 缺少公网 IP 时绝不输出字面量 IP 假链接和废二维码
   if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
     clear
-    if [ "$locked_user" -eq 1 ] && [ -n "$filter_user" ]; then
-      print_rect_title "导出配置 · ${filter_user}" 50
-    else
-      print_rect_title "导出配置" 50
-    fi
+    print_rect_title "导出配置" 50
     err "未能获取本机公网 IP，暂未生成链接和二维码。"
     warn "请检查服务器网络连接后重试。"
     pause
@@ -459,11 +455,7 @@ export_configs() {
     rm -f "$user_dir"/*.tmp 2>/dev/null || true
 
     clear
-    if [ "$locked_user" -eq 1 ] && [ -n "$filter_user" ]; then
-      print_rect_title "导出配置 · ${filter_user}" 50
-    else
-      print_rect_title "导出配置" 50
-    fi
+    print_rect_title "导出配置" 50
 
     # 若指定导出某个已停用用户，显式提醒避免误以为当前可直接连
     if [ -n "$filter_user" ] && [ -n "$db_json" ]; then

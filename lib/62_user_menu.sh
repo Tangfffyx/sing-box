@@ -6,7 +6,7 @@
 # ============================================================
 
 user_package_invalid_return() {
-  ui_echo "${Y}[WARN]${NC} 输入无效，未作修改，已返回上一级。"
+  ui_echo "  ${Y}!${NC} 输入无效，未作修改，已返回。"
 }
 
 show_user_status_table() {
@@ -235,7 +235,7 @@ show_user_detail_card() {
   col_manual="$(pad_display_text "${D}修正${NC} ${C}$(format_bytes_human "$manual")${NC}" 18)"
   col_total="${D}合计${NC} ${W}$(format_bytes_human "$total")${NC}"
 
-  ui_kv_line "用户状态" "$st_txt"
+  ui_kv_line "用户状态" "${W}${username}${NC}  ${st_txt}"
   ui_kv_line "流量上限" "${W}${quota_txt}${NC}"
   ui_kv_line "账期设置" "${col_reset}${col_expire}"
   ui_kv_line "流量明细" "${col_up}${col_down}${col_manual}${col_total}"
@@ -262,19 +262,17 @@ show_user_summary_box() {
 prompt_reset_day() {
   local outvar="$1" val
   while true; do
-    ui_echo "0  不重置"
-    ui_echo "1-29 指定日期"
-    ui_echo "32 月底"
-    read -r -p "请输入重置日: " val
+    ui_echo "  ${D}0 不重置 · 1-29 指定日期 · 32 月底${NC}"
+    read -r -p "  请输入重置日: " val
     case "$val" in
       0|32) printf -v "$outvar" '%s' "$val"; return 0 ;;
-      '') ui_echo "${Y}[WARN]${NC} 请输入 0、1-29 或 32。" ;;
+      '') ui_echo "  ${Y}!${NC} 请输入 0、1-29 或 32。" ;;
       *)
         if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ] && [ "$val" -le 29 ]; then
           printf -v "$outvar" '%s' "$val"
           return 0
         fi
-        ui_echo "${Y}[WARN]${NC} 请输入 0、1-29 或 32。"
+        ui_echo "  ${Y}!${NC} 请输入 0、1-29 或 32。"
         ;;
     esac
   done
@@ -284,7 +282,7 @@ prompt_expire_date() {
   local outvar="$1" val norm today
   today="$(user_today_date 2>/dev/null || date +%F)"
   while true; do
-    read -r -p "请输入到期日期（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val || return 1
+    read -r -p "  请输入到期日（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val || return 1
     val="$(trim_ws "${val:-}")"
     if [ -z "$val" ]; then
       return 1
@@ -295,13 +293,13 @@ prompt_expire_date() {
     fi
     if norm="$(normalize_ymd_date "$val")"; then
       if [[ ! "$norm" > "$today" ]]; then
-        ui_echo "${Y}[WARN]${NC} 到期日期必须晚于今天（今天为 ${today}），输入 0 表示永久，请重新输入。"
+        ui_echo "  ${Y}!${NC} 到期日必须晚于今天（今天为 ${today}），输入 0 表示永久，请重新输入。"
         continue
       fi
       printf -v "$outvar" '%s' "$norm"
       return 0
     fi
-    ui_echo "${Y}[WARN]${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车返回），请重新输入。"
+    ui_echo "  ${Y}!${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车返回），请重新输入。"
   done
 }
 
@@ -370,7 +368,7 @@ user_add_menu() {
   clear
   print_rect_title "新增用户" 56
   show_user_status_table "$db_json"
-  read -r -p "请输入用户名（回车返回）: " username
+  read -r -p "  请输入用户名（回车返回）: " username
   if ! is_valid_user_name "$username"; then
     warn "用户名仅允许字母、数字、点、下划线、短横线。"
     pause
@@ -431,7 +429,7 @@ user_manage_permission_menu() {
   local nodes=() node i raw picks=() invalid=0 sel idx selected_json new_db
 
   clear >&2
-  print_rect_title "分配节点 · ${username}" 56 >&2
+  print_rect_title "分配节点" 56 >&2
   show_user_summary_box "$db_json" "$username" 1 >&2
   ui_echo ""
   ui_echo "  ${D}说明：选择该用户可使用的节点，支持多选（用 + 连接，如 1+2）。${NC}"
@@ -487,7 +485,7 @@ user_manage_package_menu() {
   local db_json="$1" username="$2"
   local current_quota current_reset current_expire quota_in reset_in expire_in quota_val reset_val expire_val
   clear >&2
-  print_rect_title "套餐设置 · ${username}" 56 >&2
+  print_rect_title "套餐设置" 56 >&2
   show_user_summary_box "$db_json" "$username" 0 >&2
   ui_echo ""
   ui_echo "  ${D}说明：依次调整流量上限、重置日和到期日，直接回车保留原值。${NC}"
@@ -568,7 +566,7 @@ user_manage_package_menu() {
 user_add_usage_menu() {
   local db_json="$1" username="$2" raw bytes next_db
   clear >&2
-  print_rect_title "修正流量 · ${username}" 56 >&2
+  print_rect_title "修正流量" 56 >&2
   show_user_summary_box "$db_json" "$username" 0 >&2
   ui_echo ""
   ui_echo "  ${D}说明：流量统计有偏差时可手动增减，支持正负数（如 +5GB 或 -100MB）。${NC}"
@@ -593,7 +591,7 @@ user_add_usage_menu() {
 user_reset_usage_menu() {
   local db_json="$1" username="$2" next_db
   clear >&2
-  print_rect_title "清零流量 · ${username}" 56 >&2
+  print_rect_title "清零流量" 56 >&2
   show_user_summary_box "$db_json" "$username" 0 >&2
   ui_echo ""
   ui_echo "  ${D}说明：将已用流量归零，不影响流量上限与到期日。${NC}"
@@ -642,7 +640,7 @@ user_renew_menu() {
   local current_expire today base_date expired=0 choice months custom_months new_expire
 
   clear >&2
-  print_rect_title "一键续期 · ${username}" 56 >&2
+  print_rect_title "一键续期" 56 >&2
   show_user_summary_box "$db_json" "$username" 0 >&2
   ui_echo ""
   ui_echo "  ${D}说明：未过期按原到期日顺延；已过期按今天起算并自动清零流量。${NC}"
@@ -732,7 +730,7 @@ user_manage_single() {
     db_json="$(user_db_load)"
     json="$(config_load)"
     clear
-    print_rect_title "管理用户 · ${username}" 56
+    print_rect_title "管理用户" 56
     show_user_summary_box "$db_json" "$username" 1
     echo ""
     local toggle_txt

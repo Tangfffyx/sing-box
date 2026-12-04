@@ -122,7 +122,7 @@ relay_socks_outbound_json() {
 
 relay_prompt_landing_id() {
   local land_var="$1" _land
-  read -r -p "落地标识（回车返回，如 sg01）: " _land
+  read -r -p "  落地标识（回车返回，如 sg01）: " _land
   [ -z "${_land:-}" ] && { warn "已取消，返回上一级。"; return 1; }
   if ! [[ "$_land" =~ ^[a-zA-Z0-9._-]+$ ]]; then
     warn "落地标识仅允许字母、数字、点、下划线、短横线。"
@@ -136,9 +136,9 @@ relay_prompt_landing_details() {
   local _ip _relay_port _username _password input
 
   echo ""
-  echo -e "${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
-  echo -e "${D}或直接回车手动输入各项参数${NC}"
-  read -r -p "> " input
+  echo -e "  ${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
+  echo -e "  ${D}或直接回车手动输入各项参数${NC}"
+  read -r -p "  > " input
   input="$(trim_ws "${input:-}")"
 
   # 尝试解析 SOCKS5 URI（支持有密码、无密码、URL 编码与含 / 的存量密码、无认证，兼容 IPv6 [::1]:port）
@@ -212,19 +212,19 @@ relay_prompt_landing_details() {
     echo ""
   fi
 
-  read -r -p "落地 IP 地址（回车返回）: " _ip
-  [ -z "${_ip:-}" ] && { warn "已取消，返回上一级。"; return 1; }
+  read -r -p "  落地 IP 地址（回车返回）: " _ip
+  [ -z "${_ip:-}" ] && { warn "已取消，返回。"; return 1; }
 
-  read -r -p "落地 SOCKS 端口（默认: 1080）: " _relay_port
+  read -r -p "  落地 SOCKS 端口（默认: 1080）: " _relay_port
   _relay_port="${_relay_port:-1080}"
   if ! is_valid_port "$_relay_port"; then
-    warn "落地 SOCKS 端口无效，已返回上一级。"
+    warn "落地 SOCKS 端口无效，已返回。"
     return 1
   fi
 
-  read -r -p "落地 SOCKS Username（无认证可留空）: " _username
+  read -r -p "  落地 SOCKS Username（无认证可留空）: " _username
   if [ -n "${_username:-}" ]; then
-    read -r -p "落地 SOCKS Password: " _password
+    read -r -p "  落地 SOCKS Password: " _password
   else
     _password=""
   fi
@@ -308,7 +308,7 @@ relay_choose_landing_by_id_or_return() {
     echo -e "  ${C}1.${NC} 使用已有落地机"
     echo -e "  ${C}2.${NC} 更新落地机信息"
     echo -e "  ${R}0.${NC} 返回上一级"
-    read -r -p "请选择操作: " choice
+    read -r -p "  请选择操作: " choice
     case "${choice:-}" in
       1) printf -v "$outvar" '%s' "$existing"; return 0 ;;
       2)
@@ -355,7 +355,7 @@ relay_add() {
   if ! show_managed_relay_lines "$json"; then
     echo -e "  ${Y}当前没有全部流量中转。${NC}"
   fi
-  read -r -p "请选择编号（回车返回上一级）: " choice
+  read -r -p "  请选择编号（回车返回）: " choice
   if [ -z "${choice:-}" ]; then
     return 0
   fi
@@ -867,7 +867,7 @@ relay_delete() {
   echo -e "  ${R}0.${NC} 返回上一级"
   echo
   echo "多个编号用+连接，例如：1+3"
-  read -r -p "请输入要删除的编号：" choice
+  read -r -p "  请输入要删除的编号（回车返回）：" choice
   [ -n "${choice:-}" ] || return 0
   [ "$choice" = "0" ] && return 0
 

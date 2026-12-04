@@ -74,10 +74,10 @@ UI_BAR='\033[48;5;24m\033[1;97m' # 深海靛蓝实底 + 纯白粗字（通栏顶
 NC='\033[0m'
 
 # -------------------- 日志/UI 函数 --------------------
-say()  { echo -e "${C}•${NC} $*"; }
-ok()   { echo -e "${G}✓${NC} $*"; }
-warn() { echo -e "${Y}!${NC} $*" >&2; }
-err()  { echo -e "${R}✗${NC} $*" >&2; }
+say()  { echo -e "  ${C}•${NC} $*"; }
+ok()   { echo -e "  ${G}✓${NC} $*"; }
+warn() { echo -e "  ${Y}!${NC} $*" >&2; }
+err()  { echo -e "  ${R}✗${NC} $*" >&2; }
 ui_error_friendly() {
   local summary="$1" advice="${2:-}" detail="${3:-}"
   err "$summary"
@@ -86,7 +86,7 @@ ui_error_friendly() {
     echo -e "  ${D}技术详情：${detail}${NC}" >&2
   fi
 }
-pause(){ read -r -n 1 -p "按任意键继续..." || true; echo ""; }
+pause(){ read -r -n 1 -p "  按任意键继续..." || true; echo ""; }
 ui_echo(){ printf '%b\n' "$*" >&2; }
 
 ui_hr() {
@@ -993,6 +993,7 @@ ensure_public_ip_cached() {
 
 ask_confirm_yes() {
   local prompt="${1:-输入 yes 确认继续（直接回车取消）: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -1001,6 +1002,7 @@ ask_confirm_yes() {
 
 ask_confirm_yn() {
   local prompt="${1:-确认继续吗？[y/N]: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -1009,6 +1011,7 @@ ask_confirm_yn() {
 
 ask_confirm_default_yes() {
   local prompt="${1:-是否继续？[Y/n]: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -1051,6 +1054,7 @@ is_valid_port() {
 
 ask_port_or_return() {
   local prompt="$1" default="$2" outvar="$3"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local val
   while true; do
     read -r -p "$prompt" val || return 1
@@ -1421,32 +1425,82 @@ singbox_process_token() {
   printf '%s:%s:%s\n' "$boot" "$pid" "$stat"
 }
 
+_sb_short_sleep() {
+  sleep 0.2 2>/dev/null || sleep 1
+}
+
 wait_singbox_ready() {
   local old_token="${1:-}" token="" last_token="" stable=0 attempt api_enabled
   api_enabled="$(jq -r '.experimental.v2ray_api.stats.enabled // false' "$CONFIG_FILE")" || return 1
-  for ((attempt=0; attempt<20; attempt++)); do
+  for ((attempt=0; attempt<60; attempt++)); do
     token="$(singbox_process_token 2>/dev/null)" || token=""
     if singbox_service_active && [ -n "$token" ] && [ "$token" != "$old_token" ]; then
       if [ "$api_enabled" != true ] || query_v2ray_api_uptime >/dev/null 2>&1; then
         if [ "$token" = "$last_token" ]; then stable=$((stable + 1)); else stable=1; fi
         last_token="$token"
-        [ "$stable" -ge 3 ] && return 0
+        [ "$stable" -ge 2 ] && return 0
       else
         stable=0
       fi
     else
       stable=0
     fi
-    sleep 1
+    _sb_short_sleep
   done
   err "sing-box 未在期限内稳定启动或统计 API 不可用。"
   return 1
 }
 
+# 热重载就绪检测：HUP 在原进程内重建实例，PID 不变但统计 API 会短暂重启并归零 uptime
+wait_singbox_reloaded() {
+  local old_uptime="${1:-}" attempt api_enabled new_uptime
+  api_enabled="$(jq -r '.experimental.v2ray_api.stats.enabled // false' "$CONFIG_FILE")" || return 1
+  _sb_short_sleep
+  for ((attempt=0; attempt<30; attempt++)); do
+    if singbox_service_active; then
+      if [ "$api_enabled" != true ]; then
+        return 0
+      fi
+      if new_uptime="$(query_v2ray_api_uptime 2>/dev/null)" && [[ "$new_uptime" =~ ^[0-9]+$ ]]; then
+        if [ -z "$old_uptime" ] || ! [[ "$old_uptime" =~ ^[0-9]+$ ]] || [ "$old_uptime" -lt 2 ] || [ "$new_uptime" -lt "$old_uptime" ] || [ "$attempt" -ge 3 ]; then
+          return 0
+        fi
+      fi
+    fi
+    _sb_short_sleep
+  done
+  return 1
+}
+
 reload_or_restart_singbox_safe() {
   check_config_or_print || return 1
-  local old_token quiet="${_RESTART_SINGBOX_QUIET_OK:-0}"
+  local old_token quiet="${_RESTART_SINGBOX_QUIET_OK:-0}" force_restart="${_CONFIG_FORCE_RESTART:-0}"
   old_token="$(singbox_process_token 2>/dev/null)" || old_token=""
+
+  # 常规配置变更且服务运行中：优先热重载（HUP），提速显著；失败自动兜底重启
+  if [ "$force_restart" != "1" ] && [ -n "$old_token" ] && singbox_service_active; then
+    local old_uptime="" reloaded=0
+    old_uptime="$(query_v2ray_api_uptime 2>/dev/null || true)"
+    case "$INIT_SYSTEM" in
+      systemd)
+        if systemctl reload sing-box >/dev/null 2>&1; then
+          reloaded=1
+        fi
+        ;;
+      openrc)
+        local pid=""
+        pid="$(cat /run/sing-box.pid 2>/dev/null || true)"
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -HUP "$pid" >/dev/null 2>&1; then
+          reloaded=1
+        fi
+        ;;
+    esac
+    if [ "$reloaded" -eq 1 ] && wait_singbox_reloaded "$old_uptime"; then
+      [ "$quiet" = "1" ] || ok "sing-box 已热重载并通过运行检查。"
+      return 0
+    fi
+  fi
+
   case "$INIT_SYSTEM" in
     systemd) systemctl restart sing-box >/dev/null 2>&1 || return 1 ;;
     openrc) rc-service sing-box restart >/dev/null 2>&1 || return 1 ;;
@@ -1944,10 +1998,10 @@ choose_tls_domain() {
   if [ "$mode" = "reality" ]; then
     ui_echo "  ${C}1.${NC} 自动测速选择推荐域名（推荐，真实握手测速）"
     ui_echo "  ${C}2.${NC} 手动输入域名"
-    read -r -p "请选择域名填写方式（回车默认 1）: " choice
+    read -r -p "  请选择域名填写方式（回车默认 1）: " choice
     case "${choice:-1}" in
       2)
-        read -r -p "请输入${proto_label}域名（回车返回）: " manual
+        read -r -p "  请输入${proto_label}域名（回车返回）: " manual
         manual="$(trim_ws "${manual:-}")"
         if [ -z "$manual" ]; then
           warn "输入无效，已返回上一级。"
@@ -1983,7 +2037,7 @@ choose_tls_domain() {
     # 自签证书协议无需真实握手，直接随机挑选一个推荐域名或允许手动输入
     local suggested
     suggested="$(random_pick_tls_domain)"
-    read -r -p "伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
+    read -r -p "  伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
     manual="$(trim_ws "${manual:-}")"
     [ -n "$manual" ] || manual="$suggested"
     param_echo "SNI" "$manual"
@@ -3322,7 +3376,7 @@ relay_socks_outbound_json() {
 
 relay_prompt_landing_id() {
   local land_var="$1" _land
-  read -r -p "落地标识（回车返回，如 sg01）: " _land
+  read -r -p "  落地标识（回车返回，如 sg01）: " _land
   [ -z "${_land:-}" ] && { warn "已取消，返回上一级。"; return 1; }
   if ! [[ "$_land" =~ ^[a-zA-Z0-9._-]+$ ]]; then
     warn "落地标识仅允许字母、数字、点、下划线、短横线。"
@@ -3336,9 +3390,9 @@ relay_prompt_landing_details() {
   local _ip _relay_port _username _password input
 
   echo ""
-  echo -e "${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
-  echo -e "${D}或直接回车手动输入各项参数${NC}"
-  read -r -p "> " input
+  echo -e "  ${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
+  echo -e "  ${D}或直接回车手动输入各项参数${NC}"
+  read -r -p "  > " input
   input="$(trim_ws "${input:-}")"
 
   # 尝试解析 SOCKS5 URI（支持有密码、无密码、URL 编码与含 / 的存量密码、无认证，兼容 IPv6 [::1]:port）
@@ -3412,19 +3466,19 @@ relay_prompt_landing_details() {
     echo ""
   fi
 
-  read -r -p "落地 IP 地址（回车返回）: " _ip
-  [ -z "${_ip:-}" ] && { warn "已取消，返回上一级。"; return 1; }
+  read -r -p "  落地 IP 地址（回车返回）: " _ip
+  [ -z "${_ip:-}" ] && { warn "已取消，返回。"; return 1; }
 
-  read -r -p "落地 SOCKS 端口（默认: 1080）: " _relay_port
+  read -r -p "  落地 SOCKS 端口（默认: 1080）: " _relay_port
   _relay_port="${_relay_port:-1080}"
   if ! is_valid_port "$_relay_port"; then
-    warn "落地 SOCKS 端口无效，已返回上一级。"
+    warn "落地 SOCKS 端口无效，已返回。"
     return 1
   fi
 
-  read -r -p "落地 SOCKS Username（无认证可留空）: " _username
+  read -r -p "  落地 SOCKS Username（无认证可留空）: " _username
   if [ -n "${_username:-}" ]; then
-    read -r -p "落地 SOCKS Password: " _password
+    read -r -p "  落地 SOCKS Password: " _password
   else
     _password=""
   fi
@@ -3508,7 +3562,7 @@ relay_choose_landing_by_id_or_return() {
     echo -e "  ${C}1.${NC} 使用已有落地机"
     echo -e "  ${C}2.${NC} 更新落地机信息"
     echo -e "  ${R}0.${NC} 返回上一级"
-    read -r -p "请选择操作: " choice
+    read -r -p "  请选择操作: " choice
     case "${choice:-}" in
       1) printf -v "$outvar" '%s' "$existing"; return 0 ;;
       2)
@@ -3555,7 +3609,7 @@ relay_add() {
   if ! show_managed_relay_lines "$json"; then
     echo -e "  ${Y}当前没有全部流量中转。${NC}"
   fi
-  read -r -p "请选择编号（回车返回上一级）: " choice
+  read -r -p "  请选择编号（回车返回）: " choice
   if [ -z "${choice:-}" ]; then
     return 0
   fi
@@ -4067,7 +4121,7 @@ relay_delete() {
   echo -e "  ${R}0.${NC} 返回上一级"
   echo
   echo "多个编号用+连接，例如：1+3"
-  read -r -p "请输入要删除的编号：" choice
+  read -r -p "  请输入要删除的编号（回车返回）：" choice
   [ -n "${choice:-}" ] || return 0
   [ "$choice" = "0" ] && return 0
 
@@ -5105,7 +5159,7 @@ user_manager_background_sync() {
 # ============================================================
 
 user_package_invalid_return() {
-  ui_echo "${Y}[WARN]${NC} 输入无效，未作修改，已返回上一级。"
+  ui_echo "  ${Y}!${NC} 输入无效，未作修改，已返回。"
 }
 
 show_user_status_table() {
@@ -5334,7 +5388,7 @@ show_user_detail_card() {
   col_manual="$(pad_display_text "${D}修正${NC} ${C}$(format_bytes_human "$manual")${NC}" 18)"
   col_total="${D}合计${NC} ${W}$(format_bytes_human "$total")${NC}"
 
-  ui_kv_line "用户状态" "$st_txt"
+  ui_kv_line "用户状态" "${W}${username}${NC}  ${st_txt}"
   ui_kv_line "流量上限" "${W}${quota_txt}${NC}"
   ui_kv_line "账期设置" "${col_reset}${col_expire}"
   ui_kv_line "流量明细" "${col_up}${col_down}${col_manual}${col_total}"
@@ -5361,19 +5415,17 @@ show_user_summary_box() {
 prompt_reset_day() {
   local outvar="$1" val
   while true; do
-    ui_echo "0  不重置"
-    ui_echo "1-29 指定日期"
-    ui_echo "32 月底"
-    read -r -p "请输入重置日: " val
+    ui_echo "  ${D}0 不重置 · 1-29 指定日期 · 32 月底${NC}"
+    read -r -p "  请输入重置日: " val
     case "$val" in
       0|32) printf -v "$outvar" '%s' "$val"; return 0 ;;
-      '') ui_echo "${Y}[WARN]${NC} 请输入 0、1-29 或 32。" ;;
+      '') ui_echo "  ${Y}!${NC} 请输入 0、1-29 或 32。" ;;
       *)
         if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ] && [ "$val" -le 29 ]; then
           printf -v "$outvar" '%s' "$val"
           return 0
         fi
-        ui_echo "${Y}[WARN]${NC} 请输入 0、1-29 或 32。"
+        ui_echo "  ${Y}!${NC} 请输入 0、1-29 或 32。"
         ;;
     esac
   done
@@ -5383,7 +5435,7 @@ prompt_expire_date() {
   local outvar="$1" val norm today
   today="$(user_today_date 2>/dev/null || date +%F)"
   while true; do
-    read -r -p "请输入到期日期（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val || return 1
+    read -r -p "  请输入到期日（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val || return 1
     val="$(trim_ws "${val:-}")"
     if [ -z "$val" ]; then
       return 1
@@ -5394,13 +5446,13 @@ prompt_expire_date() {
     fi
     if norm="$(normalize_ymd_date "$val")"; then
       if [[ ! "$norm" > "$today" ]]; then
-        ui_echo "${Y}[WARN]${NC} 到期日期必须晚于今天（今天为 ${today}），输入 0 表示永久，请重新输入。"
+        ui_echo "  ${Y}!${NC} 到期日必须晚于今天（今天为 ${today}），输入 0 表示永久，请重新输入。"
         continue
       fi
       printf -v "$outvar" '%s' "$norm"
       return 0
     fi
-    ui_echo "${Y}[WARN]${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车返回），请重新输入。"
+    ui_echo "  ${Y}!${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车返回），请重新输入。"
   done
 }
 
@@ -5469,7 +5521,7 @@ user_add_menu() {
   clear
   print_rect_title "新增用户" 56
   show_user_status_table "$db_json"
-  read -r -p "请输入用户名（回车返回）: " username
+  read -r -p "  请输入用户名（回车返回）: " username
   if ! is_valid_user_name "$username"; then
     warn "用户名仅允许字母、数字、点、下划线、短横线。"
     pause
@@ -5530,7 +5582,7 @@ user_manage_permission_menu() {
   local nodes=() node i raw picks=() invalid=0 sel idx selected_json new_db
 
   clear >&2
-  print_rect_title "分配节点 · ${username}" 56 >&2
+  print_rect_title "分配节点" 56 >&2
   show_user_summary_box "$db_json" "$username" 1 >&2
   ui_echo ""
   ui_echo "  ${D}说明：选择该用户可使用的节点，支持多选（用 + 连接，如 1+2）。${NC}"
@@ -5586,7 +5638,7 @@ user_manage_package_menu() {
   local db_json="$1" username="$2"
   local current_quota current_reset current_expire quota_in reset_in expire_in quota_val reset_val expire_val
   clear >&2
-  print_rect_title "套餐设置 · ${username}" 56 >&2
+  print_rect_title "套餐设置" 56 >&2
   show_user_summary_box "$db_json" "$username" 0 >&2
   ui_echo ""
   ui_echo "  ${D}说明：依次调整流量上限、重置日和到期日，直接回车保留原值。${NC}"
@@ -5667,7 +5719,7 @@ user_manage_package_menu() {
 user_add_usage_menu() {
   local db_json="$1" username="$2" raw bytes next_db
   clear >&2
-  print_rect_title "修正流量 · ${username}" 56 >&2
+  print_rect_title "修正流量" 56 >&2
   show_user_summary_box "$db_json" "$username" 0 >&2
   ui_echo ""
   ui_echo "  ${D}说明：流量统计有偏差时可手动增减，支持正负数（如 +5GB 或 -100MB）。${NC}"
@@ -5692,7 +5744,7 @@ user_add_usage_menu() {
 user_reset_usage_menu() {
   local db_json="$1" username="$2" next_db
   clear >&2
-  print_rect_title "清零流量 · ${username}" 56 >&2
+  print_rect_title "清零流量" 56 >&2
   show_user_summary_box "$db_json" "$username" 0 >&2
   ui_echo ""
   ui_echo "  ${D}说明：将已用流量归零，不影响流量上限与到期日。${NC}"
@@ -5741,7 +5793,7 @@ user_renew_menu() {
   local current_expire today base_date expired=0 choice months custom_months new_expire
 
   clear >&2
-  print_rect_title "一键续期 · ${username}" 56 >&2
+  print_rect_title "一键续期" 56 >&2
   show_user_summary_box "$db_json" "$username" 0 >&2
   ui_echo ""
   ui_echo "  ${D}说明：未过期按原到期日顺延；已过期按今天起算并自动清零流量。${NC}"
@@ -5831,7 +5883,7 @@ user_manage_single() {
     db_json="$(user_db_load)"
     json="$(config_load)"
     clear
-    print_rect_title "管理用户 · ${username}" 56
+    print_rect_title "管理用户" 56
     show_user_summary_box "$db_json" "$username" 1
     echo ""
     local toggle_txt
@@ -8789,7 +8841,7 @@ warp_set_custom_endpoint_menu() {
   cur_host="$(meta_load | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
   cur_port="$(meta_load | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
   echo -e "  当前 Endpoint：${C}${cur_host}:${cur_port}${NC}"
-  read -r -p "请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
+  read -r -p "  请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
   raw="$(trim_ws "${raw:-}")"
   [ -n "$raw" ] || return 0
   if [[ "$raw" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
@@ -9572,12 +9624,12 @@ export_collect_context() {
   inventory="$(protocol_entry_inventory "$json")"
 
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vless-ws" {found=1} END{exit !found}'; then
-    read -r -p "请输入 vless-ws 域名（默认: example.com）: " ws_domain
+    read -r -p "  请输入 vless-ws 域名（默认: example.com）: " ws_domain
     ws_domain="$(trim_ws "${ws_domain:-}")"
     ws_domain="${ws_domain:-example.com}"
   fi
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vmess-ws" {found=1} END{exit !found}'; then
-    read -r -p "请输入 vmess-ws 域名（默认: example.com）: " vm_domain
+    read -r -p "  请输入 vmess-ws 域名（默认: example.com）: " vm_domain
     vm_domain="$(trim_ws "${vm_domain:-}")"
     vm_domain="${vm_domain:-example.com}"
   fi
@@ -9836,11 +9888,7 @@ export_configs() {
   # 缺少公网 IP 时绝不输出字面量 IP 假链接和废二维码
   if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
     clear
-    if [ "$locked_user" -eq 1 ] && [ -n "$filter_user" ]; then
-      print_rect_title "导出配置 · ${filter_user}" 50
-    else
-      print_rect_title "导出配置" 50
-    fi
+    print_rect_title "导出配置" 50
     err "未能获取本机公网 IP，暂未生成链接和二维码。"
     warn "请检查服务器网络连接后重试。"
     pause
@@ -9874,11 +9922,7 @@ export_configs() {
     rm -f "$user_dir"/*.tmp 2>/dev/null || true
 
     clear
-    if [ "$locked_user" -eq 1 ] && [ -n "$filter_user" ]; then
-      print_rect_title "导出配置 · ${filter_user}" 50
-    else
-      print_rect_title "导出配置" 50
-    fi
+    print_rect_title "导出配置" 50
 
     # 若指定导出某个已停用用户，显式提醒避免误以为当前可直接连
     if [ -n "$filter_user" ] && [ -n "$db_json" ]; then
@@ -10898,7 +10942,7 @@ install_candidate_singbox() {
     rm -f "$stamp_tmp" "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1
   fi
   if mv -f "$next_bin" "$SINGBOX_BIN" && mv -f "$next_config" "$CONFIG_FILE" &&
-      prepare_script_runtime && _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
+      prepare_script_runtime && _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
       mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then
     if [ "$had_bin" = 1 ]; then
       mv -f "$old_bin" "${SINGBOX_BIN}.bak" || warn "旧版 sing-box 保留于 $old_bin"
@@ -10925,7 +10969,7 @@ install_candidate_singbox() {
   fi
   if [ "$had_bin" = 1 ]; then
     mv -f "$old_bin" "$SINGBOX_BIN" || { err "sing-box 回滚失败，备份：$old_bin"; return 1; }
-    _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧版 sing-box 恢复后启动失败，请检查服务日志。"
+    _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧版 sing-box 恢复后启动失败，请检查服务日志。"
   else
     case "$INIT_SYSTEM" in
       systemd) systemctl stop sing-box >/dev/null 2>&1 || true ;;
@@ -11388,6 +11432,7 @@ protocol_entry_table() {
 
 prompt_password_or_return() {
   local prompt="${1:-Password（回车随机生成）: }" outvar="$2" val
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   read -r -p "$prompt" val
   printf -v "$outvar" '%s' "${val:-}"
   return 0
@@ -11395,7 +11440,7 @@ prompt_password_or_return() {
 
 prompt_ss2022_password_or_return() {
   local outvar="$1" val
-  read -r -p "Password（回车随机生成）: " val
+  read -r -p "  Password（回车随机生成）: " val
   if [ -n "${val:-}" ] && ! ss2022_prepare_password_pair "$val" >/dev/null 2>&1; then
     warn "Shadowsocks 2022 Password 必须是解码后 16 字节的 base64；如需分别设置服务端/用户密码，请使用 base64:base64。"
     return 1
@@ -11580,15 +11625,15 @@ protocol_install_menu() {
   local -a hy2_meta_ranges=()
   local -a hy2_old_ranges=()
   local i=1 proto desc
-  echo -e "\n${W}可安装的协议${NC} ${D}（支持多选，用 + 连接，如 1+3）${NC}"
-  ui_hr
+  echo -e "\n  ${W}可安装的协议${NC} ${D}（支持多选，用 + 连接，如 1+3）${NC}"
+  ui_thin_hr 46
   for proto in "${INSTALLABLE_PROTOCOLS[@]}"; do
     desc="${PROTO_DESC[$proto]:-}"
     printf '  %b%d.%b %-15s %b%s%b\n' "$C" "$i" "$NC" "$proto" "$D" "$desc" "$NC"
     i=$((i+1))
   done
-  ui_hr
-  read -r -p "请输入协议编号（回车返回）: " sel
+  ui_thin_hr 46
+  read -r -p "  请输入协议编号（回车返回）: " sel
   [ -z "${sel:-}" ] && return 0
   mapfile -t choice_arr < <(parse_plus_selections "${sel:-}")
   [ ${#choice_arr[@]} -eq 0 ] && return 0
@@ -11612,7 +11657,7 @@ protocol_install_menu() {
 
   local install_mode="fast" mode_ans
   echo ""
-  read -r -p "直接回车 = 极速配置（全自动选端口/密钥/推荐域名），输入 c = 自定义参数: " mode_ans
+  read -r -p "  直接回车 = 极速配置（全自动选端口/密钥/推荐域名），输入 c = 自定义参数: " mode_ans
   mode_ans="$(trim_ws "${mode_ans:-}")"
   if [[ "${mode_ans,,}" == "c" ]]; then
     install_mode="custom"
@@ -11653,7 +11698,7 @@ protocol_install_menu() {
         else
           install_pick_port vless-reality "Reality 监听端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
           port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-          read -r -p "Private Key（回车自动生成）: " priv
+          read -r -p "  Private Key（回车自动生成）: " priv
           pub=""
           if [ -z "$priv" ]; then
             generated_pair="$(generate_reality_keypair_auto 2>/dev/null || true)"
@@ -11667,14 +11712,14 @@ protocol_install_menu() {
             param_echo "Private Key" "$priv"
             param_echo "Public Key" "$pub"
           else
-            read -r -p "Public Key（必填，与 Private Key 配对，回车返回）: " pub
+            read -r -p "  Public Key（必填，与 Private Key 配对，回车返回）: " pub
             if [ -z "$pub" ]; then
               warn "手动输入 Private Key 时必须同时提供 Public Key，已返回上一级。"
               pause
               return 0
             fi
           fi
-          read -r -p "Short ID (回车随机生成8位hex): " sid
+          read -r -p "  Short ID (回车随机生成8位hex): " sid
           if [ -z "$sid" ]; then
             sid="$(openssl rand -hex 4 2>/dev/null || true)"
             if [ -z "$sid" ]; then sid="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"; fi
@@ -11739,7 +11784,7 @@ protocol_install_menu() {
           sni="$(choose_tls_domain "Hysteria2" "selfsigned")" || return 0
           prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
           # 混淆：默认 gecko，可切 salamander 或不启用；混淆密码与认证密码分开两个。
-          read -r -p "混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
+          read -r -p "  混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
           case "${obfs_choice:-1}" in
             2) obfs_type="salamander" ;;
             3) obfs_type="" ;;
@@ -11755,12 +11800,12 @@ protocol_install_menu() {
           # 端口跳跃：默认开，范围默认 42310-45545；sing-box 只监听 UDP 443，跳跃靠防火墙重定向。
           hop_enabled=1
           hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
-          read -r -p "启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
+          read -r -p "  启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
           if [[ "${hop_answer:-}" =~ ^[Nn]$ ]]; then
             hop_enabled=0
           else
             while true; do
-              read -r -p "端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
+              read -r -p "  端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
               hop_range="${hop_range:-${hop_start}-${hop_end}}"
               if ! hy2_parse_hop_range "$hop_range"; then
                 warn "范围格式不对，应为 起始-结束，如 42310-45545。"
@@ -12086,14 +12131,15 @@ protocol_remove_menu() {
     pause
     return 0
   fi
-  echo -e "\n${R}已安装协议如下（多个用 + 连接，如 1+2）:${NC}"
+  echo -e "\n  ${R}已安装节点（多个用 + 连接，如 1+2）${NC}"
   local i=1
   for line in "${lines[@]}"; do
     IFS=$'\x01' read -r entry_key type port <<< "$line"
-    echo -e " [$i] ${entry_key}"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${entry_key}${NC}"
     i=$((i+1))
   done
-  read -r -p "请输入要卸载的协议编号（回车返回）: " sel
+  echo ""
+  read -r -p "  请输入要卸载的编号（回车返回）: " sel
   mapfile -t choice_arr < <(parse_plus_selections "${sel:-}")
   [ ${#choice_arr[@]} -eq 0 ] && { warn "未选择任何协议。"; pause; return 0; }
 
@@ -12454,7 +12500,7 @@ singbox_restart() {
   if singbox_service_active && declare -F user_db_exists >/dev/null 2>&1 && user_db_exists; then
     run_with_spinner "重启前结算当前流量..." sync_user_usage_counters || true
   fi
-  if run_with_spinner "正在重启 sing-box 并检查状态..." reload_or_restart_singbox_safe; then
+  if _CONFIG_FORCE_RESTART=1 run_with_spinner "正在重启 sing-box 并检查状态..." reload_or_restart_singbox_safe; then
     ui_flash_ok "sing-box 已重启并运行正常。"
   else
     err "重启失败，请查看实时日志排查原因。"

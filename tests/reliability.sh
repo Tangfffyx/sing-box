@@ -130,6 +130,19 @@ test_ready_and_restart() {
   sleep() { :; }
   systemctl() { [ "$1" = restart ] || return 1; echo new > "$TEST_TMP/process"; }
   reload_or_restart_singbox_safe
+  # 验证常规配置变更优先走热重载（reload），且 _CONFIG_FORCE_RESTART=1 时强制走 restart
+  echo same > "$TEST_TMP/process"
+  local _sc_log="$TEST_TMP/sc.log"
+  : > "$_sc_log"
+  systemctl() { echo "$1" >> "$_sc_log"; [ "$1" = restart ] && echo restarted > "$TEST_TMP/process"; return 0; }
+  query_v2ray_api_uptime() { echo 0; }
+  reload_or_restart_singbox_safe
+  grep -qx "reload" "$_sc_log"
+  ! grep -qx "restart" "$_sc_log"
+  : > "$_sc_log"
+  _CONFIG_FORCE_RESTART=1 reload_or_restart_singbox_safe
+  grep -qx "restart" "$_sc_log"
+  ! grep -qx "reload" "$_sc_log"
   query_v2ray_api_uptime() { return 1; }
   if wait_singbox_ready old 2>/dev/null; then return 1; fi
 }

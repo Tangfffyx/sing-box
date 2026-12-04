@@ -221,32 +221,82 @@ singbox_process_token() {
   printf '%s:%s:%s\n' "$boot" "$pid" "$stat"
 }
 
+_sb_short_sleep() {
+  sleep 0.2 2>/dev/null || sleep 1
+}
+
 wait_singbox_ready() {
   local old_token="${1:-}" token="" last_token="" stable=0 attempt api_enabled
   api_enabled="$(jq -r '.experimental.v2ray_api.stats.enabled // false' "$CONFIG_FILE")" || return 1
-  for ((attempt=0; attempt<20; attempt++)); do
+  for ((attempt=0; attempt<60; attempt++)); do
     token="$(singbox_process_token 2>/dev/null)" || token=""
     if singbox_service_active && [ -n "$token" ] && [ "$token" != "$old_token" ]; then
       if [ "$api_enabled" != true ] || query_v2ray_api_uptime >/dev/null 2>&1; then
         if [ "$token" = "$last_token" ]; then stable=$((stable + 1)); else stable=1; fi
         last_token="$token"
-        [ "$stable" -ge 3 ] && return 0
+        [ "$stable" -ge 2 ] && return 0
       else
         stable=0
       fi
     else
       stable=0
     fi
-    sleep 1
+    _sb_short_sleep
   done
   err "sing-box 未在期限内稳定启动或统计 API 不可用。"
   return 1
 }
 
+# 热重载就绪检测：HUP 在原进程内重建实例，PID 不变但统计 API 会短暂重启并归零 uptime
+wait_singbox_reloaded() {
+  local old_uptime="${1:-}" attempt api_enabled new_uptime
+  api_enabled="$(jq -r '.experimental.v2ray_api.stats.enabled // false' "$CONFIG_FILE")" || return 1
+  _sb_short_sleep
+  for ((attempt=0; attempt<30; attempt++)); do
+    if singbox_service_active; then
+      if [ "$api_enabled" != true ]; then
+        return 0
+      fi
+      if new_uptime="$(query_v2ray_api_uptime 2>/dev/null)" && [[ "$new_uptime" =~ ^[0-9]+$ ]]; then
+        if [ -z "$old_uptime" ] || ! [[ "$old_uptime" =~ ^[0-9]+$ ]] || [ "$old_uptime" -lt 2 ] || [ "$new_uptime" -lt "$old_uptime" ] || [ "$attempt" -ge 3 ]; then
+          return 0
+        fi
+      fi
+    fi
+    _sb_short_sleep
+  done
+  return 1
+}
+
 reload_or_restart_singbox_safe() {
   check_config_or_print || return 1
-  local old_token quiet="${_RESTART_SINGBOX_QUIET_OK:-0}"
+  local old_token quiet="${_RESTART_SINGBOX_QUIET_OK:-0}" force_restart="${_CONFIG_FORCE_RESTART:-0}"
   old_token="$(singbox_process_token 2>/dev/null)" || old_token=""
+
+  # 常规配置变更且服务运行中：优先热重载（HUP），提速显著；失败自动兜底重启
+  if [ "$force_restart" != "1" ] && [ -n "$old_token" ] && singbox_service_active; then
+    local old_uptime="" reloaded=0
+    old_uptime="$(query_v2ray_api_uptime 2>/dev/null || true)"
+    case "$INIT_SYSTEM" in
+      systemd)
+        if systemctl reload sing-box >/dev/null 2>&1; then
+          reloaded=1
+        fi
+        ;;
+      openrc)
+        local pid=""
+        pid="$(cat /run/sing-box.pid 2>/dev/null || true)"
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -HUP "$pid" >/dev/null 2>&1; then
+          reloaded=1
+        fi
+        ;;
+    esac
+    if [ "$reloaded" -eq 1 ] && wait_singbox_reloaded "$old_uptime"; then
+      [ "$quiet" = "1" ] || ok "sing-box 已热重载并通过运行检查。"
+      return 0
+    fi
+  fi
+
   case "$INIT_SYSTEM" in
     systemd) systemctl restart sing-box >/dev/null 2>&1 || return 1 ;;
     openrc) rc-service sing-box restart >/dev/null 2>&1 || return 1 ;;

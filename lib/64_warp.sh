@@ -217,7 +217,7 @@ warp_set_custom_endpoint_menu() {
   cur_host="$(meta_load | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
   cur_port="$(meta_load | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
   echo -e "  当前 Endpoint：${C}${cur_host}:${cur_port}${NC}"
-  read -r -p "请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
+  read -r -p "  请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
   raw="$(trim_ws "${raw:-}")"
   [ -n "$raw" ] || return 0
   if [[ "$raw" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
