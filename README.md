@@ -10,6 +10,6 @@
 wget -O sb.sh https://raw.githubusercontent.com/Tangfffyx/sing-box/main/sb.sh && bash sb.sh
 ```
 
-- 非 root 用户：`sudo bash /tmp/sb.sh`
+- 非 root 用户：`sudo bash sb.sh`
 - 全新 Alpine 系统请先执行：`apk add bash`
 - 安装完成后，在终端输入 `s` 即可打开管理面板；卸载请直接在面板的「安装与卸载」中操作。

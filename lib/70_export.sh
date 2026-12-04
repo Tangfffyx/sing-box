@@ -269,15 +269,14 @@ show_qr_codes_page() {
   local title="$1" qr_idx_file="$2"
   local qr_id qr_label qr_uri _ret
   clear
-  print_rect_title "${title} › 二维码"
+  print_rect_title "${title:-节点二维码}" 46
   while IFS=$'\x01' read -r qr_id qr_label qr_uri; do
     [ -n "$qr_uri" ] || continue
     echo -e "\n${C}▸ ${qr_label}${NC}"
     print_terminal_qr "$qr_uri" || true
   done < "$qr_idx_file"
   echo ""
-  ui_hr
-  read -r -p "按回车返回: " _ret || true
+  read -r -p "  按回车返回: " _ret || true
 }
 
 # 渲染单个节点卡片（只输出链接，不直接刷二维码；可选把可扫码项追加到 $4 文件）
@@ -371,17 +370,16 @@ export_nodes_after_install() {
       cat "$body_tmp"
     else
       clear
-      print_rect_title "节点管理 › 新增节点配置"
+      print_rect_title "节点配置" 50
       cat "$body_tmp"
     fi
     echo ""
-    ui_hr
-    read -r -p "输入 m 查看二维码，回车返回: " act || return 0
+    read -r -p "  输入 m 查看二维码，回车返回: " act || return 0
     act="$(trim_ws "${act:-}")"
     case "$act" in
       ""|0|q|Q) return 0 ;;
       m|M)
-        show_qr_codes_page "新增节点配置" "$qr_tmp"
+        show_qr_codes_page "节点二维码" "$qr_tmp"
         ;;
       *)
         warn "无效输入：$act"
@@ -427,8 +425,7 @@ export_configs() {
   # 缺少公网 IP 时绝不输出字面量 IP 假链接和废二维码
   if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
     clear
-    print_rect_title "导出配置"
-    echo ""
+    print_rect_title "导出配置" 50
     err "未能获取本机公网 IP，暂未生成链接和二维码。"
     warn "请检查服务器网络连接后重试。"
     pause
@@ -462,13 +459,7 @@ export_configs() {
     rm -f "$user_dir"/*.tmp 2>/dev/null || true
 
     clear
-    local _page_title="导出配置"
-    if [ "$filter_user" = "admin" ]; then
-      _page_title="导出配置 › 管理员"
-    elif [ -n "$filter_user" ]; then
-      _page_title="导出配置 › ${filter_user}"
-    fi
-    print_rect_title "$_page_title"
+    print_rect_title "导出配置" 50
 
     # 若指定导出某个已停用用户，显式提醒避免误以为当前可直接连
     if [ -n "$filter_user" ] && [ -n "$db_json" ]; then
@@ -617,24 +608,23 @@ export_configs() {
 
     # 交互模式：数字切换用户，m 进入独立清屏二维码页
     if [ "$can_switch_users" -eq 1 ]; then
-      ui_hr
       local u_idx=2 u_name cur_mark=""
       [ "$filter_user" = "admin" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
-      echo -e "  ${C}1.${NC} 管理员 ${cur_mark}"
+      echo -e "  ${C}1.${NC} ${UI_TXT}管理员${NC} ${cur_mark}"
       for u_name in "${biz_users[@]}"; do
         [ "$filter_user" = "$u_name" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
-        echo -e "  ${C}${u_idx}.${NC} ${u_name} ${cur_mark}"
+        echo -e "  ${C}${u_idx}.${NC} ${UI_TXT}${u_name}${NC} ${cur_mark}"
         u_idx=$((u_idx + 1))
       done
+      echo ""
     fi
 
     local act switched=0
     while true; do
-      ui_hr
       if [ "$can_switch_users" -eq 1 ]; then
-        read -r -p "输入用户编号切换，输入 m 查看二维码，回车返回: " act || return 0
+        read -r -p "  输入用户编号切换，输入 m 查看二维码，回车返回: " act || return 0
       else
-        read -r -p "输入 m 查看二维码，回车返回: " act || return 0
+        read -r -p "  输入 m 查看二维码，回车返回: " act || return 0
       fi
       act="$(trim_ws "${act:-}")"
       case "$act" in
@@ -643,7 +633,7 @@ export_configs() {
           if [ "$qr_seq" -le 0 ]; then
             warn "当前暂无可生成二维码的节点。"
           else
-            show_qr_codes_page "$_page_title" "$qr_idx_file"
+            show_qr_codes_page "节点二维码" "$qr_idx_file"
             switched=1
             break
           fi

@@ -839,33 +839,36 @@ protocol_manager() {
     clear
     local json
     json="$(config_load)"
-    print_rect_title "节点管理"
+    print_rect_title "节点管理" 44
     local _proto_tmp
     _proto_tmp="$(mktemp)"
     if protocol_status_summary "$json" >"$_proto_tmp" && [ -s "$_proto_tmp" ]; then
-      local proto_width=15 proto_pad status_txt port_text
-      printf '  %b%-15s %-10s %s%b\n' "$D" "协议" "状态" "端口" "$NC"
+      local c1 c2 c3
+      c1="$(pad_display_text "${D}协议${NC}" 18)"
+      c2="$(pad_display_text "${D}状态${NC}" 14)"
+      printf '  %b%b%b\n' "$c1" "$c2" "${D}端口${NC}"
       while IFS=$'\t' read -r proto status ports; do
-        proto_pad="$(printf "%-${proto_width}s" "$proto")"
         if [ "$status" = "已安装" ]; then
-          status_txt="${G}● 已安装${NC}"
-          port_text="${C}${ports//|/, }${NC}"
+          c1="$(pad_display_text "${W}${proto}${NC}" 18)"
+          c2="$(pad_display_text "${G}● 已安装${NC}" 14)"
+          c3="${C}${ports//|/, }${NC}"
         else
-          status_txt="${D}○ 未安装${NC}"
-          port_text="${D}—${NC}"
+          c1="$(pad_display_text "${D}${proto}${NC}" 18)"
+          c2="$(pad_display_text "${D}○ 未安装${NC}" 14)"
+          c3="${D}—${NC}"
         fi
-        printf '  %b%s%b %b  %b\n' "$W" "$proto_pad" "$NC" "$status_txt" "$port_text"
+        printf '  %b%b%b\n' "$c1" "$c2" "$c3"
       done < "$_proto_tmp"
     else
       echo -e "  ${Y}这台机器还没有节点，输入 1 即可快速添加。${NC}"
     fi
     rm -f "$_proto_tmp" >/dev/null 2>&1 || true
-    ui_hr
-    echo -e "  ${C}1.${NC} 安装节点"
-    echo -e "  ${R}2.${NC} 卸载节点"
+    echo ""
+    echo -e "  ${C}1.${NC} ${UI_TXT}安装节点${NC}"
+    echo -e "  ${R}2.${NC} ${UI_TXT}卸载节点${NC}"
     echo -e "  ${D}0. 返回${NC}"
-    ui_hr
-    read -r -p "请选择操作（回车返回）: " act
+    echo ""
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1) protocol_install_menu "$json" || true ;;
       2) protocol_remove_menu "$json" || true ;;
@@ -911,7 +914,7 @@ clear_config_json() {
 
 view_realtime_log() {
   clear
-  print_rect_title "系统工具 › 查看实时日志"
+  print_rect_title "查看实时日志" 48
   if [ ! -f "$SCRIPT_LOG_FILE" ]; then
     warn "当前暂无日志文件：$SCRIPT_LOG_FILE"
     pause
@@ -938,7 +941,7 @@ view_realtime_log() {
 view_config_formatted() {
   init_manager_env || { pause; return 0; }
   clear
-  print_rect_title "系统工具 › 当前配置文件"
+  print_rect_title "当前配置文件" 48
   sing-box format -c "$CONFIG_FILE" || err "sing-box format 执行失败。"
   echo ""
   pause
@@ -1000,13 +1003,38 @@ singbox_status_summary() {
   fi
 }
 
-# 主界面轻量概览：零网络请求，纯本地快速统计节点/中转/用户/扩展状态
-# 优化：合并多次 jq 调用为单次处理
+# 主界面轻量概览：零网络请求，纯本地单行彩色状态摘要
 singbox_dashboard_summary() {
-  singbox_status_summary
-  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0 w_mode="off" w_cnt=0 tg_en="" tg_role=""
+  local _status _version="" _state
+  case "$INIT_SYSTEM" in
+    systemd)
+      _state="$(systemctl is-active sing-box 2>/dev/null || true)"
+      case "$_state" in
+        active) _status="${G}● 运行中${NC}" ;;
+        failed) _status="${Y}● 异常${NC}" ;;
+        activating) _status="${Y}● 启动中${NC}" ;;
+        *) _status="${R}○ 已停止${NC}" ;;
+      esac
+      ;;
+    openrc)
+      _state="$(rc-service sing-box status 2>&1 || true)"
+      case "$_state" in
+        *crashed*) _status="${Y}● 异常${NC}" ;;
+        *started*|*running*) _status="${G}● 运行中${NC}" ;;
+        *stopped*) _status="${R}○ 已停止${NC}" ;;
+        *) singbox_service_active && _status="${G}● 运行中${NC}" || _status="${R}○ 已停止${NC}" ;;
+      esac
+      ;;
+    *)
+      singbox_service_active && _status="${G}● 运行中${NC}" || _status="${R}○ 已停止${NC}"
+      ;;
+  esac
 
-  # 单次 jq 读取所有配置数据
+  if [ -x "$SINGBOX_BIN" ]; then
+    _version="$("$SINGBOX_BIN" version 2>/dev/null | awk '/^sing-box version / {print $3; exit}')"
+  fi
+
+  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0 w_mode="off" w_cnt=0 tg_en="" tg_role=""
   if [ -s "$CONFIG_FILE" ] && [ -s "$USER_DB_FILE" ] && has_cmd jq; then
     read -r node_cnt relay_cnt user_cnt disabled_cnt < <(
       jq -s -r '
@@ -1033,24 +1061,35 @@ singbox_dashboard_summary() {
       jq -r '[(.warp.mode // "off"), ((.warp.rules // []) | length | tostring)] | @tsv' "$META_FILE" 2>/dev/null || printf 'off\t0\n'
     )
     if [ "$w_mode" = "all" ]; then
-      warp_seg=" · ${G}WARP 全局${NC}"
+      warp_seg=" ${D}·${NC} ${G}WARP 全局${NC}"
     elif [ "$w_mode" = "rules" ] && [ "${w_cnt:-0}" -gt 0 ]; then
-      warp_seg=" · ${G}WARP ${w_cnt}条${NC}"
+      warp_seg=" ${D}·${NC} ${G}WARP ${w_cnt}条${NC}"
     fi
   fi
   if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
     read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
     if [ "$tg_en" = "true" ]; then
       case "$tg_role" in
-        center) tg_seg=" · ${G}TG 中心端${NC}" ;;
-        agent)  tg_seg=" · ${G}TG 节点端${NC}" ;;
-        *)      tg_seg=" · ${G}TG 已启用${NC}" ;;
+        center) tg_seg=" ${D}·${NC} ${G}TG 中心${NC}" ;;
+        agent)  tg_seg=" ${D}·${NC} ${G}TG 节点${NC}" ;;
+        *)      tg_seg=" ${D}·${NC} ${G}TG 已开${NC}" ;;
       esac
     fi
   fi
 
-  printf '  %b概览%b  节点 %b%s%b · 中转 %b%s%b · 用户 %b%s%b%b%b\n' \
-    "$D" "$NC" "$W" "${node_cnt:-0}" "$NC" "$W" "${relay_cnt:-0}" "$NC" "$W" "${user_cnt:-0}" "$NC" "$warp_seg" "$tg_seg"
+  local ver_txt
+  if [ -z "$_version" ]; then
+    ver_txt="${Y}(未安装 sing-box)${NC}"
+  else
+    ver_txt="${D}v${_version}${NC}"
+  fi
+
+  printf '  %b %b   %b节点%b %b%s%b %b·%b %b中转%b %b%s%b %b·%b %b用户%b %b%s%b%b%b\n' \
+    "$_status" "$ver_txt" \
+    "$D" "$NC" "$C" "${node_cnt:-0}" "$NC" \
+    "$D" "$NC" "$D" "$NC" "$B" "${relay_cnt:-0}" "$NC" \
+    "$D" "$NC" "$D" "$NC" "$W" "${user_cnt:-0}" "$NC" \
+    "$warp_seg" "$tg_seg"
 }
 
 singbox_restart() {
@@ -1111,7 +1150,7 @@ singbox_stop() {
 # 精简只读诊断页（零网络请求、天然脱敏：不含链接/密码/UUID/IP/密钥/私钥）
 show_system_diagnostics() {
   clear
-  print_rect_title "系统工具 › 运行诊断与反馈摘要"
+  print_rect_title "运行诊断与反馈摘要" 52
 
   local core_ver="未安装" svc_state="已停止" cfg_state="未找到"
   local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0
@@ -1193,27 +1232,27 @@ show_system_diagnostics() {
 system_tools_menu() {
   while true; do
     clear
-    print_rect_title "系统工具"
+    print_rect_title "系统工具" 46
     singbox_status_summary
     cron_job_status_line "实时同步" "$PERIODIC_SYNC_CRON_MARK"
     cron_job_status_line "日常维护" "$DAILY_MAINTENANCE_CRON_MARK"
-    ui_hr
+    echo ""
     local toggle_label
     if singbox_service_active; then
       toggle_label="停止 sing-box 服务"
     else
       toggle_label="启动 sing-box 服务"
     fi
-    echo -e "  ${C}1.${NC} 重启 sing-box 服务"
-    echo -e "  ${C}2.${NC} ${toggle_label}"
-    echo -e "  ${C}3.${NC} 查看实时运行日志"
-    echo -e "  ${C}4.${NC} 查看当前配置文件"
-    echo -e "  ${C}5.${NC} 运行诊断与反馈摘要"
-    echo -e "  ${R}6.${NC} 重置全部节点配置"
+    echo -e "  ${C}1.${NC} ${UI_TXT}重启 sing-box 服务${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}${toggle_label}${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}查看实时运行日志${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}查看当前配置文件${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}运行诊断与反馈摘要${NC}"
+    echo -e "  ${R}6.${NC} ${UI_TXT}重置全部节点配置${NC}"
     echo -e "  ${D}0. 返回${NC}"
-    ui_hr
+    echo ""
     local act
-    read -r -p "请选择操作（回车返回）: " act
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1) singbox_restart ;;
       2)

@@ -643,11 +643,11 @@ warp_custom_rule_menu() {
   warp_require_wireproxy_ready || return 1
   [ "$(warp_mode_now)" = "all" ] && was_all=1
   clear
-  print_rect_title "WARP 分流 › 自定义网站规则"
+  print_rect_title "自定义网站规则" 50
   echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将走 WARP。${NC}"
   echo -e "  ${D}规则列表：${WARP_RULE_LOOKUP_URL}${NC}"
   echo ""
-  read -r -p "请输入规则名（回车返回）：" raw
+  read -r -p "  请输入规则名（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   file="$(warp_normalize_rule_file "$raw")" || { pause; return 1; }
   if ! warp_validate_rule_file "$file"; then
@@ -684,15 +684,15 @@ warp_rules_delete_menu() {
   [ "$count" -gt 0 ] || { warn "当前没有可删除的 WARP 分流。"; pause; return 0; }
 
   clear
-  print_rect_title "WARP 分流 › 删除分流规则"
-  echo "当前分流至 WARP 的服务："
+  print_rect_title "删除分流规则" 50
+  echo -e "  ${D}当前分流至 WARP 的服务：${NC}"
   warp_rules_print_numbered
-  warp_hr
-  echo -e "  ${R}99.${NC} 删除全部分流"
+  echo ""
+  echo -e "  ${R}99.${NC} ${UI_TXT}删除全部分流${NC}"
   echo -e "  ${D}0. 返回${NC}"
   echo ""
   echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
-  read -r -p "请输入要删除的编号（回车返回）：" raw
+  read -r -p "  请输入要删除的编号（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   [ "$raw" = "0" ] && return 0
 
@@ -732,9 +732,9 @@ warp_rules_delete_menu() {
 }
 
 warp_print_header() {
-  print_rect_title "WARP 分流"
-  echo -e "  ${C}说明：${NC}让指定网站或全部出口流量改走 Cloudflare IP，其他流量不受影响。"
-  warp_hr
+  print_rect_title "WARP 分流" 54
+  echo -e "  ${D}说明：让指定网站或全部出口流量改走 Cloudflare IP，其他流量不受影响。${NC}"
+  echo ""
 }
 
 warp_print_status() {
@@ -744,37 +744,37 @@ warp_print_status() {
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
     ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
-    echo -e "  ${D}WARP 状态：${NC}${G}● 全部出口流量走 WARP${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    echo -e "  ${D}状态${NC}  ${G}● 全部出口流量走 WARP${NC} ${D}(${ep_host}:${ep_port})${NC}"
     echo -e "  ${D}当前所有直连出口均已走 WARP，无需单独添加网站；若选择下方网站将自动切回按网站分流。${NC}"
   elif warp_native_ready; then
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
     ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
-    echo -e "  ${D}WARP 状态：${NC}${G}● 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    echo -e "  ${D}状态${NC}  ${G}● 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
     if warp_wireproxy_ready; then
       echo -e "  ${Y}! 提示：已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
     fi
   elif warp_wireproxy_ready; then
-    echo -e "  ${D}WARP 状态：${NC}${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display))${NC}"
+    echo -e "  ${D}状态${NC}  ${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display))${NC}"
   else
-    echo -e "  ${D}WARP 状态：${NC}${D}○ 未开启（选择下方任意项将自动配置）${NC}"
+    echo -e "  ${D}状态${NC}  ${D}○ 未开启（选择下方任意项将自动配置）${NC}"
   fi
   echo ""
   split_rule_overview_lines
-  warp_hr
+  echo ""
 }
 
 warp_advanced_menu() {
   clear
-  print_rect_title "WARP 分流 › 高级设置"
+  print_rect_title "WARP 高级设置" 50
   echo -e "  ${D}说明：若默认连接不稳定，可更换 Cloudflare 优选地址或重新注册免费凭证。${NC}"
   echo ""
-  echo -e "  ${C}1.${NC} 修改 WARP 连接地址（优选 IP:端口）"
-  echo -e "  ${C}2.${NC} 重新注册免费 WARP 凭证"
+  echo -e "  ${C}1.${NC} ${UI_TXT}修改 WARP 连接地址（优选 IP:端口）${NC}"
+  echo -e "  ${C}2.${NC} ${UI_TXT}重新注册免费 WARP 凭证${NC}"
   echo -e "  ${D}0. 返回${NC}"
-  ui_hr
+  echo ""
   local w_sub
-  read -r -p "请选择（回车返回）: " w_sub
+  read -r -p "  请选择（回车返回）: " w_sub
   case "$(trim_ws "${w_sub:-}")" in
     1) warp_set_custom_endpoint_menu || true ;;
     2)
@@ -797,26 +797,26 @@ warp_manager_menu() {
     count="$(warp_rules_count)"
     w_mode="$(warp_mode_now)"
 
-    echo -e "  ${C}1.${NC} AI 服务 ${D}(ChatGPT / Claude / Gemini 等)${NC}"
-    echo -e "  ${C}2.${NC} Google"
-    echo -e "  ${C}3.${NC} Netflix"
-    echo -e "  ${C}4.${NC} Disney+"
-    echo -e "  ${C}5.${NC} YouTube"
-    echo -e "  ${C}6.${NC} TikTok"
-    echo -e "  ${C}7.${NC} 自定义网站规则"
+    echo -e "  ${C}1.${NC} ${UI_TXT}AI 服务${NC} ${D}(ChatGPT / Claude / Gemini 等)${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}Google${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}Netflix${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}Disney+${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}YouTube${NC}"
+    echo -e "  ${C}6.${NC} ${UI_TXT}TikTok${NC}"
+    echo -e "  ${C}7.${NC} ${UI_TXT}自定义网站规则${NC}"
     if [ "$count" -gt 0 ]; then
-      echo -e "  ${R}8.${NC} 删除分流规则"
+      echo -e "  ${R}8.${NC} ${UI_TXT}删除分流规则${NC}"
     fi
     if [ "$w_mode" = "all" ]; then
-      echo -e "  ${Y}9.${NC} 关闭全部流量走 WARP"
+      echo -e "  ${Y}9.${NC} ${UI_TXT}关闭全部流量走 WARP${NC}"
     else
-      echo -e "  ${G}9.${NC} 全部出口流量走 WARP"
+      echo -e "  ${G}9.${NC} ${UI_TXT}全部出口流量走 WARP${NC}"
     fi
     echo -e "  ${D}e. 高级设置（换优选地址 / 重注册）${NC}"
     echo -e "  ${D}0. 返回${NC}"
-    ui_hr
+    echo ""
     echo -e "  ${D}提示：1-6 支持多选（如 1+3）${NC}"
-    read -r -p "请选择操作（回车返回）: " act
+    read -r -p "  请选择操作（回车返回）: " act
     act="$(trim_ws "${act:-}")"
     case "$act" in
       0|q|Q|"") return 0 ;;

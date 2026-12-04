@@ -220,7 +220,7 @@ ensure_local_script_entrypoint_once() {
 update_management_script() {
   require_root
   clear
-  print_rect_title "更新管理脚本"
+  print_rect_title "更新脚本" 46
   param_echo "当前脚本版本" "v${SCRIPT_VERSION}"
   echo ""
   local repo="${SINGBOX_RELEASE_REPO:-Tangfffyx/sing-box}"
@@ -571,7 +571,11 @@ prepare_script_runtime() {
 
 install_or_update_singbox() {
   clear
-  print_rect_title "安装与卸载 › 安装 / 更新 sing-box"
+  if singbox_command_exists; then
+    print_rect_title "更新 sing-box" 46
+  else
+    print_rect_title "安装 sing-box" 46
+  fi
 
   ui_step 1 5 "准备环境与检查版本"
   ensure_deps_for_installer || { pause; return 1; }
@@ -1051,7 +1055,7 @@ chrony_repair_service() {
 sync_system_time_chrony() {
   require_root
   clear
-  print_rect_title "系统工具 › 同步系统时间"
+  print_rect_title "同步系统时间" 46
   if ! has_cmd chronyc; then
     warn "未检测到 chrony，开始安装..."
     install_pkg chrony || { err "chrony 安装失败。"; pause; return 1; }
@@ -1173,13 +1177,13 @@ _uninstall_core_runtime() {
 uninstall_singbox_keep_config() {
   require_root
   clear
-  print_rect_title "安装与卸载 › 卸载 sing-box"
-  echo -e "  ${C}1.${NC} 仅卸载程序（保留配置与用户数据）"
-  echo -e "  ${R}2.${NC} 彻底卸载并清空全部数据"
+  print_rect_title "卸载 sing-box" 46
+  echo -e "  ${C}1.${NC} ${UI_TXT}仅卸载程序（保留配置与用户数据）${NC}"
+  echo -e "  ${R}2.${NC} ${UI_TXT}彻底卸载并清空全部数据${NC}"
   echo -e "  ${D}0. 返回${NC}"
-  ui_hr
+  echo ""
   local mode
-  read -r -p "请选择卸载方式（回车返回）: " mode
+  read -r -p "  请选择卸载方式（回车返回）: " mode
   case "${mode:-}" in
     1)
       echo ""
@@ -1210,21 +1214,21 @@ uninstall_singbox_keep_config() {
 install_and_uninstall_menu() {
   while true; do
     clear
-    print_rect_title "安装与卸载"
-    printf '  %b脚本版本：%b%bv%s%b\n' "$D" "$NC" "$C" "$SCRIPT_VERSION" "$NC"
+    print_rect_title "安装与卸载" 46
+    printf '  %b脚本%b  %bv%s%b\n' "$D" "$NC" "$C" "$SCRIPT_VERSION" "$NC"
     singbox_status_summary
-    ui_hr
+    echo ""
     local core_action_label="安装 sing-box"
     if singbox_command_exists; then
       core_action_label="更新 sing-box"
     fi
-    echo -e "  ${C}1.${NC} ${core_action_label}"
-    echo -e "  ${C}2.${NC} 更新脚本"
-    echo -e "  ${R}3.${NC} 卸载 sing-box"
+    echo -e "  ${C}1.${NC} ${UI_TXT}${core_action_label}${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}更新脚本${NC}"
+    echo -e "  ${R}3.${NC} ${UI_TXT}卸载 sing-box${NC}"
     echo -e "  ${D}0. 返回${NC}"
-    ui_hr
+    echo ""
     local opt
-    read -r -p "请选择操作（回车返回）: " opt
+    read -r -p "  请选择操作（回车返回）: " opt
     case "${opt:-}" in
       1) install_or_update_singbox || true ;;
       2) update_management_script || true ;;

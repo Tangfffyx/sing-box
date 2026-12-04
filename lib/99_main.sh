@@ -13,8 +13,7 @@ main_menu() {
      && [ ! -s "$CONFIG_FILE" ] && [ ! -s "$USER_DB_FILE" ]; then
     while true; do
       clear
-      print_rect_title "欢迎使用 Sing-box 管理面板  v${SCRIPT_VERSION}"
-      echo ""
+      print_rect_title "SING-BOX 管理脚本 v${SCRIPT_VERSION}" 56
       echo -e "  ${Y}检测到本机尚未安装 sing-box${NC}"
       echo ""
       local choice
@@ -37,41 +36,40 @@ main_menu() {
 
   while true; do
     clear
-    print_rect_title "Sing-box 管理面板  v${SCRIPT_VERSION}"
+    print_rect_title "SING-BOX 管理脚本 v${SCRIPT_VERSION}" 56
     singbox_dashboard_summary
-    ui_hr
 
     # 计算状态角标
     local user_badge="" install_badge=""
     if [ -s "$USER_DB_FILE" ] && has_cmd jq; then
       local disabled_cnt
       disabled_cnt="$(jq -r '[.users // {} | .[] | select(.enabled != true)] | length' "$USER_DB_FILE" 2>/dev/null || echo 0)"
-      [ "${disabled_cnt:-0}" -gt 0 ] && user_badge="   ${Y}(! ${disabled_cnt}人已停用)${NC}"
+      [ "${disabled_cnt:-0}" -gt 0 ] && user_badge="   ${Y}! ${disabled_cnt}停用${NC}"
     fi
     if [ -s "$UPSTREAM_TAG_CACHE_FILE" ] && has_cmd jq; then
       local cached_ver installed_ver
       cached_ver="$(get_cached_upstream_version 2>/dev/null || true)"
       installed_ver="$(get_installed_version 2>/dev/null || true)"
       if [ -n "$cached_ver" ] && [ -n "$installed_ver" ] && version_ge "$cached_ver" "$installed_ver" && [ "$cached_ver" != "$installed_ver" ]; then
-        install_badge="   ${Y}(↑ v${cached_ver})${NC}"
+        install_badge="   ${Y}↑ v${cached_ver}${NC}"
       fi
     fi
 
     ui_section "核心功能"
-    echo -e "    ${C}1.${NC} 节点管理"
-    echo -e "    ${C}2.${NC} 中转管理"
-    echo -e "    ${C}3.${NC} 用户管理${user_badge}"
-    echo -e "    ${C}4.${NC} 导出配置"
+    echo -e "    ${C}1.${NC} ${UI_TXT}节点管理${NC}"
+    echo -e "    ${C}2.${NC} ${UI_TXT}中转管理${NC}"
+    echo -e "    ${C}3.${NC} ${UI_TXT}用户管理${NC}${user_badge}"
+    echo -e "    ${C}4.${NC} ${UI_TXT}导出配置${NC}"
 
     ui_section "系统与扩展"
-    echo -e "    ${C}5.${NC} 安装与卸载${install_badge}"
-    echo -e "    ${C}6.${NC} 系统工具"
-    echo -e "    ${C}7.${NC} WARP 分流"
-    echo -e "    ${C}8.${NC} Telegram Bot"
+    echo -e "    ${C}5.${NC} ${UI_TXT}安装与卸载${NC}${install_badge}"
+    echo -e "    ${C}6.${NC} ${UI_TXT}系统工具${NC}"
+    echo -e "    ${C}7.${NC} ${UI_TXT}WARP 分流${NC}"
+    echo -e "    ${C}8.${NC} ${UI_TXT}Telegram Bot${NC}"
     echo ""
     echo -e "    ${D}0. 退出${NC}"
-    ui_hr
-    read -r -p "请选择操作: " opt
+    echo ""
+    read -r -p "  请选择操作: " opt
     case "${opt:-}" in
       1) protocol_manager || true ;;
       2) manage_relay_nodes || true ;;

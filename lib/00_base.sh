@@ -51,9 +51,17 @@ TG_AGENT_LOCK_FILE="/var/lock/singbox-tg-agent.lock"
 # 与 OS 时区无关，避免跨 VPS 因 OS 时区不同导致重置/到期时刻分裂。
 BUSINESS_TZ="Asia/Shanghai"
 
-# -------------------- 颜色 --------------------
-B='\033[1;34m'; G='\033[1;32m'; R='\033[1;31m'; Y='\033[1;33m'
-C='\033[1;36m'; NC='\033[0m'; W='\033[1;37m'; D='\033[2m'
+# -------------------- 颜色（256色克制高级调色板） --------------------
+B='\033[1;38;5;111m'         # 柔和蓝紫（分组标题）
+G='\033[1;38;5;78m'          # 翠绿（运行中 / 已安装 / WARP）
+R='\033[1;38;5;203m'         # 珊瑚红（危险操作 / 已停止）
+Y='\033[1;38;5;214m'         # 琥珀黄（提醒 / 更新 / 告警）
+C='\033[1;38;5;81m'          # 冰青高亮（编号 / 端口）
+W='\033[1;97m'               # 纯白粗体
+D='\033[38;5;244m'           # 高级冷灰（辅助文字 / 返回 / 未安装）
+UI_TXT='\033[38;5;252m'      # 柔和亮白正文
+UI_BAR='\033[48;5;24m\033[1;97m' # 深海靛蓝实底 + 纯白粗字（通栏顶栏）
+NC='\033[0m'
 
 # -------------------- 日志/UI 函数 --------------------
 say()  { echo -e "${C}•${NC} $*"; }
@@ -88,7 +96,7 @@ ui_hr() {
 }
 
 ui_section() {
-  printf '\n  %b%s%b\n' "$W" "$1" "$NC"
+  printf '\n  %b%s%b\n' "$B" "$1" "$NC"
 }
 
 # 生成轻量可视化进度条（默认 10 格，如 ████░░░░░░）
@@ -190,7 +198,7 @@ text_display_width() {
           # UTF-8 多字节字符：判断首字节字节数
           b2 = substr($0, i, 2)
           b3 = substr($0, i, 3)
-          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯" || b3 == "▎" || b3 == "›" || b3 == "●" || b3 == "○" || b3 == "·") {
+          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯" || b3 == "▎" || b3 == "›" || b3 == "●" || b3 == "○" || b3 == "·" || b3 == "↑") {
             w += 1
             i += 3
           } else if (c >= "\360") {
@@ -231,12 +239,25 @@ pad_display_text() {
 
 print_rect_title() {
   local title="$1"
-  printf '%b▎%b %b%s%b\n' "$C" "$NC" "$W" "$title" "$NC"
-  ui_hr
+  local width="${2:-50}"
+  local title_width pad left right blank
+  title_width="$(text_display_width "$title")"
+  if [ $((title_width + 8)) -gt "$width" ]; then
+    width=$((title_width + 8))
+  fi
+  pad=$((width - title_width))
+  left=$((pad / 2))
+  right=$((pad - left))
+  blank="$(printf '%*s' "$width" "")"
+
+  printf '\n'
+  printf '  %b%s%b\n' "$UI_BAR" "$blank" "$NC"
+  printf '  %b%*s%s%*s%b\n' "$UI_BAR" "$left" "" "$title" "$right" "" "$NC"
+  printf '  %b%s%b\n\n' "$UI_BAR" "$blank" "$NC"
 
   # 显示顶部状态条（如果有，展示一次后自动清空）
   if [ -n "${_UI_FLASH_MSG:-}" ]; then
-    printf '  %b\n' "$_UI_FLASH_MSG"
+    printf '  %b\n\n' "$_UI_FLASH_MSG"
     _UI_FLASH_MSG=""
   fi
 }

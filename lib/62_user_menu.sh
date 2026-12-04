@@ -340,7 +340,7 @@ user_add_menu() {
   before_db="$db_json"
   json="$(config_load)"
   clear
-  print_rect_title "用户管理 › 新增用户"
+  print_rect_title "新增用户" 56
   show_user_status_table "$db_json"
   read -r -p "请输入用户名（回车返回）: " username
   if ! is_valid_user_name "$username"; then
@@ -403,7 +403,7 @@ user_manage_permission_menu() {
   local nodes=() node i raw picks=() invalid=0 sel idx selected_json new_db
 
   clear >&2
-  print_rect_title "用户管理 › ${username} › 节点权限" >&2
+  print_rect_title "节点权限" 52 >&2
   show_user_status_table "$db_json" >&2
   current_nodes_json="$(echo "$db_json" | jq -c --arg u "$username" '(.users[$u].nodes // [])')"
 
@@ -465,7 +465,7 @@ user_manage_package_menu() {
   local db_json="$1" username="$2"
   local current_quota current_reset current_expire quota_in reset_in expire_in quota_val reset_val expire_val
   clear >&2
-  print_rect_title "用户管理 › ${username} › 套餐设置" >&2
+  print_rect_title "套餐设置" 56 >&2
   show_user_status_table "$db_json" >&2
 
   IFS=$'\x01' read -r current_quota current_reset current_expire < <(
@@ -556,7 +556,7 @@ user_manage_package_menu() {
 user_add_usage_menu() {
   local db_json="$1" username="$2" raw bytes
   clear >&2
-  print_rect_title "用户管理 › ${username} › 补正流量" >&2
+  print_rect_title "补正流量" 56 >&2
   show_user_status_table "$db_json" >&2
   ui_echo "${D}支持正负数，如 5GB 或 -100MB${NC}"
   read -r -p "请输入要调整的流量（带单位 MB/GB/TB，回车返回）: " raw
@@ -578,7 +578,7 @@ user_add_usage_menu() {
 user_reset_usage_menu() {
   local db_json="$1" username="$2"
   clear >&2
-  print_rect_title "用户管理 › ${username} › 清零流量" >&2
+  print_rect_title "清零流量" 56 >&2
   show_user_status_table "$db_json" >&2
   ui_echo "${D}清零已用流量，不影响套餐和到期时间${NC}"
   local ans
@@ -624,7 +624,7 @@ user_renew_menu() {
   local current_expire today base_date expired=0 choice months custom_months new_expire
 
   clear >&2
-  print_rect_title "用户管理 › ${username} › 一键续期" >&2
+  print_rect_title "一键续期" 56 >&2
   show_user_status_table "$db_json" >&2
 
   current_expire="$(echo "$db_json" | jq -r --arg u "$username" '.users[$u].expire_at // "0"')"
@@ -708,26 +708,26 @@ user_manage_single() {
     db_json="$(user_db_load)"
     json="$(config_load)"
     clear
-    print_rect_title "用户管理 › ${username}"
+    print_rect_title "管理用户 · ${username}" 52
     show_user_detail_card "$db_json" "$username"
     show_user_allowed_nodes "$db_json" "$username"
-    ui_hr
+    echo ""
     local toggle_txt
     if user_db_user_is_enabled "$db_json" "$username"; then
       toggle_txt="停用该用户"
     else
       toggle_txt="启用该用户"
     fi
-    echo -e "  ${C}1.${NC} ${toggle_txt}"
-    [ $is_admin -eq 0 ] && echo -e "  ${C}2.${NC} 节点权限"
-    echo -e "  ${C}3.${NC} 套餐与到期设置"
-    echo -e "  ${C}4.${NC} 清零已用流量"
-    echo -e "  ${C}5.${NC} 补正 / 调整流量"
-    echo -e "  ${C}6.${NC} 一键续期"
-    echo -e "  ${C}7.${NC} 导出该用户配置"
+    echo -e "  ${C}1.${NC} ${UI_TXT}${toggle_txt}${NC}"
+    [ $is_admin -eq 0 ] && echo -e "  ${C}2.${NC} ${UI_TXT}节点权限${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}套餐与到期设置${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}清零已用流量${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}补正 / 调整流量${NC}"
+    echo -e "  ${C}6.${NC} ${UI_TXT}一键续期${NC}"
+    echo -e "  ${C}7.${NC} ${UI_TXT}导出该用户配置${NC}"
     echo -e "  ${D}0. 返回${NC}"
-    ui_hr
-    read -r -p "请选择操作（回车返回）: " act
+    echo ""
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1)
         if user_db_user_is_enabled "$db_json" "$username"; then
@@ -786,7 +786,7 @@ user_select_and_manage_menu() {
   local db_json usernames=() ans idx username
   db_json="$(user_db_load)"
   clear
-  print_rect_title "用户管理 › 管理用户"
+  print_rect_title "管理用户" 56
   show_user_status_table "$db_json"
   mapfile -t usernames < <(user_db_all_users "$db_json")
   local i=1
@@ -810,7 +810,7 @@ user_delete_menu() {
   db_json="$(user_db_load)"
   json="$(config_load)"
   clear
-  print_rect_title "用户管理 › 删除用户"
+  print_rect_title "删除用户" 56
   show_user_status_table "$db_json"
   mapfile -t usernames < <(echo "$db_json" | jq -r '.users | keys[] | select(. != "admin")')
   if [ ${#usernames[@]} -eq 0 ]; then
@@ -871,14 +871,14 @@ user_manager_menu() {
     [ "$page" -gt "$total_pages" ] && page="$total_pages"
     [ "$page" -lt 1 ] && page=1
     clear
-    print_rect_title "用户管理"
+    print_rect_title "用户管理" 56
     show_user_status_table "$db_json" "$page" "$page_size"
-    echo -e "  ${C}1.${NC} 新增用户"
-    echo -e "  ${C}2.${NC} 管理用户"
-    echo -e "  ${R}3.${NC} 删除用户"
+    echo -e "  ${C}1.${NC} ${UI_TXT}新增用户${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}管理用户${NC}"
+    echo -e "  ${R}3.${NC} ${UI_TXT}删除用户${NC}"
     echo -e "  ${D}0. 返回${NC}"
-    ui_hr
-    read -r -p "请选择操作（回车返回）: " act
+    echo ""
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1) user_add_menu || true ;;
       2) user_select_and_manage_menu || true ;;
