@@ -375,6 +375,19 @@ test_v72_fixes() {
   [ "$(wc -l < "$_fetch_log" | tr -d ' ')" -eq 1 ]
   assert_json "$(cat "$UPSTREAM_TAG_CACHE_FILE")" '.tag == "v1.14.9"'
 
+  # 3.8 纯资料变更快速通道 & 系统快速 UUID 验证
+  local fast_uuid
+  fast_uuid="$(generate_uuid_fast)"
+  [[ "$fast_uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+  local rt_a rt_b rt_c rt_d
+  rt_a='{"users":{"admin":{"enabled":true,"allow_all_nodes":true,"nodes":[]},"bob":{"enabled":true,"allow_all_nodes":false,"nodes":["anytls-443"],"quota_gb":10,"expire_at":"2026-12-31"}}}'
+  rt_b='{"users":{"admin":{"enabled":true,"allow_all_nodes":true,"nodes":[]},"bob":{"enabled":true,"allow_all_nodes":false,"nodes":["anytls-443"],"quota_gb":50,"expire_at":"2027-12-31"},"empty_u":{"enabled":true,"allow_all_nodes":false,"nodes":[]}}}'
+  rt_c='{"users":{"admin":{"enabled":true,"allow_all_nodes":true,"nodes":[]},"bob":{"enabled":false,"allow_all_nodes":false,"nodes":["anytls-443"],"quota_gb":10,"expire_at":"2026-12-31"}}}'
+  rt_d='{"users":{"admin":{"enabled":true,"allow_all_nodes":true,"nodes":[]},"bob":{"enabled":true,"allow_all_nodes":false,"nodes":["anytls-443","hy2-443"],"quota_gb":10,"expire_at":"2026-12-31"}}}'
+  user_db_runtime_projection_unchanged "$rt_a" "$rt_b"
+  if user_db_runtime_projection_unchanged "$rt_a" "$rt_c"; then return 1; fi
+  if user_db_runtime_projection_unchanged "$rt_a" "$rt_d"; then return 1; fi
+
   # 4. SOCKS5 停用再恢复保留原密码（凭据持久化在 user_db）
   if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
     source "$ROOT/lib/20_protocol.sh"

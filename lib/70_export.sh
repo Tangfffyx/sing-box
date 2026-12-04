@@ -268,7 +268,7 @@ show_qr_codes_page() {
   print_rect_title "${title:-节点二维码}" 46
   while IFS=$'\x01' read -r qr_id qr_label qr_uri; do
     [ -n "$qr_uri" ] || continue
-    echo -e "\n${C}▸ ${qr_label}${NC}"
+    echo -e "\n  ${C}▸ ${qr_label}${NC}"
     print_terminal_qr "$qr_uri" || true
   done < "$qr_idx_file"
   echo ""
@@ -307,21 +307,21 @@ export_single_node_after_install() {
     "$obfs_type" "$obfs_pass" "$name" "$uuid" "$pass" "$flow" "$ip" "$host_fmt" "example.com" "example.com" "$meta_json" || return 0
 
   if [ -n "$_EXP_ERROR" ]; then
-    echo -e "\n${C}▸ ${name}${NC}"
+    echo -e "\n  ${C}▸ ${name}${NC}"
     warn "$_EXP_ERROR"
     return 0
   fi
 
   if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
-    echo -e "\n${C}▸ ${name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
-    echo -e "  ${G}${_EXP_LINK}${NC}"
+    echo -e "\n  ${C}▸ ${name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
+    echo -e "    ${G}${_EXP_LINK}${NC}"
     return 0
   fi
 
-  echo -e "\n${C}▸ ${name}${NC}"
-  [ -n "$_EXP_LINK" ]  && echo -e "  ${D}通用${NC}  ${_EXP_LINK}"
-  [ -n "$_EXP_CLASH" ] && echo -e "  ${D}Clash${NC} ${_EXP_CLASH}"
-  [ -n "$_EXP_QX" ]    && echo -e "  ${D}QX${NC}    ${_EXP_QX}"
+  echo -e "\n  ${C}▸ ${name}${NC}"
+  [ -n "$_EXP_LINK" ]  && echo -e "    ${D}通用${NC}  ${_EXP_LINK}"
+  [ -n "$_EXP_CLASH" ] && echo -e "    ${D}Clash${NC} ${_EXP_CLASH}"
+  [ -n "$_EXP_QX" ]    && echo -e "    ${D}QX${NC}    ${_EXP_QX}"
   if [ -n "$qr_out_file" ] && [ -n "$_EXP_LINK" ]; then
     printf '0\x01%s\x01%s\n' "$name" "$_EXP_LINK" >> "$qr_out_file"
   fi
@@ -513,26 +513,26 @@ export_configs() {
 
       if [ -n "$_EXP_ERROR" ]; then
         {
-          echo -e "\n${Y}▸ ${out_name}${NC}"
-          echo -e "  ${Y}! ${_EXP_ERROR}${NC}"
+          echo -e "\n  ${Y}▸ ${out_name}${NC}"
+          echo -e "    ${Y}! ${_EXP_ERROR}${NC}"
         } >> "$target_file"
         continue
       fi
 
       if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
         {
-          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
-          echo -e "  ${D}对接串${NC} ${_EXP_LINK}"
+          echo -e "\n  ${C}▸ ${out_name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
+          echo -e "    ${D}对接串${NC} ${_EXP_LINK}"
         } >> "$target_file"
         continue
       fi
 
       _register_qr_entry "$out_name" "$_EXP_LINK"
       {
-        echo -e "\n${C}▸ ${out_name}${NC}"
-        [ -n "$_EXP_LINK" ]  && echo -e "  ${D}通用${NC}  ${_EXP_LINK}"
-        [ -n "$_EXP_CLASH" ] && echo -e "  ${D}Clash${NC} ${_EXP_CLASH}"
-        [ -n "$_EXP_QX" ]    && echo -e "  ${D}QX${NC}    ${_EXP_QX}"
+        echo -e "\n  ${C}▸ ${out_name}${NC}"
+        [ -n "$_EXP_LINK" ]  && echo -e "    ${D}通用${NC}  ${_EXP_LINK}"
+        [ -n "$_EXP_CLASH" ] && echo -e "    ${D}Clash${NC} ${_EXP_CLASH}"
+        [ -n "$_EXP_QX" ]    && echo -e "    ${D}QX${NC}    ${_EXP_QX}"
       } >> "$target_file"
     done < <(
       printf '%s\n' "$json" | jq -r "${JQ_SHARED}"'
@@ -562,19 +562,19 @@ export_configs() {
     )
 
     if [ -z "$filter_user" ] || [ "$filter_user" = "admin" ]; then
-      echo -e "\n${C}直连节点${NC}"
+      echo -e "\n  ${B}直连节点${NC}"
       if [ -s "$direct_tmp" ]; then
         cat "$direct_tmp"
       else
-        echo -e "  ${D}暂无直连节点${NC}"
+        echo -e "    ${D}暂无直连节点${NC}"
       fi
 
       if [ -s "$relay_tmp" ] || [ -z "$filter_user" ]; then
-        echo -e "\n${C}中转节点${NC}"
+        echo -e "\n  ${B}中转节点${NC}"
         if [ -s "$relay_tmp" ]; then
           cat "$relay_tmp"
         else
-          echo -e "  ${D}暂无中转节点${NC}"
+          echo -e "    ${D}暂无中转节点${NC}"
         fi
       fi
     fi
@@ -584,15 +584,15 @@ export_configs() {
       while IFS= read -r -d '' user_file; do
         printed=1
         user_name="$(basename "$user_file" .tmp)"
-        echo -e "\n${C}用户：${user_name}${NC}"
+        echo -e "\n  ${B}用户：${user_name}${NC}"
         cat "$user_file"
       done < <(find "$user_dir" -maxdepth 1 -type f -name '*.tmp' -print0 | sort -z)
 
       if [ "$printed" -eq 0 ] && [ -n "$filter_user" ]; then
-        echo -e "\n${Y}用户 ${filter_user} 暂无可用节点（请确认已分配节点权限且已启用）。${NC}"
+        echo -e "\n  ${Y}用户 ${filter_user} 暂无可用节点（请确认已分配节点且已启用）。${NC}"
       elif [ "$printed" -eq 0 ]; then
-        echo -e "\n${C}用户节点${NC}"
-        echo -e "  ${D}暂无其他用户节点${NC}"
+        echo -e "\n  ${B}用户节点${NC}"
+        echo -e "    ${D}暂无其他用户节点${NC}"
       fi
     fi
 

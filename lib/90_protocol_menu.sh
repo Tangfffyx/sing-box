@@ -895,8 +895,9 @@ protocol_manager() {
 clear_config_json() {
   init_manager_env || { pause; return 0; }
   clear
-  echo -e "${Y}--- 清空/重置配置文件 ---${NC}"
-  echo -e "${Y}注意：该操作将清空当前 config.json。${NC}"
+  print_rect_title "重置全部节点配置" 48
+  echo -e "  ${Y}注意：该操作将清空当前所有节点配置与分流状态。${NC}"
+  echo ""
   ask_confirm_yes || { warn "已取消清空/重置。"; pause; return 0; }
   # 原子提交：config 重置 + meta 删 .warp/.relay 在同一把锁内一起做，避免分裂
   local empty_config empty_meta
@@ -933,7 +934,7 @@ view_realtime_log() {
     return 0
   fi
 
-  echo -e "${Y}正在显示最近 10 行日志，并进入实时跟踪；按 Ctrl+C 返回菜单。${NC}"
+  echo -e "  ${Y}正在显示最近 10 行日志，并进入实时跟踪；按 Ctrl+C 返回菜单。${NC}"
 
   local old_trap
   old_trap="$(trap -p INT || true)"

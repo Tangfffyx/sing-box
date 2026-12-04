@@ -152,19 +152,49 @@ user_db_reconcile_user_status() {
   '
 }
 
+# 判断两次 user_db 变更是否会影响 sing-box 运行配置（节点凭据或路由规则）
+# 返回 0 表示纯资料改动（如仅调整未触发状态变化的套餐/到期日/修正流量，或增删无节点用户），可直接落盘无需重载
+user_db_runtime_projection_unchanged() {
+  local old_db="$1" new_db="$2"
+  jq -ne --argjson a "$old_db" --argjson b "$new_db" '
+    def runtime_view:
+      (.users // {})
+      | with_entries(
+          select(.key == "admin" or (.value.allow_all_nodes == true) or ((.value.nodes // []) | length > 0))
+          | .value = {
+              enabled: (.value.enabled == true),
+              allow_all_nodes: (.value.allow_all_nodes == true),
+              nodes: ((.value.nodes // []) | sort)
+            }
+        );
+    ($a | runtime_view) == ($b | runtime_view)
+  ' >/dev/null 2>&1
+}
+
 user_manager_commit_edit() {
   with_manager_lock _user_manager_commit_edit_body "$@"
 }
 
 _user_manager_commit_edit_body() {
-  local before="$1" after="$2" mode="${3:-edit}" target="${4:-}" merged
+  local before="$1" after="$2" mode="${3:-edit}" target="${4:-}" current_db merged
   sync_user_usage_counters || return 1
-  merged="$(merge_user_edit "$(user_db_load)" "$before" "$after" "$mode" "$target")" || {
+  current_db="$(user_db_load)"
+  merged="$(merge_user_edit "$current_db" "$before" "$after" "$mode" "$target")" || {
     err "数据已变化或输入无效，请重新打开菜单后操作。"
     return 1
   }
   if [ -n "$target" ]; then
     merged="$(user_db_reconcile_user_status "$merged" "$target")" || return 1
+  fi
+  # 纯资料变更快速通道：不影响运行中节点权限/启停状态时，直接保存用户库，毫秒级完成
+  if [ -s "$CONFIG_FILE" ] && singbox_service_active 2>/dev/null \
+     && user_db_runtime_projection_unchanged "$current_db" "$merged"; then
+    user_db_save "$merged" || {
+      err "用户数据库保存失败。"
+      return 1
+    }
+    [ "${_USER_MANAGER_APPLY_QUIET_OK:-0}" = "1" ] || ok "用户变更已保存。"
+    return 0
   fi
   _user_manager_apply_changes_body "$merged"
 }

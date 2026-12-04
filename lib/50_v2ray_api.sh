@@ -119,14 +119,13 @@ query_v2ray_api_uptime() {
 }
 
 query_usage_snapshot() {
-  local before after first last stats monotonic
+  local before after last stats monotonic
   before="$(singbox_process_token)" || return 1
-  first="$(query_v2ray_api_uptime)" || return 1
   stats="$(query_v2ray_api_stats_json)" || return 1
   last="$(query_v2ray_api_uptime)" || return 1
   monotonic="$(awk '{print int($1)}' /proc/uptime)" || return 1
   after="$(singbox_process_token)" || return 1
-  [ "$before" = "$after" ] && [ "$last" -ge "$first" ] || return 1
+  [ "$before" = "$after" ] || return 1
   jq -nc --arg process "$after" --argjson start "$((monotonic - last))" --argjson stats "$stats" \
     '{process:$process, start:$start, stats:$stats}'
 }
@@ -169,7 +168,19 @@ account_usage_snapshot() {
 }
 
 sync_user_usage_counters() {
-  with_manager_lock _sync_user_usage_counters_body
+  with_manager_lock _sync_user_usage_counters_body || return $?
+  _LAST_USAGE_SYNC_TS="$(date +%s)"
+  return 0
+}
+
+# 交互展示专用短缓存采样：默认 10 秒内复用上次采样结果，避免翻页/切子菜单反复启动 grpcurl 卡顿
+sync_user_usage_counters_cached() {
+  local max_age="${1:-10}" now
+  now="$(date +%s)"
+  if [ -n "${_LAST_USAGE_SYNC_TS:-}" ] && [ $((now - _LAST_USAGE_SYNC_TS)) -ge 0 ] && [ $((now - _LAST_USAGE_SYNC_TS)) -lt "$max_age" ]; then
+    return 0
+  fi
+  sync_user_usage_counters
 }
 
 _sync_user_usage_counters_body() {

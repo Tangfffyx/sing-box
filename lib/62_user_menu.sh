@@ -413,11 +413,21 @@ user_add_menu() {
       nodes: $nodes
     }
   ')"
-  user_manager_commit_edit "$before_db" "$db_json" || { pause; return 1; }
+  if run_with_spinner "正在保存用户并应用配置..." _user_commit_quiet "$before_db" "$db_json"; then
+    _LAST_USAGE_SYNC_TS="$(date +%s)"
+    ok "用户 ${username} 已添加。"
+  else
+    pause
+    return 1
+  fi
   echo ""
   if ask_confirm_default_yes "是否立即导出用户 ${username} 的节点配置？[Y/n]: "; then
     export_configs "$username" || true
   fi
+}
+
+_user_commit_quiet() {
+  _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_commit_edit "$@"
 }
 
 user_manage_permission_menu() {
@@ -463,7 +473,7 @@ user_manage_permission_menu() {
   done
 
   if [ $invalid -eq 1 ]; then
-    ui_echo "${Y}[WARN]${NC} 输入编号无效，未做任何修改。"
+    ui_echo "  ${Y}!${NC} 输入编号无效，未做任何修改。"
     pause >&2
     return 1
   fi
@@ -542,12 +552,12 @@ user_manage_package_menu() {
       expire_val="$expire_norm"
       break
     else
-      ui_echo "${Y}[WARN]${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车保持当前值），请重新输入。"
+      ui_echo "  ${Y}!${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车保持当前值），请重新输入。"
     fi
   done
 
   if [ "$quota_val" = "$current_quota" ] && [ "$reset_val" = "$current_reset" ] && [ "$expire_val" = "$current_expire" ]; then
-    ui_echo "${C}[INFO]${NC} 未检测到改动，按任意键返回。"
+    ui_echo "  ${C}•${NC} 未检测到改动，按任意键返回。"
     pause >&2
     return 1
   fi
@@ -695,7 +705,7 @@ user_renew_menu() {
     pause >&2
     return 1
   }
-  param_echo "续期后到期时间" "$new_expire"
+  param_echo "续期后到期日" "$new_expire"
   ask_confirm_yn "确认续期吗？(y/N): " || {
     warn "已取消续期。"
     pause >&2
@@ -726,9 +736,8 @@ user_manage_single() {
   local db_json json act new_db mode is_admin=0
   [ "$username" = "admin" ] && is_admin=1
   while true; do
-    sync_user_usage_counters || return 1
+    sync_user_usage_counters_cached 10 >/dev/null 2>&1 || true
     db_json="$(user_db_load)"
-    json="$(config_load)"
     clear
     print_rect_title "管理用户" 56
     show_user_summary_box "$db_json" "$username" 1
@@ -754,7 +763,12 @@ user_manage_single() {
         if user_db_user_is_enabled "$db_json" "$username"; then
           ask_confirm_yn "  确认停用用户 ${username} 吗？[y/N]: " || continue
           new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = false | .users[$u].disabled_reason = "manual"')"
-          user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+          if run_with_spinner "正在停用用户并应用配置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "已停用用户 ${username}。"
+          else
+            pause
+          fi
         else
           local _chk_today _chk_exp _chk_qgb _chk_used
           _chk_today="$(user_today_date)"
@@ -771,7 +785,12 @@ user_manage_single() {
           else
             ask_confirm_yn "  确认启用用户 ${username} 吗？[y/N]: " || continue
             new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')"
-            user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+            if run_with_spinner "正在启用用户并应用配置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+              _LAST_USAGE_SYNC_TS="$(date +%s)"
+              ui_flash_ok "已启用用户 ${username}。"
+            else
+              pause
+            fi
           fi
         fi
         ;;
@@ -779,28 +798,49 @@ user_manage_single() {
         if [ $is_admin -eq 1 ]; then
           warn "无效输入：$act"; sleep 1
         else
+          json="$(config_load)"
           new_db="$(user_manage_permission_menu "$db_json" "$username" "$json")" || new_db=""
           if json_is_object "$new_db"; then
-            user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+            if run_with_spinner "正在应用节点分配..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+              _LAST_USAGE_SYNC_TS="$(date +%s)"
+              ui_flash_ok "节点分配已更新。"
+            else
+              pause
+            fi
           fi
         fi
         ;;
       3)
         new_db="$(user_manage_package_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+          if run_with_spinner "正在保存套餐设置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "套餐设置已保存。"
+          else
+            pause
+          fi
         fi
         ;;
       4)
         new_db="$(user_reset_usage_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" reset "$username" || true
+          if run_with_spinner "正在清零流量..." _user_commit_quiet "$db_json" "$new_db" reset "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "已清零流量。"
+          else
+            pause
+          fi
         fi
         ;;
       5)
         new_db="$(user_add_usage_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" add "$username" || true
+          if run_with_spinner "正在保存流量修正..." _user_commit_quiet "$db_json" "$new_db" add "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "流量修正已保存。"
+          else
+            pause
+          fi
         fi
         ;;
       6)
@@ -808,7 +848,12 @@ user_manage_single() {
         if user_expire_is_past "$(user_today_date)" "$(printf '%s\n' "$db_json" | jq -r --arg u "$username" '.users[$u].expire_at // "0"')"; then mode=reset; fi
         new_db="$(user_renew_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" "$mode" "$username" || true
+          if run_with_spinner "正在应用续期..." _user_commit_quiet "$db_json" "$new_db" "$mode" "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            [ -n "${_UI_FLASH_MSG:-}" ] || ui_flash_ok "续期已完成。"
+          else
+            pause
+          fi
         fi
         ;;
       7)
@@ -845,9 +890,8 @@ user_select_and_manage_menu() {
 }
 
 user_delete_menu() {
-  local db_json json usernames=() ans new_db picks=() part idx username
+  local db_json usernames=() ans new_db picks=() part idx username
   db_json="$(user_db_load)"
-  json="$(config_load)"
   clear
   print_rect_title "删除用户" 56
   show_user_status_table "$db_json"
@@ -878,18 +922,24 @@ user_delete_menu() {
     names_to_delete+=("${usernames[$((part-1))]}")
   done
 
-  echo "即将删除以下用户："
+  echo ""
+  echo -e "  ${Y}即将删除以下用户：${NC}"
   for username in "${names_to_delete[@]}"; do
-    echo "  - $username"
+    echo -e "    - ${W}${username}${NC}"
   done
+  echo ""
   ask_confirm_yes "输入 yes 确认彻底删除（回车取消）: " || return 0
 
   new_db="$db_json"
   for username in "${names_to_delete[@]}"; do
     new_db="$(echo "$new_db" | jq --arg u "$username" 'del(.users[$u])')" || return 1
   done
-  user_manager_commit_edit "$db_json" "$new_db" || true
-  pause
+  if run_with_spinner "正在删除用户并应用配置..." _user_commit_quiet "$db_json" "$new_db"; then
+    _LAST_USAGE_SYNC_TS="$(date +%s)"
+    ui_flash_ok "已删除用户：${names_to_delete[*]}"
+  else
+    pause
+  fi
 }
 
 user_manager_menu() {
@@ -902,7 +952,7 @@ user_manager_menu() {
   fi
   local page=1 page_size=20 total_users=0 total_pages=1
   while true; do
-    sync_user_usage_counters >/dev/null 2>&1 || true
+    sync_user_usage_counters_cached 10 >/dev/null 2>&1 || true
     local db_json
     db_json="$(user_db_load)"
     total_users="$(printf '%s\n' "$db_json" | jq -r '.users | length' 2>/dev/null || echo 0)"

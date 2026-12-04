@@ -800,7 +800,7 @@ warp_manager_menu() {
     count="$(warp_rules_count)"
     w_mode="$(warp_mode_now)"
 
-    echo -e "  ${C}1.${NC} ${UI_TXT}AI 服务${NC} ${D}(ChatGPT / Claude / Gemini 等)${NC}"
+    echo -e "  ${C}1.${NC} ${UI_TXT}AI 服务${NC}"
     echo -e "  ${C}2.${NC} ${UI_TXT}Google${NC}"
     echo -e "  ${C}3.${NC} ${UI_TXT}Netflix${NC}"
     echo -e "  ${C}4.${NC} ${UI_TXT}Disney+${NC}"
@@ -815,7 +815,7 @@ warp_manager_menu() {
     else
       echo -e "  ${G}9.${NC} ${UI_TXT}全部出口流量走 WARP${NC}"
     fi
-    echo -e "  ${D}e. 高级设置（换优选地址 / 重注册）${NC}"
+    echo -e "  ${D}e. 高级设置${NC}"
     echo -e "  ${D}0. 返回${NC}"
     echo ""
     echo -e "  ${D}提示：1-6 支持多选（如 1+3）${NC}"

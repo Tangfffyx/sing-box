@@ -342,19 +342,20 @@ relay_add() {
   fi
 
   clear
-  echo -e "${C}--- 添加/覆盖全部流量中转 ---${NC}"
-  echo -e "${C}请选择入站协议：${NC}"
+  print_rect_title "本机作为中转机" 48
+  echo -e "  ${D}请选择要转发的入站节点：${NC}"
   local i=1 tag proto port
   for line in "${lines[@]}"; do
     IFS=$'\x01' read -r tag proto port <<< "$line"
-    echo -e "  [$i] ${G}${tag}${NC}"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${tag}${NC}"
     i=$((i+1))
   done
   echo ""
-  echo -e "${C}当前已配置全部流量中转：${NC}"
+  echo -e "  ${D}当前已配置全部流量中转：${NC}"
   if ! show_managed_relay_lines "$json"; then
-    echo -e "  ${Y}当前没有全部流量中转。${NC}"
+    echo -e "    ${D}暂无全部流量中转${NC}"
   fi
+  echo ""
   read -r -p "  请选择编号（回车返回）: " choice
   if [ -z "${choice:-}" ]; then
     return 0
@@ -845,28 +846,28 @@ relay_delete() {
   print_rect_title "删除中转规则" 50
   local i=1
   if [ ${#node_lines[@]} -gt 0 ]; then
-    echo "全部流量转发至落地机："
+    echo -e "  ${D}全部流量转发至落地机：${NC}"
     for line in "${node_lines[@]}"; do
       IFS=$'\x01' read -r entry relay_user out_tag <<< "$line"
       display="全部流量：${relay_user}"
       item_lines+=("full"$'\x01'"$relay_user"$'\x01'"$display")
-      echo -e "  ${C}${i}.${NC} ${display}"
+      echo -e "  ${C}${i}.${NC} ${UI_TXT}${display}${NC}"
       i=$((i+1))
     done
   fi
   if [ "$partial_count" -gt 0 ]; then
-    echo "部分流量转发至落地机："
+    echo -e "  ${D}部分流量转发至落地机：${NC}"
     while IFS=$'\x01' read -r tag display; do
       item_lines+=("partial"$'\x01'"$tag"$'\x01'"部分流量：${display}")
-      echo -e "  ${C}${i}.${NC} 部分流量：${display}"
+      echo -e "  ${C}${i}.${NC} ${UI_TXT}部分流量：${display}${NC}"
       i=$((i+1))
     done < <(echo "$partial_json" | jq -r '.[] | [(.tag // ""), ((.landing_id // "未设置") + "：" + (.name // "") + "：" + (.file // ""))] | join("\u0001")')
   fi
-  relay_hr
-  echo -e "  ${C}99.${NC} 删除全部中转规则"
-  echo -e "  ${R}0.${NC} 返回上一级"
-  echo
-  echo "多个编号用+连接，例如：1+3"
+  echo ""
+  echo -e "  ${R}99.${NC} ${UI_TXT}删除全部中转规则${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
   read -r -p "  请输入要删除的编号（回车返回）：" choice
   [ -n "${choice:-}" ] || return 0
   [ "$choice" = "0" ] && return 0

@@ -533,6 +533,23 @@ is_valid_ymd_date() {
   normalize_ymd_date "$value" >/dev/null
 }
 
+# 零开销 UUID 生成：优先直接读取 Linux 内核 /proc/sys/kernel/random/uuid，避免反复启动 sing-box 主程序
+generate_uuid_fast() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    local u
+    read -r u < /proc/sys/kernel/random/uuid 2>/dev/null || u=""
+    if [ -n "$u" ]; then
+      printf '%s\n' "$u"
+      return 0
+    fi
+  fi
+  if has_cmd uuidgen; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+    return 0
+  fi
+  sing-box generate uuid
+}
+
 is_valid_port() {
   local v="$1"
   [[ "$v" =~ ^[0-9]+$ ]] || return 1

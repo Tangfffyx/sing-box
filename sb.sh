@@ -133,7 +133,7 @@ ui_mini_bar() {
 
 ui_step() {
   local cur="$1" total="$2" msg="$3"
-  printf '%b[%s/%s]%b %s\n' "$C" "$cur" "$total" "$NC" "$msg"
+  printf '  %b[%s/%s]%b %s\n' "$C" "$cur" "$total" "$NC" "$msg"
 }
 
 # 为耗时命令提供旋转进度提示 + 已用秒数，避免假死感。
@@ -157,9 +157,9 @@ run_with_spinner() {
     now_ts="$(date +%s)"
     elapsed=$((now_ts - start_ts))
     if [ "$elapsed" -gt 0 ]; then
-      printf '\r%b%s%b %s %b(%ds)%b\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
+      printf '\r  %b%s%b %s %b(%ds)%b\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
     else
-      printf '\r%b%s%b %s\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" >&2
+      printf '\r  %b%s%b %s\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" >&2
     fi
     tick=$((tick + 1))
     sleep 0.12 2>/dev/null || sleep 1
@@ -176,12 +176,12 @@ run_with_spinner() {
 
   if [ "$rc" -eq 0 ]; then
     if [ "$elapsed" -ge 1 ]; then
-      printf '%b✓%b %s %b(%ds)%b\n' "$G" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
+      printf '  %b✓%b %s %b(%ds)%b\n' "$G" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
     else
-      printf '%b✓%b %s\n' "$G" "$NC" "$label" >&2
+      printf '  %b✓%b %s\n' "$G" "$NC" "$label" >&2
     fi
   else
-    printf '%b✗%b %s\n' "$R" "$NC" "$label" >&2
+    printf '  %b✗%b %s\n' "$R" "$NC" "$label" >&2
     if [ -s "$tmp_out" ]; then
       tail -n 20 "$tmp_out" | sed 's/^/  /' >&2
     fi
@@ -1044,6 +1044,23 @@ is_valid_ymd_date() {
   local value="${1:-}"
   [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
   normalize_ymd_date "$value" >/dev/null
+}
+
+# 零开销 UUID 生成：优先直接读取 Linux 内核 /proc/sys/kernel/random/uuid，避免反复启动 sing-box 主程序
+generate_uuid_fast() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    local u
+    read -r u < /proc/sys/kernel/random/uuid 2>/dev/null || u=""
+    if [ -n "$u" ]; then
+      printf '%s\n' "$u"
+      return 0
+    fi
+  fi
+  if has_cmd uuidgen; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+    return 0
+  fi
+  sing-box generate uuid
 }
 
 is_valid_port() {
@@ -2102,7 +2119,7 @@ build_vless_reality_inbound() {
   local port="$1" sni="$2" priv="$3" sid="$4"
   local entry_key uuid sid_json
   entry_key="$(entry_key_from_parts vless-reality "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   if [ -n "$sid" ]; then
     sid_json="[\"$sid\"]"
   else
@@ -2201,7 +2218,7 @@ build_vmess_ws_inbound() {
   local port="$1" listen="$2" path="$3"
   local entry_key uuid
   entry_key="$(entry_key_from_parts vmess-ws "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   jq -n --arg tag "$entry_key" --arg uuid "$uuid" --arg listen "$listen" --arg path "$path" --argjson port "$port" '
     {
       "type":"vmess",
@@ -2218,7 +2235,7 @@ build_vless_ws_inbound() {
   local port="$1" listen="$2" path="$3"
   local entry_key uuid
   entry_key="$(entry_key_from_parts vless-ws "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   jq -n --arg tag "$entry_key" --arg uuid "$uuid" --arg listen "$listen" --arg path "$path" --argjson port "$port" '
     {
       "type":"vless",
@@ -2235,7 +2252,7 @@ build_tuic_inbound() {
   local port="$1" sni="$2" pass="${3:-}"
   local entry_key uuid crt key
   entry_key="$(entry_key_from_parts tuic "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "tuic" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
@@ -2309,13 +2326,13 @@ build_user_object_from_inbound() {
   case "$inbound_type" in
     vless)
       if echo "$inbound" | jq -e '.tls.reality.enabled == true' >/dev/null 2>&1; then
-        jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid,flow:"xtls-rprx-vision"}'
+        jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" '{name:$name,uuid:$uuid,flow:"xtls-rprx-vision"}'
       else
-        jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid}'
+        jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" '{name:$name,uuid:$uuid}'
       fi
       ;;
     vmess)
-      jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid,alterId:0}'
+      jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" '{name:$name,uuid:$uuid,alterId:0}'
       ;;
     shadowsocks)
       jq -n --arg name "$full_name" --arg pass "$(random_b64_password 16)" '{name:$name,password:$pass}'
@@ -2324,7 +2341,7 @@ build_user_object_from_inbound() {
       jq -n --arg name "$full_name" --arg pass "$(random_url_safe_password 16)" '{name:$name,password:$pass}'
       ;;
     tuic)
-      jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" --arg pass "$(random_url_safe_password 16)" '{name:$name,uuid:$uuid,password:$pass}'
+      jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" --arg pass "$(random_url_safe_password 16)" '{name:$name,uuid:$uuid,password:$pass}'
       ;;
     socks)
       jq -n --arg username "$full_name" --arg pass "$(random_url_safe_password 16)" '{username:$username,password:$pass}'
@@ -3596,19 +3613,20 @@ relay_add() {
   fi
 
   clear
-  echo -e "${C}--- 添加/覆盖全部流量中转 ---${NC}"
-  echo -e "${C}请选择入站协议：${NC}"
+  print_rect_title "本机作为中转机" 48
+  echo -e "  ${D}请选择要转发的入站节点：${NC}"
   local i=1 tag proto port
   for line in "${lines[@]}"; do
     IFS=$'\x01' read -r tag proto port <<< "$line"
-    echo -e "  [$i] ${G}${tag}${NC}"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${tag}${NC}"
     i=$((i+1))
   done
   echo ""
-  echo -e "${C}当前已配置全部流量中转：${NC}"
+  echo -e "  ${D}当前已配置全部流量中转：${NC}"
   if ! show_managed_relay_lines "$json"; then
-    echo -e "  ${Y}当前没有全部流量中转。${NC}"
+    echo -e "    ${D}暂无全部流量中转${NC}"
   fi
+  echo ""
   read -r -p "  请选择编号（回车返回）: " choice
   if [ -z "${choice:-}" ]; then
     return 0
@@ -4099,28 +4117,28 @@ relay_delete() {
   print_rect_title "删除中转规则" 50
   local i=1
   if [ ${#node_lines[@]} -gt 0 ]; then
-    echo "全部流量转发至落地机："
+    echo -e "  ${D}全部流量转发至落地机：${NC}"
     for line in "${node_lines[@]}"; do
       IFS=$'\x01' read -r entry relay_user out_tag <<< "$line"
       display="全部流量：${relay_user}"
       item_lines+=("full"$'\x01'"$relay_user"$'\x01'"$display")
-      echo -e "  ${C}${i}.${NC} ${display}"
+      echo -e "  ${C}${i}.${NC} ${UI_TXT}${display}${NC}"
       i=$((i+1))
     done
   fi
   if [ "$partial_count" -gt 0 ]; then
-    echo "部分流量转发至落地机："
+    echo -e "  ${D}部分流量转发至落地机：${NC}"
     while IFS=$'\x01' read -r tag display; do
       item_lines+=("partial"$'\x01'"$tag"$'\x01'"部分流量：${display}")
-      echo -e "  ${C}${i}.${NC} 部分流量：${display}"
+      echo -e "  ${C}${i}.${NC} ${UI_TXT}部分流量：${display}${NC}"
       i=$((i+1))
     done < <(echo "$partial_json" | jq -r '.[] | [(.tag // ""), ((.landing_id // "未设置") + "：" + (.name // "") + "：" + (.file // ""))] | join("\u0001")')
   fi
-  relay_hr
-  echo -e "  ${C}99.${NC} 删除全部中转规则"
-  echo -e "  ${R}0.${NC} 返回上一级"
-  echo
-  echo "多个编号用+连接，例如：1+3"
+  echo ""
+  echo -e "  ${R}99.${NC} ${UI_TXT}删除全部中转规则${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
   read -r -p "  请输入要删除的编号（回车返回）：" choice
   [ -n "${choice:-}" ] || return 0
   [ "$choice" = "0" ] && return 0
@@ -4405,14 +4423,13 @@ query_v2ray_api_uptime() {
 }
 
 query_usage_snapshot() {
-  local before after first last stats monotonic
+  local before after last stats monotonic
   before="$(singbox_process_token)" || return 1
-  first="$(query_v2ray_api_uptime)" || return 1
   stats="$(query_v2ray_api_stats_json)" || return 1
   last="$(query_v2ray_api_uptime)" || return 1
   monotonic="$(awk '{print int($1)}' /proc/uptime)" || return 1
   after="$(singbox_process_token)" || return 1
-  [ "$before" = "$after" ] && [ "$last" -ge "$first" ] || return 1
+  [ "$before" = "$after" ] || return 1
   jq -nc --arg process "$after" --argjson start "$((monotonic - last))" --argjson stats "$stats" \
     '{process:$process, start:$start, stats:$stats}'
 }
@@ -4455,7 +4472,19 @@ account_usage_snapshot() {
 }
 
 sync_user_usage_counters() {
-  with_manager_lock _sync_user_usage_counters_body
+  with_manager_lock _sync_user_usage_counters_body || return $?
+  _LAST_USAGE_SYNC_TS="$(date +%s)"
+  return 0
+}
+
+# 交互展示专用短缓存采样：默认 10 秒内复用上次采样结果，避免翻页/切子菜单反复启动 grpcurl 卡顿
+sync_user_usage_counters_cached() {
+  local max_age="${1:-10}" now
+  now="$(date +%s)"
+  if [ -n "${_LAST_USAGE_SYNC_TS:-}" ] && [ $((now - _LAST_USAGE_SYNC_TS)) -ge 0 ] && [ $((now - _LAST_USAGE_SYNC_TS)) -lt "$max_age" ]; then
+    return 0
+  fi
+  sync_user_usage_counters
 }
 
 _sync_user_usage_counters_body() {
@@ -4865,19 +4894,49 @@ user_db_reconcile_user_status() {
   '
 }
 
+# 判断两次 user_db 变更是否会影响 sing-box 运行配置（节点凭据或路由规则）
+# 返回 0 表示纯资料改动（如仅调整未触发状态变化的套餐/到期日/修正流量，或增删无节点用户），可直接落盘无需重载
+user_db_runtime_projection_unchanged() {
+  local old_db="$1" new_db="$2"
+  jq -ne --argjson a "$old_db" --argjson b "$new_db" '
+    def runtime_view:
+      (.users // {})
+      | with_entries(
+          select(.key == "admin" or (.value.allow_all_nodes == true) or ((.value.nodes // []) | length > 0))
+          | .value = {
+              enabled: (.value.enabled == true),
+              allow_all_nodes: (.value.allow_all_nodes == true),
+              nodes: ((.value.nodes // []) | sort)
+            }
+        );
+    ($a | runtime_view) == ($b | runtime_view)
+  ' >/dev/null 2>&1
+}
+
 user_manager_commit_edit() {
   with_manager_lock _user_manager_commit_edit_body "$@"
 }
 
 _user_manager_commit_edit_body() {
-  local before="$1" after="$2" mode="${3:-edit}" target="${4:-}" merged
+  local before="$1" after="$2" mode="${3:-edit}" target="${4:-}" current_db merged
   sync_user_usage_counters || return 1
-  merged="$(merge_user_edit "$(user_db_load)" "$before" "$after" "$mode" "$target")" || {
+  current_db="$(user_db_load)"
+  merged="$(merge_user_edit "$current_db" "$before" "$after" "$mode" "$target")" || {
     err "数据已变化或输入无效，请重新打开菜单后操作。"
     return 1
   }
   if [ -n "$target" ]; then
     merged="$(user_db_reconcile_user_status "$merged" "$target")" || return 1
+  fi
+  # 纯资料变更快速通道：不影响运行中节点权限/启停状态时，直接保存用户库，毫秒级完成
+  if [ -s "$CONFIG_FILE" ] && singbox_service_active 2>/dev/null \
+     && user_db_runtime_projection_unchanged "$current_db" "$merged"; then
+    user_db_save "$merged" || {
+      err "用户数据库保存失败。"
+      return 1
+    }
+    [ "${_USER_MANAGER_APPLY_QUIET_OK:-0}" = "1" ] || ok "用户变更已保存。"
+    return 0
   fi
   _user_manager_apply_changes_body "$merged"
 }
@@ -5566,11 +5625,21 @@ user_add_menu() {
       nodes: $nodes
     }
   ')"
-  user_manager_commit_edit "$before_db" "$db_json" || { pause; return 1; }
+  if run_with_spinner "正在保存用户并应用配置..." _user_commit_quiet "$before_db" "$db_json"; then
+    _LAST_USAGE_SYNC_TS="$(date +%s)"
+    ok "用户 ${username} 已添加。"
+  else
+    pause
+    return 1
+  fi
   echo ""
   if ask_confirm_default_yes "是否立即导出用户 ${username} 的节点配置？[Y/n]: "; then
     export_configs "$username" || true
   fi
+}
+
+_user_commit_quiet() {
+  _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_commit_edit "$@"
 }
 
 user_manage_permission_menu() {
@@ -5616,7 +5685,7 @@ user_manage_permission_menu() {
   done
 
   if [ $invalid -eq 1 ]; then
-    ui_echo "${Y}[WARN]${NC} 输入编号无效，未做任何修改。"
+    ui_echo "  ${Y}!${NC} 输入编号无效，未做任何修改。"
     pause >&2
     return 1
   fi
@@ -5695,12 +5764,12 @@ user_manage_package_menu() {
       expire_val="$expire_norm"
       break
     else
-      ui_echo "${Y}[WARN]${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车保持当前值），请重新输入。"
+      ui_echo "  ${Y}!${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车保持当前值），请重新输入。"
     fi
   done
 
   if [ "$quota_val" = "$current_quota" ] && [ "$reset_val" = "$current_reset" ] && [ "$expire_val" = "$current_expire" ]; then
-    ui_echo "${C}[INFO]${NC} 未检测到改动，按任意键返回。"
+    ui_echo "  ${C}•${NC} 未检测到改动，按任意键返回。"
     pause >&2
     return 1
   fi
@@ -5848,7 +5917,7 @@ user_renew_menu() {
     pause >&2
     return 1
   }
-  param_echo "续期后到期时间" "$new_expire"
+  param_echo "续期后到期日" "$new_expire"
   ask_confirm_yn "确认续期吗？(y/N): " || {
     warn "已取消续期。"
     pause >&2
@@ -5879,9 +5948,8 @@ user_manage_single() {
   local db_json json act new_db mode is_admin=0
   [ "$username" = "admin" ] && is_admin=1
   while true; do
-    sync_user_usage_counters || return 1
+    sync_user_usage_counters_cached 10 >/dev/null 2>&1 || true
     db_json="$(user_db_load)"
-    json="$(config_load)"
     clear
     print_rect_title "管理用户" 56
     show_user_summary_box "$db_json" "$username" 1
@@ -5907,7 +5975,12 @@ user_manage_single() {
         if user_db_user_is_enabled "$db_json" "$username"; then
           ask_confirm_yn "  确认停用用户 ${username} 吗？[y/N]: " || continue
           new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = false | .users[$u].disabled_reason = "manual"')"
-          user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+          if run_with_spinner "正在停用用户并应用配置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "已停用用户 ${username}。"
+          else
+            pause
+          fi
         else
           local _chk_today _chk_exp _chk_qgb _chk_used
           _chk_today="$(user_today_date)"
@@ -5924,7 +5997,12 @@ user_manage_single() {
           else
             ask_confirm_yn "  确认启用用户 ${username} 吗？[y/N]: " || continue
             new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')"
-            user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+            if run_with_spinner "正在启用用户并应用配置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+              _LAST_USAGE_SYNC_TS="$(date +%s)"
+              ui_flash_ok "已启用用户 ${username}。"
+            else
+              pause
+            fi
           fi
         fi
         ;;
@@ -5932,28 +6010,49 @@ user_manage_single() {
         if [ $is_admin -eq 1 ]; then
           warn "无效输入：$act"; sleep 1
         else
+          json="$(config_load)"
           new_db="$(user_manage_permission_menu "$db_json" "$username" "$json")" || new_db=""
           if json_is_object "$new_db"; then
-            user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+            if run_with_spinner "正在应用节点分配..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+              _LAST_USAGE_SYNC_TS="$(date +%s)"
+              ui_flash_ok "节点分配已更新。"
+            else
+              pause
+            fi
           fi
         fi
         ;;
       3)
         new_db="$(user_manage_package_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+          if run_with_spinner "正在保存套餐设置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "套餐设置已保存。"
+          else
+            pause
+          fi
         fi
         ;;
       4)
         new_db="$(user_reset_usage_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" reset "$username" || true
+          if run_with_spinner "正在清零流量..." _user_commit_quiet "$db_json" "$new_db" reset "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "已清零流量。"
+          else
+            pause
+          fi
         fi
         ;;
       5)
         new_db="$(user_add_usage_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" add "$username" || true
+          if run_with_spinner "正在保存流量修正..." _user_commit_quiet "$db_json" "$new_db" add "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "流量修正已保存。"
+          else
+            pause
+          fi
         fi
         ;;
       6)
@@ -5961,7 +6060,12 @@ user_manage_single() {
         if user_expire_is_past "$(user_today_date)" "$(printf '%s\n' "$db_json" | jq -r --arg u "$username" '.users[$u].expire_at // "0"')"; then mode=reset; fi
         new_db="$(user_renew_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" "$mode" "$username" || true
+          if run_with_spinner "正在应用续期..." _user_commit_quiet "$db_json" "$new_db" "$mode" "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            [ -n "${_UI_FLASH_MSG:-}" ] || ui_flash_ok "续期已完成。"
+          else
+            pause
+          fi
         fi
         ;;
       7)
@@ -5998,9 +6102,8 @@ user_select_and_manage_menu() {
 }
 
 user_delete_menu() {
-  local db_json json usernames=() ans new_db picks=() part idx username
+  local db_json usernames=() ans new_db picks=() part idx username
   db_json="$(user_db_load)"
-  json="$(config_load)"
   clear
   print_rect_title "删除用户" 56
   show_user_status_table "$db_json"
@@ -6031,18 +6134,24 @@ user_delete_menu() {
     names_to_delete+=("${usernames[$((part-1))]}")
   done
 
-  echo "即将删除以下用户："
+  echo ""
+  echo -e "  ${Y}即将删除以下用户：${NC}"
   for username in "${names_to_delete[@]}"; do
-    echo "  - $username"
+    echo -e "    - ${W}${username}${NC}"
   done
+  echo ""
   ask_confirm_yes "输入 yes 确认彻底删除（回车取消）: " || return 0
 
   new_db="$db_json"
   for username in "${names_to_delete[@]}"; do
     new_db="$(echo "$new_db" | jq --arg u "$username" 'del(.users[$u])')" || return 1
   done
-  user_manager_commit_edit "$db_json" "$new_db" || true
-  pause
+  if run_with_spinner "正在删除用户并应用配置..." _user_commit_quiet "$db_json" "$new_db"; then
+    _LAST_USAGE_SYNC_TS="$(date +%s)"
+    ui_flash_ok "已删除用户：${names_to_delete[*]}"
+  else
+    pause
+  fi
 }
 
 user_manager_menu() {
@@ -6055,7 +6164,7 @@ user_manager_menu() {
   fi
   local page=1 page_size=20 total_users=0 total_pages=1
   while true; do
-    sync_user_usage_counters >/dev/null 2>&1 || true
+    sync_user_usage_counters_cached 10 >/dev/null 2>&1 || true
     local db_json
     db_json="$(user_db_load)"
     total_users="$(printf '%s\n' "$db_json" | jq -r '.users | length' 2>/dev/null || echo 0)"
@@ -9424,7 +9533,7 @@ warp_manager_menu() {
     count="$(warp_rules_count)"
     w_mode="$(warp_mode_now)"
 
-    echo -e "  ${C}1.${NC} ${UI_TXT}AI 服务${NC} ${D}(ChatGPT / Claude / Gemini 等)${NC}"
+    echo -e "  ${C}1.${NC} ${UI_TXT}AI 服务${NC}"
     echo -e "  ${C}2.${NC} ${UI_TXT}Google${NC}"
     echo -e "  ${C}3.${NC} ${UI_TXT}Netflix${NC}"
     echo -e "  ${C}4.${NC} ${UI_TXT}Disney+${NC}"
@@ -9439,7 +9548,7 @@ warp_manager_menu() {
     else
       echo -e "  ${G}9.${NC} ${UI_TXT}全部出口流量走 WARP${NC}"
     fi
-    echo -e "  ${D}e. 高级设置（换优选地址 / 重注册）${NC}"
+    echo -e "  ${D}e. 高级设置${NC}"
     echo -e "  ${D}0. 返回${NC}"
     echo ""
     echo -e "  ${D}提示：1-6 支持多选（如 1+3）${NC}"
@@ -9735,7 +9844,7 @@ show_qr_codes_page() {
   print_rect_title "${title:-节点二维码}" 46
   while IFS=$'\x01' read -r qr_id qr_label qr_uri; do
     [ -n "$qr_uri" ] || continue
-    echo -e "\n${C}▸ ${qr_label}${NC}"
+    echo -e "\n  ${C}▸ ${qr_label}${NC}"
     print_terminal_qr "$qr_uri" || true
   done < "$qr_idx_file"
   echo ""
@@ -9774,21 +9883,21 @@ export_single_node_after_install() {
     "$obfs_type" "$obfs_pass" "$name" "$uuid" "$pass" "$flow" "$ip" "$host_fmt" "example.com" "example.com" "$meta_json" || return 0
 
   if [ -n "$_EXP_ERROR" ]; then
-    echo -e "\n${C}▸ ${name}${NC}"
+    echo -e "\n  ${C}▸ ${name}${NC}"
     warn "$_EXP_ERROR"
     return 0
   fi
 
   if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
-    echo -e "\n${C}▸ ${name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
-    echo -e "  ${G}${_EXP_LINK}${NC}"
+    echo -e "\n  ${C}▸ ${name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
+    echo -e "    ${G}${_EXP_LINK}${NC}"
     return 0
   fi
 
-  echo -e "\n${C}▸ ${name}${NC}"
-  [ -n "$_EXP_LINK" ]  && echo -e "  ${D}通用${NC}  ${_EXP_LINK}"
-  [ -n "$_EXP_CLASH" ] && echo -e "  ${D}Clash${NC} ${_EXP_CLASH}"
-  [ -n "$_EXP_QX" ]    && echo -e "  ${D}QX${NC}    ${_EXP_QX}"
+  echo -e "\n  ${C}▸ ${name}${NC}"
+  [ -n "$_EXP_LINK" ]  && echo -e "    ${D}通用${NC}  ${_EXP_LINK}"
+  [ -n "$_EXP_CLASH" ] && echo -e "    ${D}Clash${NC} ${_EXP_CLASH}"
+  [ -n "$_EXP_QX" ]    && echo -e "    ${D}QX${NC}    ${_EXP_QX}"
   if [ -n "$qr_out_file" ] && [ -n "$_EXP_LINK" ]; then
     printf '0\x01%s\x01%s\n' "$name" "$_EXP_LINK" >> "$qr_out_file"
   fi
@@ -9980,26 +10089,26 @@ export_configs() {
 
       if [ -n "$_EXP_ERROR" ]; then
         {
-          echo -e "\n${Y}▸ ${out_name}${NC}"
-          echo -e "  ${Y}! ${_EXP_ERROR}${NC}"
+          echo -e "\n  ${Y}▸ ${out_name}${NC}"
+          echo -e "    ${Y}! ${_EXP_ERROR}${NC}"
         } >> "$target_file"
         continue
       fi
 
       if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
         {
-          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
-          echo -e "  ${D}对接串${NC} ${_EXP_LINK}"
+          echo -e "\n  ${C}▸ ${out_name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
+          echo -e "    ${D}对接串${NC} ${_EXP_LINK}"
         } >> "$target_file"
         continue
       fi
 
       _register_qr_entry "$out_name" "$_EXP_LINK"
       {
-        echo -e "\n${C}▸ ${out_name}${NC}"
-        [ -n "$_EXP_LINK" ]  && echo -e "  ${D}通用${NC}  ${_EXP_LINK}"
-        [ -n "$_EXP_CLASH" ] && echo -e "  ${D}Clash${NC} ${_EXP_CLASH}"
-        [ -n "$_EXP_QX" ]    && echo -e "  ${D}QX${NC}    ${_EXP_QX}"
+        echo -e "\n  ${C}▸ ${out_name}${NC}"
+        [ -n "$_EXP_LINK" ]  && echo -e "    ${D}通用${NC}  ${_EXP_LINK}"
+        [ -n "$_EXP_CLASH" ] && echo -e "    ${D}Clash${NC} ${_EXP_CLASH}"
+        [ -n "$_EXP_QX" ]    && echo -e "    ${D}QX${NC}    ${_EXP_QX}"
       } >> "$target_file"
     done < <(
       printf '%s\n' "$json" | jq -r "${JQ_SHARED}"'
@@ -10029,19 +10138,19 @@ export_configs() {
     )
 
     if [ -z "$filter_user" ] || [ "$filter_user" = "admin" ]; then
-      echo -e "\n${C}直连节点${NC}"
+      echo -e "\n  ${B}直连节点${NC}"
       if [ -s "$direct_tmp" ]; then
         cat "$direct_tmp"
       else
-        echo -e "  ${D}暂无直连节点${NC}"
+        echo -e "    ${D}暂无直连节点${NC}"
       fi
 
       if [ -s "$relay_tmp" ] || [ -z "$filter_user" ]; then
-        echo -e "\n${C}中转节点${NC}"
+        echo -e "\n  ${B}中转节点${NC}"
         if [ -s "$relay_tmp" ]; then
           cat "$relay_tmp"
         else
-          echo -e "  ${D}暂无中转节点${NC}"
+          echo -e "    ${D}暂无中转节点${NC}"
         fi
       fi
     fi
@@ -10051,15 +10160,15 @@ export_configs() {
       while IFS= read -r -d '' user_file; do
         printed=1
         user_name="$(basename "$user_file" .tmp)"
-        echo -e "\n${C}用户：${user_name}${NC}"
+        echo -e "\n  ${B}用户：${user_name}${NC}"
         cat "$user_file"
       done < <(find "$user_dir" -maxdepth 1 -type f -name '*.tmp' -print0 | sort -z)
 
       if [ "$printed" -eq 0 ] && [ -n "$filter_user" ]; then
-        echo -e "\n${Y}用户 ${filter_user} 暂无可用节点（请确认已分配节点权限且已启用）。${NC}"
+        echo -e "\n  ${Y}用户 ${filter_user} 暂无可用节点（请确认已分配节点且已启用）。${NC}"
       elif [ "$printed" -eq 0 ]; then
-        echo -e "\n${C}用户节点${NC}"
-        echo -e "  ${D}暂无其他用户节点${NC}"
+        echo -e "\n  ${B}用户节点${NC}"
+        echo -e "    ${D}暂无其他用户节点${NC}"
       fi
     fi
 
@@ -12285,8 +12394,9 @@ protocol_manager() {
 clear_config_json() {
   init_manager_env || { pause; return 0; }
   clear
-  echo -e "${Y}--- 清空/重置配置文件 ---${NC}"
-  echo -e "${Y}注意：该操作将清空当前 config.json。${NC}"
+  print_rect_title "重置全部节点配置" 48
+  echo -e "  ${Y}注意：该操作将清空当前所有节点配置与分流状态。${NC}"
+  echo ""
   ask_confirm_yes || { warn "已取消清空/重置。"; pause; return 0; }
   # 原子提交：config 重置 + meta 删 .warp/.relay 在同一把锁内一起做，避免分裂
   local empty_config empty_meta
@@ -12323,7 +12433,7 @@ view_realtime_log() {
     return 0
   fi
 
-  echo -e "${Y}正在显示最近 10 行日志，并进入实时跟踪；按 Ctrl+C 返回菜单。${NC}"
+  echo -e "  ${Y}正在显示最近 10 行日志，并进入实时跟踪；按 Ctrl+C 返回菜单。${NC}"
 
   local old_trap
   old_trap="$(trap -p INT || true)"

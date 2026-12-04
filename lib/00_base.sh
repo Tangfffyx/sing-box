@@ -124,7 +124,7 @@ ui_mini_bar() {
 
 ui_step() {
   local cur="$1" total="$2" msg="$3"
-  printf '%b[%s/%s]%b %s\n' "$C" "$cur" "$total" "$NC" "$msg"
+  printf '  %b[%s/%s]%b %s\n' "$C" "$cur" "$total" "$NC" "$msg"
 }
 
 # 为耗时命令提供旋转进度提示 + 已用秒数，避免假死感。
@@ -148,9 +148,9 @@ run_with_spinner() {
     now_ts="$(date +%s)"
     elapsed=$((now_ts - start_ts))
     if [ "$elapsed" -gt 0 ]; then
-      printf '\r%b%s%b %s %b(%ds)%b\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
+      printf '\r  %b%s%b %s %b(%ds)%b\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
     else
-      printf '\r%b%s%b %s\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" >&2
+      printf '\r  %b%s%b %s\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" >&2
     fi
     tick=$((tick + 1))
     sleep 0.12 2>/dev/null || sleep 1
@@ -167,12 +167,12 @@ run_with_spinner() {
 
   if [ "$rc" -eq 0 ]; then
     if [ "$elapsed" -ge 1 ]; then
-      printf '%b✓%b %s %b(%ds)%b\n' "$G" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
+      printf '  %b✓%b %s %b(%ds)%b\n' "$G" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
     else
-      printf '%b✓%b %s\n' "$G" "$NC" "$label" >&2
+      printf '  %b✓%b %s\n' "$G" "$NC" "$label" >&2
     fi
   else
-    printf '%b✗%b %s\n' "$R" "$NC" "$label" >&2
+    printf '  %b✗%b %s\n' "$R" "$NC" "$label" >&2
     if [ -s "$tmp_out" ]; then
       tail -n 20 "$tmp_out" | sed 's/^/  /' >&2
     fi
