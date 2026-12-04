@@ -671,6 +671,22 @@ install_or_update_singbox() {
     sync_user_usage_counters || { pause; return 1; }
   fi
 
+  # 清理上次意外中断可能残留的临时安装包、回滚文件与旧备份，释放小硬盘空间
+  rm -rf /var/tmp/sb-install.* /tmp/sb-install.* "${SINGBOX_BIN}.new."* "${SINGBOX_BIN}.rollback."* "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
+
+  # 预检磁盘剩余空间（解压与替换至少需约 200 MB）
+  local _avail_mb="" _check_path="/var/tmp"
+  [ -d "$_check_path" ] || _check_path="/tmp"
+  if has_cmd df; then
+    _avail_mb="$(df -Pm "$_check_path" 2>/dev/null | awk 'NR==2 {print $4}')"
+    if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && [ "$_avail_mb" -lt 200 ]; then
+      err "磁盘剩余空间不足（当前仅剩 ${_avail_mb} MB，安装/更新 sing-box 至少需要约 200 MB）。"
+      warn "建议：清理系统日志或无用文件（如 journalctl --vacuum-size=50M）后再试。"
+      pause
+      return 1
+    fi
+  fi
+
   tmp_dir="$(make_disk_tmp_dir sb-install)" || {
     err "创建临时目录失败。"
     pause
@@ -710,10 +726,12 @@ install_or_update_singbox() {
 
   tar -xzf "$tmp_dir/$file" -C "$tmp_dir" || {
     rm -rf "$tmp_dir"
-    err "安装包解压失败。"
+    err "安装包解压失败（可能是磁盘剩余空间不足）。"
     pause
     return 1
   }
+  # 解压完成立刻删掉压缩包，省出约 50MB 空间
+  rm -f "$tmp_dir/$file" "$tmp_dir/sha256sum.txt" >/dev/null 2>&1 || true
 
   [ -f "$tmp_dir/sing-box" ] || {
     rm -rf "$tmp_dir"
@@ -800,30 +818,31 @@ install_candidate_singbox() {
   if [ "$had_config" = 1 ]; then
     cp -p "$CONFIG_FILE" "$old_config" || { rm -f "$old_config" "$next_config"; return 1; }
   fi
-  next_bin="$(mktemp "${SINGBOX_BIN}.new.XXXXXX")" || { rm -f "$old_config" "$next_config"; return 1; }
-  old_bin="$(mktemp "${SINGBOX_BIN}.rollback.XXXXXX")" || { rm -f "$next_bin" "$old_config" "$next_config"; return 1; }
-  if [ -x "$SINGBOX_BIN" ]; then
-    had_bin=1
-    cp -p "$SINGBOX_BIN" "$old_bin" || { rm -f "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1; }
-  fi
-  if ! install -m 755 "$candidate" "$next_bin"; then
-    rm -f "$old_bin" "$next_bin" "$old_config" "$next_config"
-    return 1
-  fi
+  old_bin="${SINGBOX_BIN}.rollback.$$"
+  rm -f "$old_bin" "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
   stamp_tmp="$(mktemp "${SINGBOX_VERSION_STAMP}.tmp.XXXXXX")" || {
-    rm -f "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1;
+    rm -f "$old_config" "$next_config"; return 1;
   }
   if ! printf '%s\n' "$tag" > "$stamp_tmp"; then
-    rm -f "$stamp_tmp" "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1
+    rm -f "$stamp_tmp" "$old_config" "$next_config"; return 1
   fi
-  if mv -f "$next_bin" "$SINGBOX_BIN" && mv -f "$next_config" "$CONFIG_FILE" &&
+
+  # 零拷贝替换：同分区直接 mv 旧版到回滚位、mv 新版到正式位（不额外复制 100MB+ 占用小硬盘）
+  if [ -x "$SINGBOX_BIN" ]; then
+    had_bin=1
+    if ! mv -f "$SINGBOX_BIN" "$old_bin"; then
+      rm -f "$stamp_tmp" "$old_config" "$next_config"
+      return 1
+    fi
+  fi
+
+  chmod 755 "$candidate" 2>/dev/null || true
+  if { mv -f "$candidate" "$SINGBOX_BIN" 2>/dev/null || install -m 755 "$candidate" "$SINGBOX_BIN"; } &&
+      mv -f "$next_config" "$CONFIG_FILE" &&
       prepare_script_runtime && _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
       mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then
-    if [ "$had_bin" = 1 ]; then
-      mv -f "$old_bin" "${SINGBOX_BIN}.bak" || warn "旧版 sing-box 保留于 $old_bin"
-    else
-      rm -f "$old_bin"
-    fi
+    # 验证成功即释放旧版程序，不在磁盘常驻百兆 .bak
+    rm -f "$old_bin" "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
     if [ "$had_config" = 1 ]; then
       mv -f "$old_config" "${CONFIG_FILE}.bak.upgrade" || warn "旧配置保留于 $old_config"
     else
@@ -836,7 +855,7 @@ install_candidate_singbox() {
     return 0
   fi
   err "升级未通过运行检查，正在恢复旧版 sing-box 及配置。"
-  rm -f "$next_bin" "$next_config" "$stamp_tmp"
+  rm -f "$next_config" "$stamp_tmp"
   if [ "$had_config" = 1 ]; then
     mv -f "$old_config" "$CONFIG_FILE" || { err "配置回滚失败，备份：$old_config"; return 1; }
   else

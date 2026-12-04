@@ -168,9 +168,10 @@ test_install_transaction() {
   [ "$(cat "$SINGBOX_VERSION_STAMP")" = v1.13.0 ]
   assert_json "$(cat "$CONFIG_FILE")" '.old == true'
   reload_or_restart_singbox_safe() { return 0; }
+  printf '#!/bin/sh\n# NEW\nexit 0\n' > "$dir/candidate"; chmod +x "$dir/candidate"
   install_candidate_singbox "$dir/candidate" v1.14.2
   grep -q NEW "$SINGBOX_BIN"
-  grep -q OLD "${SINGBOX_BIN}.bak"
+  [ ! -e "${SINGBOX_BIN}.bak" ]
   [ "$(cat "$SINGBOX_VERSION_STAMP")" = v1.14.2 ]
   printf '#!/bin/sh\nexit 1\n' > "$dir/bad"; chmod +x "$dir/bad"
   if install_candidate_singbox "$dir/bad" v2 2>/dev/null; then return 1; fi

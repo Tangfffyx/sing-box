@@ -993,6 +993,19 @@ def handle_waiting_input(chat_id, tg_id, text):
     return False
 
 
+def extract_bind_token_from_text(text):
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("/start"):
+        parts = raw.split(maxsplit=1)
+        if len(parts) == 2 and parts[1].startswith("bind_"):
+            return parts[1][5:].strip()
+        return None
+    m = re.search(r"(?:[?&]start=|^)bind_([A-Za-z0-9_-]+)", raw)
+    return m.group(1) if m else None
+
+
 def handle_message(msg):
     text = msg.get("text") or ""
     chat = msg.get("chat") or {}
@@ -1003,12 +1016,9 @@ def handle_message(msg):
         return
     if handle_waiting_input(chat_id, tg_id, text):
         return
-    if text.startswith("/start"):
-        parts = text.split(maxsplit=1)
-        if len(parts) == 2 and parts[1].startswith("bind_"):
-            bind_token(chat_id, tg_id, parts[1][5:])
-        else:
-            send_home(chat_id, tg_id)
+    token = extract_bind_token_from_text(text)
+    if token:
+        bind_token(chat_id, tg_id, token)
     else:
         send_home(chat_id, tg_id)
 

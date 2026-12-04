@@ -119,6 +119,16 @@ class TestTgCenterBot(unittest.TestCase):
         self.bot.notify_vps_task("v-wake")
         self.assertTrue(ev.is_set())
 
+    def test_extract_bind_token_from_link_or_start(self):
+        self.assertEqual(self.bot.extract_bind_token_from_text("/start bind_abc123"), "abc123")
+        self.assertEqual(
+            self.bot.extract_bind_token_from_text("https://t.me/my_sb_bot?start=bind_xyz_789"),
+            "xyz_789",
+        )
+        self.assertEqual(self.bot.extract_bind_token_from_text("bind_raw01"), "raw01")
+        self.assertIsNone(self.bot.extract_bind_token_from_text("/start"))
+        self.assertIsNone(self.bot.extract_bind_token_from_text("hello"))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestTgCenterBot)

@@ -685,37 +685,64 @@ tg_agent_poll_tasks_once() {
   tg_process_tasks "$cfg" "$center_url" "$secret" "$vps_id" "$wait_seconds" || true
 }
 
-tg_agent_sync_now() {
-  local cfg lock_fd lock_dir i rc=1
+# 直接做一次状态上报（带 HTTP 状态码诊断），不与后台长轮询抢同一把锁
+tg_report_once_with_reason() {
+  local cfg enabled role center_url secret vps_id payload tmp_body http_code curl_rc=0
+  _TG_LAST_REPORT_ERR=""
   cfg="$(tg_config_load)"
-  tg_config_is_enabled "$cfg" || return 1
-  mkdir -p "$(dirname "$TG_AGENT_LOCK_FILE")" 2>/dev/null || true
-  if has_cmd flock && { exec {lock_fd}>"$TG_AGENT_LOCK_FILE"; } 2>/dev/null; then
-    if ! flock -w 5 "$lock_fd"; then
-      { exec {lock_fd}>&-; } 2>/dev/null || true
-      return 1
-    fi
-  else
-    lock_fd=""
-    lock_dir="${TG_AGENT_LOCK_FILE}.d"
-    if ! mkdir "$lock_dir" 2>/dev/null; then
-      sleep 1
-      mkdir "$lock_dir" 2>/dev/null || return 1
-    fi
+  enabled="$(tg_config_enabled_value "$cfg")"
+  [ "$enabled" = "true" ] || { _TG_LAST_REPORT_ERR="TG Bot 当前未处于启用状态"; return 1; }
+  role="$(echo "$cfg" | jq -r '.role // empty')"
+  [ "$role" = "center" ] || [ "$role" = "agent" ] || { _TG_LAST_REPORT_ERR="未配置角色"; return 1; }
+  if ! user_db_exists; then
+    _TG_LAST_REPORT_ERR="尚未初始化用户数据库（请先安装 sing-box）"
+    return 1
   fi
+  if [ "$role" = "center" ]; then
+    center_url="http://127.0.0.1:$(echo "$cfg" | jq -r '.listen_port // 25888')"
+  else
+    center_url="$(echo "$cfg" | jq -r '.center_url // empty')"
+  fi
+  secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
+  vps_id="$(echo "$cfg" | jq -r '.vps_id // empty')"
+  [ -n "$center_url" ] && [ -n "$secret" ] && [ -n "$vps_id" ] || { _TG_LAST_REPORT_ERR="主控地址或接入密钥为空"; return 1; }
+
+  tg_prepare_report_state
+  payload="$(tg_collect_report_json "$cfg")" || { _TG_LAST_REPORT_ERR="采集本机用户数据失败"; return 1; }
+  tmp_body="$(mktemp /tmp/sb-tg-rep.XXXXXX)" || return 1
+  http_code="$(curl -sS --connect-timeout 6 --max-time 10 \
+    -o "$tmp_body" -w '%{http_code}' \
+    -H "Content-Type: application/json" \
+    -H "X-SB-TG-Secret: ${secret}" \
+    -d "$payload" \
+    "${center_url%/}/api/report" 2>/dev/null)" || curl_rc=$?
+  if [ "$curl_rc" -eq 0 ] && [ "$http_code" = "200" ] && jq -e '.ok == true' "$tmp_body" >/dev/null 2>&1; then
+    rm -f "$tmp_body" >/dev/null 2>&1 || true
+    return 0
+  fi
+  rm -f "$tmp_body" >/dev/null 2>&1 || true
+  case "$http_code" in
+    403) _TG_LAST_REPORT_ERR="接入密钥不匹配（HTTP 403），请重新核对接入串" ;;
+    404) _TG_LAST_REPORT_ERR="主控机接口版本不匹配（HTTP 404），请先更新主控机脚本" ;;
+    000|"") _TG_LAST_REPORT_ERR="无法连接主控机 ${center_url}（超时或被拒绝），请检查主控服务与防火墙端口" ;;
+    *) _TG_LAST_REPORT_ERR="主控机返回异常状态（HTTP ${http_code}）" ;;
+  esac
+  return 1
+}
+
+tg_agent_sync_now() {
+  local i
   for i in 1 2 3; do
-    if tg_agent_sync_once; then
-      rc=0
-      break
+    if tg_report_once_with_reason; then
+      return 0
+    fi
+    # 密钥错误或未装 sing-box 无需重试，立刻返回
+    if [[ "${_TG_LAST_REPORT_ERR:-}" == *"403"* ]] || [[ "${_TG_LAST_REPORT_ERR:-}" == *"用户数据库"* ]]; then
+      return 1
     fi
     sleep 1
   done
-  if [ -n "$lock_fd" ]; then
-    { exec {lock_fd}>&-; } 2>/dev/null || true
-  else
-    rmdir "${TG_AGENT_LOCK_FILE}.d" 2>/dev/null || true
-  fi
-  return $rc
+  return 1
 }
 
 tg_ensure_unified_sync_cron() {
@@ -826,14 +853,27 @@ tg_start_existing_config() {
   role="$(echo "$cfg" | jq -r '.role // empty')"
   [ "$role" = "center" ] || [ "$role" = "agent" ] || { warn "未找到可启动的 TG Bot 配置。"; return 1; }
   if [ "$role" = "center" ]; then
-    tg_install_center_service || { err "主控机服务启动失败。"; return 1; }
+    run_with_spinner "正在启动主控机服务..." tg_install_center_service || { err "主控机服务启动失败。"; return 1; }
   fi
   tg_ensure_unified_sync_cron || { err "后台同步任务写入失败。"; return 1; }
   tg_config_merge_jq '.enabled = true' || { err "TG Bot 配置保存失败。"; return 1; }
-  if tg_agent_sync_now; then
-    ok "TG Bot 已启动，本机数据已立即上报。"
+  local _err_file
+  _err_file="$(mktemp /tmp/sb-tg-err.XXXXXX)" || _err_file=""
+  _do_tg_report_now() {
+    if tg_agent_sync_now; then
+      return 0
+    fi
+    [ -n "$1" ] && printf '%s' "${_TG_LAST_REPORT_ERR:-}" > "$1"
+    return 1
+  }
+  if run_with_spinner "正在向主控机上报本机状态..." _do_tg_report_now "$_err_file"; then
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    ok "TG Bot 已启动并完成首次上报，在 Telegram 机器人中点击「刷新」即可查看。"
   else
-    warn "TG Bot 已启动，但首次上报失败，请检查服务状态或稍后再试。"
+    local _reason=""
+    [ -n "$_err_file" ] && [ -s "$_err_file" ] && _reason="$(cat "$_err_file" 2>/dev/null || true)"
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    warn "TG Bot 已启动，但首次上报失败${_reason:+（${_reason}）}。"
   fi
 }
 
@@ -885,14 +925,21 @@ tg_setup_center() {
     [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
   fi
 
-  local pub_ip pub_host
-  pub_ip="$(get_public_ip)"
+  echo ""
+  ensure_public_ip_cached 0
+  local pub_ip="${_CACHED_PUBLIC_IP:-}" pub_host
+  [ -n "$pub_ip" ] && [ "$pub_ip" != "IP" ] || pub_ip="$(get_public_ip)"
   pub_host="$(format_host_for_uri "$pub_ip")"
   public_url="$(tg_normalize_url "http://${pub_host}:${port}")"
   if [ "$token" = "$cur_token" ] && [ -n "$cur_username" ]; then
     username="$cur_username"
   else
-    username="$(tg_bot_username_from_token "$token")" || username=""
+    local _u_tmp
+    _u_tmp="$(mktemp /tmp/sb-tg-botu.XXXXXX)" || _u_tmp=""
+    _fetch_tg_botu() { tg_bot_username_from_token "$1" > "$2"; }
+    run_with_spinner "正在校验 Bot Token..." _fetch_tg_botu "$token" "$_u_tmp" || true
+    username="$(cat "$_u_tmp" 2>/dev/null || true)"
+    rm -f "$_u_tmp" >/dev/null 2>&1 || true
     [ -n "$username" ] || { warn "Bot Token 校验失败，无法获取 Bot 用户名。"; pause; return 1; }
   fi
   secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
@@ -904,12 +951,25 @@ tg_setup_center() {
     pause
     return 1
   fi
-  tg_install_center_service || { err "主控机服务启动失败。"; pause; return 1; }
+  run_with_spinner "正在部署并启动主控机服务..." tg_install_center_service || { err "主控机服务启动失败。"; pause; return 1; }
   tg_ensure_unified_sync_cron || warn "后台同步任务写入失败。"
-  if tg_agent_sync_now; then
-    ok "本机数据已立即上报。"
+  local _err_file
+  _err_file="$(mktemp /tmp/sb-tg-err.XXXXXX)" || _err_file=""
+  _do_tg_report_now() {
+    if tg_agent_sync_now; then
+      return 0
+    fi
+    [ -n "$1" ] && printf '%s' "${_TG_LAST_REPORT_ERR:-}" > "$1"
+    return 1
+  }
+  if run_with_spinner "正在向主控机上报本机状态..." _do_tg_report_now "$_err_file"; then
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    ok "本机数据已上报，在 Telegram 机器人中发送 /start 或点击「刷新」即可查看。"
   else
-    warn "主控机已配置，但首次上报失败，后台任务会继续自动重试。"
+    local _reason=""
+    [ -n "$_err_file" ] && [ -s "$_err_file" ] && _reason="$(cat "$_err_file" 2>/dev/null || true)"
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    warn "主控机已启动，但首次上报失败${_reason:+（${_reason}）}，后台任务会继续自动重试。"
   fi
   join_uri="$(tg_build_join_uri "$public_url" "$secret" 2>/dev/null || true)"
   echo ""
@@ -971,6 +1031,7 @@ tg_setup_agent() {
     [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
   fi
 
+  echo ""
   vps_id="$(echo "$cfg" | jq -r '.vps_id // empty')"
   [ -n "$vps_id" ] || vps_id="$(tg_generate_vps_id)"
   if ! _tg_setup_agent_commit "$center_url" "$secret" "$vps_id" "$vps_name"; then
@@ -979,11 +1040,25 @@ tg_setup_agent() {
     return 1
   fi
   tg_ensure_unified_sync_cron || { err "后台同步任务写入失败。"; pause; return 1; }
-  if tg_agent_sync_now; then
-    ok "已接入主控机，本机数据已立即上报！"
+  local _err_file
+  _err_file="$(mktemp /tmp/sb-tg-err.XXXXXX)" || _err_file=""
+  _do_tg_report_now() {
+    if tg_agent_sync_now; then
+      return 0
+    fi
+    [ -n "$1" ] && printf '%s' "${_TG_LAST_REPORT_ERR:-}" > "$1"
+    return 1
+  }
+  if run_with_spinner "正在向主控机上报本机状态..." _do_tg_report_now "$_err_file"; then
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    ok "已接入主控机，在 Telegram 机器人中点击「刷新」即可查看；若暂未显示，请稍候片刻再刷新。"
   else
-    warn "已保存配置，但首次上报失败，请检查主控机防火墙是否放行端口或接入串是否正确。"
+    local _reason=""
+    [ -n "$_err_file" ] && [ -s "$_err_file" ] && _reason="$(cat "$_err_file" 2>/dev/null || true)"
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    warn "已保存配置，但首次上报失败${_reason:+（${_reason}）}。"
   fi
+  echo ""
   pause
 }
 
@@ -999,7 +1074,7 @@ tg_generate_bind_link_menu() {
   [ ${#usernames[@]} -gt 0 ] || { warn "当前没有可绑定的普通用户。"; pause; return 0; }
   clear
   print_rect_title "绑定用户查流量" 54
-  echo -e "  ${D}说明：为指定用户生成一次性链接（10 分钟有效），对方在 Telegram 点开即可自助查流量和接收到期提醒。${NC}"
+  echo -e "  ${D}说明：为用户生成一次性链接（10 分钟有效），对方直接粘贴发送到 Telegram Bot 即可自助查流量和接收到期提醒。${NC}"
   echo ""
   local i=1
   for username in "${usernames[@]}"; do
@@ -1168,62 +1243,51 @@ telegram_bot_manager_menu() {
     ui_thin_hr "$_tg_max"
     echo ""
 
-    local opt1_label="设为主控机" opt2_label="接入主控机"
-    if [ "$role" = "center" ]; then
-      if [ "$enabled" = "true" ]; then
-        opt1_label="修改 / 刷新主控机"
-      else
-        opt1_label="启动 / 修改主控机"
-      fi
-    elif [ "$role" = "agent" ]; then
-      if [ "$enabled" = "true" ]; then
-        opt2_label="修改被控机配置"
-      else
-        opt2_label="启动 / 修改被控机"
-      fi
-    fi
-
-    echo -e "  ${C}1.${NC} ${UI_TXT}${opt1_label}${NC}"
-    echo -e "  ${C}2.${NC} ${UI_TXT}${opt2_label}${NC}"
-    echo -e "  ${C}3.${NC} ${UI_TXT}绑定用户查流量${NC}"
-    echo -e "  ${C}4.${NC} ${UI_TXT}发送测试消息${NC}"
-    if [ "$role" = "center" ] || [ "$role" = "agent" ]; then
-      echo -e "  ${R}5.${NC} ${UI_TXT}卸载 TG Bot${NC}"
-    fi
-    echo -e "  ${D}0. 返回${NC}"
-    echo ""
     local act
-    read -r -p "  请选择操作（回车返回）: " act
-    case "${act:-}" in
-      1)
-        if [ "$role" = "center" ] && [ "$enabled" != "true" ]; then
-          if ask_confirm_default_yes "  检测到已保留主控机配置，是否直接重新启动？[Y/n]: "; then
-            tg_start_existing_config && pause
-            continue
+    if [ "$role" = "center" ] || [ "$role" = "agent" ]; then
+      local opt1_label
+      if [ "$role" = "center" ]; then
+        [ "$enabled" = "true" ] && opt1_label="修改 / 刷新主控机" || opt1_label="启动 / 修改主控机"
+      else
+        [ "$enabled" = "true" ] && opt1_label="修改被控机配置" || opt1_label="启动 / 修改被控机"
+      fi
+      echo -e "  ${C}1.${NC} ${UI_TXT}${opt1_label}${NC}"
+      echo -e "  ${C}2.${NC} ${UI_TXT}绑定用户查流量${NC}"
+      echo -e "  ${C}3.${NC} ${UI_TXT}发送测试消息${NC}"
+      echo -e "  ${R}4.${NC} ${UI_TXT}卸载 TG Bot${NC}"
+      echo -e "  ${D}0. 返回${NC}"
+      echo ""
+      read -r -p "  请选择操作（回车返回）: " act
+      case "${act:-}" in
+        1)
+          if [ "$enabled" != "true" ]; then
+            local _role_cn="被控机"
+            [ "$role" = "center" ] && _role_cn="主控机"
+            if ask_confirm_default_yes "  检测到已保留${_role_cn}配置，是否直接重新启动？[Y/n]: "; then
+              tg_start_existing_config && pause
+              continue
+            fi
           fi
-        fi
-        tg_setup_center
-        ;;
-      2)
-        if [ "$role" = "agent" ] && [ "$enabled" != "true" ]; then
-          if ask_confirm_default_yes "  检测到已保留被控机配置，是否直接重新启动？[Y/n]: "; then
-            tg_start_existing_config && pause
-            continue
-          fi
-        fi
-        tg_setup_agent
-        ;;
-      3) tg_generate_bind_link_menu ;;
-      4) tg_notify_test ;;
-      5)
-        if [ "$role" = "center" ] || [ "$role" = "agent" ]; then
-          tg_disable_menu
-        else
-          warn "无效输入：$act"; sleep 1
-        fi
-        ;;
-      0|q|Q|"") return 0 ;;
-      *) warn "无效输入：$act"; sleep 1 ;;
-    esac
+          if [ "$role" = "center" ]; then tg_setup_center; else tg_setup_agent; fi
+          ;;
+        2) tg_generate_bind_link_menu ;;
+        3) tg_notify_test ;;
+        4) tg_disable_menu ;;
+        0|q|Q|"") return 0 ;;
+        *) warn "无效输入：$act"; sleep 1 ;;
+      esac
+    else
+      echo -e "  ${C}1.${NC} ${UI_TXT}设为主控机${NC}"
+      echo -e "  ${C}2.${NC} ${UI_TXT}接入主控机${NC}"
+      echo -e "  ${D}0. 返回${NC}"
+      echo ""
+      read -r -p "  请选择操作（回车返回）: " act
+      case "${act:-}" in
+        1) tg_setup_center ;;
+        2) tg_setup_agent ;;
+        0|q|Q|"") return 0 ;;
+        *) warn "无效输入：$act"; sleep 1 ;;
+      esac
+    fi
   done
 }
