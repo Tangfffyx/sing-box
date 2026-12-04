@@ -36,6 +36,7 @@ DAILY_MAINTENANCE_CRON_MARK="sb.sh --daily-maintenance"
 DAILY_MAINTENANCE_CRON_SCHEDULE="47 4 * * *"
 UPSTREAM_TAG_CACHE_FILE="/etc/sing-box-manager/.upstream-tag-cache"
 UPSTREAM_TAG_CACHE_MAX_AGE_SECS=172800
+UPSTREAM_TAG_REFRESH_INTERVAL_SECS=86400
 SCRIPT_LOG_FILE="/var/log/sing-box/access.log"
 LOG_MAX_BYTES=$((10 * 1024 * 1024))
 USER_DB_FILE="/etc/sing-box-manager/user-manager.json"
@@ -175,7 +176,17 @@ run_with_spinner() {
 
 param_echo() {
   local label="$1" value="$2"
-  printf '  %b%s%b: %b%s%b\n' "$W" "$label" "$NC" "$C" "$value" "$NC" >&2
+  local k_pad
+  k_pad="$(pad_display_text "${D}${label}${NC}" 12)"
+  printf '  %b%b%s%b\n' "$k_pad" "$C" "$value" "$NC" >&2
+}
+
+# 统一信息卡片键值对行：2 格缩进 + 冷灰等宽标签 + 值（默认标签占 10 格，刚好容纳 4 个汉字 + 2 格间距）
+ui_kv_line() {
+  local label="$1" value="$2" width="${3:-10}"
+  local k_pad
+  k_pad="$(pad_display_text "${D}${label}${NC}" "$width")"
+  printf '  %b%b\n' "$k_pad" "$value"
 }
 
 text_display_width() {

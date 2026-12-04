@@ -126,6 +126,32 @@ merge_user_edit() {
   '
 }
 
+# 单个用户状态实时重算（清零 / 补正 / 改套餐 / 续期共用同一套优先级）
+# 优先级：1. 手动停用 > 2. 已过期 > 3. 超流量 > 4. 正常启用
+user_db_reconcile_user_status() {
+  local db_json="$1" username="$2" today="${3:-$(user_today_date 2>/dev/null || date +%F)}"
+  printf '%s' "$db_json" | jq --arg u "$username" --arg today "$today" '
+    if .users[$u] == null then .
+    else
+      .users[$u] |= (
+        (.disabled_reason // null) as $reason
+        | (.expire_at // "0") as $exp
+        | (.quota_gb // 0) as $quota
+        | ((.used_up_bytes // 0) + (.used_down_bytes // 0) + (.manual_added_bytes // 0)) as $used
+        | if ($reason == "manual" and (.enabled != true)) then
+            .enabled = false | .disabled_reason = "manual"
+          elif ($exp != "0" and $today >= $exp) then
+            .enabled = false | .disabled_reason = "expired"
+          elif ($quota > 0 and $used >= ($quota * 1073741824)) then
+            .enabled = false | .disabled_reason = "quota_exceeded"
+          else
+            .enabled = true | .disabled_reason = null
+          end
+      )
+    end
+  '
+}
+
 user_manager_commit_edit() {
   with_manager_lock _user_manager_commit_edit_body "$@"
 }
@@ -137,6 +163,9 @@ _user_manager_commit_edit_body() {
     err "数据已变化或输入无效，请重新打开菜单后操作。"
     return 1
   }
+  if [ -n "$target" ]; then
+    merged="$(user_db_reconcile_user_status "$merged" "$target")" || return 1
+  fi
   _user_manager_apply_changes_body "$merged"
 }
 

@@ -744,20 +744,20 @@ warp_print_status() {
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
     ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
-    echo -e "  ${D}状态${NC}  ${G}● 全部出口流量走 WARP${NC} ${D}(${ep_host}:${ep_port})${NC}"
-    echo -e "  ${D}当前所有直连出口均已走 WARP，无需单独添加网站；若选择下方网站将自动切回按网站分流。${NC}"
+    ui_kv_line "当前状态" "${G}● 全部出口流量走 WARP${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    echo -e "            ${D}所有直连出口已走 WARP，无需单独添加；选下方网站将切回按网站分流。${NC}"
   elif warp_native_ready; then
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
     ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
-    echo -e "  ${D}状态${NC}  ${G}● 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    ui_kv_line "当前状态" "${G}● 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
     if warp_wireproxy_ready; then
-      echo -e "  ${Y}! 提示：已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
+      echo -e "            ${Y}! 已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
     fi
   elif warp_wireproxy_ready; then
-    echo -e "  ${D}状态${NC}  ${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display))${NC}"
+    ui_kv_line "当前状态" "${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display))${NC}"
   else
-    echo -e "  ${D}状态${NC}  ${D}○ 未开启（选择下方任意项将自动配置）${NC}"
+    ui_kv_line "当前状态" "${D}○ 未开启（选择下方任意项将自动配置）${NC}"
   fi
   echo ""
   split_rule_overview_lines

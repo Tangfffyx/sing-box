@@ -175,17 +175,16 @@ show_user_status_table() {
 
       hdr = ""
       for (k = 1; k <= ncols; k++) hdr = hdr pad_cell(h[k], colw[k])
-      printf "%s%s%s\n", c_w, hdr, c_nc
-      printf "%s%s%s\n", c_d, div, c_nc
+      printf "  %s%s%s\n", c_d, hdr, c_nc
 
       for (r = 1; r <= shown; r++) {
         line = ""
         for (k = 1; k <= ncols; k++) line = line pad_cell(cell[r, k], colw[k])
-        printf "%s\n", line
+        printf "  %s\n", line
       }
-      printf "%s%s%s\n", c_d, div, c_nc
+      printf "\n"
       if (total_pages > 1) {
-        printf "  %s第 %d / %d 页（共 %d 位用户，输入 n 下一页 / p 上一页）%s\n", c_d, page, total_pages, total, c_nc
+        printf "  %s第 %d / %d 页（共 %d 位用户，输入 n 下一页 / p 上一页）%s\n\n", c_d, page, total_pages, total, c_nc
       }
     }
   '
@@ -221,18 +220,23 @@ show_user_detail_card() {
     st_txt="${D}已手动停用${NC}"
   fi
   if [ "${qgb:-0}" -gt 0 ] 2>/dev/null; then
-    quota_txt="$(format_bytes_human "$total") / ${qgb}GB"
+    quota_txt="$(format_bytes_human "$total") / ${qgb} GB"
   else
     quota_txt="$(format_bytes_human "$total") / 不限"
   fi
-  printf '  %b用户状态：%b%b  ·  %b额度：%b%b%s%b\n' "$D" "$NC" "$st_txt" "$D" "$NC" "$W" "$quota_txt" "$NC"
-  printf '  %b账期设置：%b重置日 %b%s%b  ·  到期 %b%s%b\n' \
-    "$D" "$NC" "$C" "$(reset_day_text "$reset_day")" "$NC" "$C" "$(expire_text "$expire_at")" "$NC"
-  printf '  %b流量明细：%b上传 %b%s%b · 下载 %b%s%b · 补正 %b%s%b · 合计 %b%s%b\n' \
-    "$D" "$NC" "$C" "$(format_bytes_human "$up")" "$NC" \
-    "$C" "$(format_bytes_human "$down")" "$NC" \
-    "$C" "$(format_bytes_human "$manual")" "$NC" \
-    "$W" "$(format_bytes_human "$total")" "$NC"
+
+  local col_reset col_expire col_up col_down col_manual col_total
+  col_reset="$(pad_display_text "${D}重置日${NC} ${C}$(reset_day_text "$reset_day")${NC}" 20)"
+  col_expire="${D}到期${NC} ${C}$(expire_text "$expire_at")${NC}"
+  col_up="$(pad_display_text "${D}上传${NC} ${C}$(format_bytes_human "$up")${NC}" 20)"
+  col_down="$(pad_display_text "${D}下载${NC} ${C}$(format_bytes_human "$down")${NC}" 18)"
+  col_manual="$(pad_display_text "${D}补正${NC} ${C}$(format_bytes_human "$manual")${NC}" 18)"
+  col_total="${D}合计${NC} ${W}$(format_bytes_human "$total")${NC}"
+
+  ui_kv_line "用户状态" "$st_txt"
+  ui_kv_line "套餐额度" "${W}${quota_txt}${NC}"
+  ui_kv_line "账期设置" "${col_reset}${col_expire}"
+  ui_kv_line "流量明细" "${col_up}${col_down}${col_manual}${col_total}"
 }
 
 prompt_reset_day() {
@@ -257,7 +261,8 @@ prompt_reset_day() {
 }
 
 prompt_expire_date() {
-  local outvar="$1" val norm
+  local outvar="$1" val norm today
+  today="$(user_today_date 2>/dev/null || date +%F)"
   while true; do
     read -r -p "请输入到期日期（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val || return 1
     val="$(trim_ws "${val:-}")"
@@ -269,6 +274,10 @@ prompt_expire_date() {
       return 0
     fi
     if norm="$(normalize_ymd_date "$val")"; then
+      if [[ ! "$norm" > "$today" ]]; then
+        ui_echo "${Y}[WARN]${NC} 到期日期必须晚于今天（今天为 ${today}），输入 0 表示永久，请重新输入。"
+        continue
+      fi
       printf -v "$outvar" '%s' "$norm"
       return 0
     fi
@@ -315,23 +324,22 @@ select_nodes_multi() {
 
 show_user_allowed_nodes() {
   local db_json="$1" username="$2"
-  ui_echo "允许节点："
   if echo "$db_json" | jq -e --arg u "$username" '.users[$u].allow_all_nodes == true' >/dev/null 2>&1; then
-    if [ "$username" = "admin" ]; then
-      ui_echo "  - 全部节点（admin）"
-    else
-      ui_echo "  - 全部节点"
-    fi
+    ui_kv_line "允许节点" "${UI_TXT}全部节点${NC}"
     return 0
   fi
 
   local has_node=0 node
   while IFS= read -r node; do
     [ -n "$node" ] || continue
-    ui_echo "  - $node"
+    if [ "$has_node" -eq 0 ]; then
+      ui_kv_line "允许节点" "${UI_TXT}${node}${NC}"
+    else
+      printf '            %b%s%b\n' "$UI_TXT" "$node" "$NC"
+    fi
     has_node=1
   done < <(echo "$db_json" | jq -r --arg u "$username" '.users[$u].nodes[]? // empty' | sort_node_keys_by_protocol)
-  [ "$has_node" -eq 1 ] || ui_echo "  - （无）"
+  [ "$has_node" -eq 1 ] || ui_kv_line "允许节点" "${D}无${NC}"
 }
 
 user_add_menu() {
@@ -532,29 +540,19 @@ user_manage_package_menu() {
     return 1
   fi
 
-  echo "$db_json" | jq --arg u "$username" --argjson quota "$quota_val" --argjson reset "$reset_val" --arg exp "$expire_val" --arg today "$(user_today_date 2>/dev/null || date +%F)" '
+  local next_db
+  next_db="$(echo "$db_json" | jq --arg u "$username" --argjson quota "$quota_val" --argjson reset "$reset_val" --arg exp "$expire_val" '
     (.users[$u].reset_day // 0) as $old_reset
-    | (.users[$u].disabled_reason // "") as $reason
-    | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + (.users[$u].manual_added_bytes // 0)) as $current_used
     | .users[$u].quota_gb = $quota
     | .users[$u].reset_day = $reset
     | .users[$u].expire_at = $exp
     | if ($old_reset != $reset) then .users[$u].last_reset_period = "" else . end
-    # 自动解封逻辑：改大套餐或续期后，如果停用原因已解决则自动恢复启用
-    | if ($reason == "quota_exceeded") then
-        if ($quota == 0 or $current_used < ($quota * 1073741824)) then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      elif ($reason == "expired") then
-        if ($exp == "0" or $exp > $today) then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      else . end
-  '
+  ')" || return 1
+  user_db_reconcile_user_status "$next_db" "$username"
 }
 
 user_add_usage_menu() {
-  local db_json="$1" username="$2" raw bytes
+  local db_json="$1" username="$2" raw bytes next_db
   clear >&2
   print_rect_title "补正流量" 56 >&2
   show_user_status_table "$db_json" >&2
@@ -565,29 +563,31 @@ user_add_usage_menu() {
     pause >&2
     return 1
   }
-  echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
+  next_db="$(echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
     .users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)
     # 防止总用量变成负数：确保 used_up + used_down + manual_added >= 0
     | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + .users[$u].manual_added_bytes) as $total
     | if $total < 0 then
         .users[$u].manual_added_bytes = (.users[$u].manual_added_bytes - $total)
       else . end
-  '
+  ')" || return 1
+  user_db_reconcile_user_status "$next_db" "$username"
 }
 
 user_reset_usage_menu() {
-  local db_json="$1" username="$2"
+  local db_json="$1" username="$2" next_db
   clear >&2
   print_rect_title "清零流量" 56 >&2
   show_user_status_table "$db_json" >&2
   ui_echo "${D}清零已用流量，不影响套餐和到期时间${NC}"
   local ans
   ask_confirm_yes "输入 yes 确认清零该用户流量（回车取消）: " || return 1
-  echo "$db_json" | jq --arg u "$username" '
+  next_db="$(echo "$db_json" | jq --arg u "$username" '
     .users[$u].used_up_bytes = 0
     | .users[$u].used_down_bytes = 0
     | .users[$u].manual_added_bytes = 0
-  '
+  ')" || return 1
+  user_db_reconcile_user_status "$next_db" "$username"
 }
 
 user_date_add_months() {
@@ -681,22 +681,23 @@ user_renew_menu() {
     return 1
   }
 
-  echo "$db_json" | jq --arg u "$username" --arg exp "$new_expire" --argjson expired "$expired" '
+  local next_db was_manual=0
+  if echo "$db_json" | jq -e --arg u "$username" '(.users[$u].enabled != true) and ((.users[$u].disabled_reason // "") == "manual")' >/dev/null 2>&1; then
+    was_manual=1
+  fi
+  next_db="$(echo "$db_json" | jq --arg u "$username" --arg exp "$new_expire" --argjson expired "$expired" '
     .users[$u].expire_at = $exp
     | if $expired == 1 then
         .users[$u].used_up_bytes = 0
         | .users[$u].used_down_bytes = 0
         | .users[$u].manual_added_bytes = 0
         | .users[$u].last_reset_period = ""
-        | if (.users[$u].disabled_reason // null) == "manual" then .
-          else .users[$u].enabled = true | .users[$u].disabled_reason = null
-          end
-      else
-        if (.users[$u].disabled_reason // null) == "expired" then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      end
-  '
+      else . end
+  ')" || return 1
+  if [ "$was_manual" -eq 1 ]; then
+    ui_flash_warn "续期已完成；该用户此前为手动停用，如需恢复请手动启用。"
+  fi
+  user_db_reconcile_user_status "$next_db" "$username" "$today"
 }
 
 user_manage_single() {
@@ -732,10 +733,25 @@ user_manage_single() {
       1)
         if user_db_user_is_enabled "$db_json" "$username"; then
           new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = false | .users[$u].disabled_reason = "manual"')"
+          user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
         else
-          new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')"
+          local _chk_today _chk_exp _chk_qgb _chk_used
+          _chk_today="$(user_today_date)"
+          IFS=$'\x01' read -r _chk_exp _chk_qgb _chk_used < <(
+            printf '%s\n' "$db_json" | jq -r --arg u "$username" '
+              .users[$u] as $v
+              | [($v.expire_at // "0"), (($v.quota_gb // 0) | tostring), (((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0))) | tostring)] | join("\u0001")
+            '
+          )
+          if [ "$_chk_exp" != "0" ] && [[ ! "$_chk_exp" > "$_chk_today" ]]; then
+            ui_flash_warn "无法启用：该用户已过期（${_chk_exp}），请先续期或修改到期日。"
+          elif [ "${_chk_qgb:-0}" -gt 0 ] && [ "${_chk_used:-0}" -ge $((_chk_qgb * 1073741824)) ]; then
+            ui_flash_warn "无法启用：该用户已超流量，请先清零流量或调大套餐。"
+          else
+            new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')"
+            user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+          fi
         fi
-        user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
         ;;
       2)
         if [ $is_admin -eq 1 ]; then

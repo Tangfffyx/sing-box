@@ -329,6 +329,38 @@ test_v72_fixes() {
   assert_json "$cleaned_cred" '(.users.admin.credentials | keys) == ["anytls-443"]'
   assert_json "$cleaned_cred" '(.users.bob.credentials | keys) == ["anytls-443@bob"] and .users.bob.nodes == ["anytls-443"]'
 
+  # 3.6 user_db_reconcile_user_status 状态机（清零解封 / 尊重手动停用 / 双条件叠加 / 改严立即停用）
+  local st_db st_out
+  st_db='{"enabled":true,"users":{"alice":{"enabled":false,"disabled_reason":"quota_exceeded","quota_gb":10,"used_up_bytes":0,"used_down_bytes":0,"manual_added_bytes":0,"expire_at":"2099-01-01"}}}'
+  st_out="$(user_db_reconcile_user_status "$st_db" alice "2026-12-04")"
+  assert_json "$st_out" '.users.alice.enabled == true and .users.alice.disabled_reason == null'
+  # 手动停用清零后仍保持手动停用
+  st_db='{"enabled":true,"users":{"alice":{"enabled":false,"disabled_reason":"manual","quota_gb":10,"used_up_bytes":0,"used_down_bytes":0,"manual_added_bytes":0,"expire_at":"2099-01-01"}}}'
+  st_out="$(user_db_reconcile_user_status "$st_db" alice "2026-12-04")"
+  assert_json "$st_out" '.users.alice.enabled == false and .users.alice.disabled_reason == "manual"'
+  # 同时已过期则清零流量后仍因 expired 保持停用
+  st_db='{"enabled":true,"users":{"alice":{"enabled":false,"disabled_reason":"quota_exceeded","quota_gb":10,"used_up_bytes":0,"used_down_bytes":0,"manual_added_bytes":0,"expire_at":"2026-12-04"}}}'
+  st_out="$(user_db_reconcile_user_status "$st_db" alice "2026-12-04")"
+  assert_json "$st_out" '.users.alice.enabled == false and .users.alice.disabled_reason == "expired"'
+  # 正常用户补正超额或调小套餐后立刻停用
+  st_db='{"enabled":true,"users":{"alice":{"enabled":true,"disabled_reason":null,"quota_gb":1,"used_up_bytes":1073741824,"used_down_bytes":0,"manual_added_bytes":0,"expire_at":"0"}}}'
+  st_out="$(user_db_reconcile_user_status "$st_db" alice "2026-12-04")"
+  assert_json "$st_out" '.users.alice.enabled == false and .users.alice.disabled_reason == "quota_exceeded"'
+
+  # 3.7 统一后台任务 24h 版本检测节流验证
+  UPSTREAM_TAG_CACHE_FILE="$dir/upstream-cache.json"
+  UPSTREAM_TAG_REFRESH_INTERVAL_SECS=86400
+  local _fetch_log="$dir/fetch.log"
+  : > "$_fetch_log"
+  get_release_latest_tag() { echo hit >> "$_fetch_log"; echo "v1.14.9"; }
+  refresh_upstream_tag_cache "v1.14.8"
+  refresh_upstream_tag_cache_if_stale
+  [ "$(wc -l < "$_fetch_log" | tr -d ' ')" -eq 0 ]
+  jq -nc '{tag:"v1.14.0", fetched_at: 1000}' > "$UPSTREAM_TAG_CACHE_FILE"
+  refresh_upstream_tag_cache_if_stale
+  [ "$(wc -l < "$_fetch_log" | tr -d ' ')" -eq 1 ]
+  assert_json "$(cat "$UPSTREAM_TAG_CACHE_FILE")" '.tag == "v1.14.9"'
+
   # 4. SOCKS5 停用再恢复保留原密码（凭据持久化在 user_db）
   if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
     source "$ROOT/lib/20_protocol.sh"

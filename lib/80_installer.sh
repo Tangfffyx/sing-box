@@ -86,6 +86,22 @@ refresh_upstream_tag_cache() {
   return 1
 }
 
+# 距上次检查不足 24 小时直接跳过，避免高频请求触发 GitHub 限流
+refresh_upstream_tag_cache_if_stale() {
+  if [ -s "$UPSTREAM_TAG_CACHE_FILE" ] && has_cmd jq; then
+    local now fetched age interval
+    now="$(date +%s)"
+    fetched="$(jq -r '.fetched_at // 0' "$UPSTREAM_TAG_CACHE_FILE" 2>/dev/null || echo 0)"
+    [[ "$fetched" =~ ^[0-9]+$ ]] || fetched=0
+    age=$((now - fetched))
+    interval="${UPSTREAM_TAG_REFRESH_INTERVAL_SECS:-86400}"
+    if [ "$fetched" -gt 0 ] && [ "$age" -ge 0 ] && [ "$age" -lt "$interval" ]; then
+      return 0
+    fi
+  fi
+  refresh_upstream_tag_cache
+}
+
 # 读缓存中的 upstream 版本号（已 strip "v" 前缀）。
 # 缓存不存在或过期返回空字符串，调用方据此显示"未知"。
 get_cached_upstream_version() {
@@ -137,8 +153,8 @@ is_install_complete() {
   [ -s "$SINGBOX_VERSION_STAMP" ] || return 1
   user_db_exists || return 1
   _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" || return 1
-  _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" || return 1
-  # 6.0.8 及以前的老 cron 残留也算"组件不一致"，引导用户清理。
+  # 旧版拆分 cron 残留也算"组件不一致"，引导自动合并清理。
+  ! _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" || return 1
   ! _cron_job_installed "$USER_WATCH_CRON_MARK" || return 1
   ! _cron_job_installed "$LOG_MAINTAIN_CRON_MARK" || return 1
   ! _cron_job_installed "$TG_AGENT_CRON_MARK" || return 1
@@ -381,18 +397,19 @@ _ensure_crond_running() {
 
 cron_job_status_line() {
   local label="$1" mark="$2"
-  local installed daemon_state
-  if _cron_job_installed "$mark"; then
-    installed="${G}已安装${NC}"
+  local ok_inst=0 ok_daemon=0 val
+  _cron_job_installed "$mark" && ok_inst=1
+  _crond_daemon_active && ok_daemon=1
+  if [ "$ok_inst" -eq 1 ] && [ "$ok_daemon" -eq 1 ]; then
+    val="${G}● 正常${NC}"
+  elif [ "$ok_inst" -eq 0 ] && [ "$ok_daemon" -eq 0 ]; then
+    val="${R}○ 未安装${NC} ${D}(定时服务未运行)${NC}"
+  elif [ "$ok_inst" -eq 0 ]; then
+    val="${R}○ 未安装${NC}"
   else
-    installed="${R}未安装${NC}"
+    val="${Y}● 定时服务未运行${NC}"
   fi
-  if _crond_daemon_active; then
-    daemon_state="${G}运行中${NC}"
-  else
-    daemon_state="${R}未运行${NC}"
-  fi
-  printf '  %b%s%b : %b  定时服务 %b\n' "$W" "$label" "$NC" "$installed" "$daemon_state"
+  ui_kv_line "$label" "$val"
 }
 
 _install_cron_job() {
@@ -437,10 +454,12 @@ remove_daily_maintenance_cron() { _remove_cron_job "$DAILY_MAINTENANCE_CRON_MARK
 # 6.0.9 起合并定时任务的执行入口。
 # periodic-sync：每 3 分钟，跑 user_watch + tg_agent_sync（TG 内部自检 enabled）。
 # daily-maintenance：本地凌晨一次，跑 log 截尾 + 上游版本号刷新缓存。
-# 两个 runner 内部都用 `|| true` 隔离故障，避免一步挂导致另一步不跑。
+# 统一后台守护任务（每 3 分钟一次）：流量结算与管控 + TG 同步 + 超限日志即时清理 + 每 24 小时检查一次新版本
 periodic_sync_run() {
   user_watch_run || true
   tg_agent_sync || true
+  maintain_logs || true
+  refresh_upstream_tag_cache_if_stale >/dev/null 2>&1 || true
 }
 
 daily_maintenance_run() {
@@ -732,8 +751,8 @@ install_or_update_singbox() {
 
   ensure_sb_shortcut || true
   ensure_user_manager_ready || warn "用户数据初始化未完成，进入用户管理时会自动重试。"
-  install_periodic_sync_cron || warn "实时同步定时任务未能自动写入，稍后可在“安装与更新”中修复。"
-  install_daily_maintenance_cron || warn "日常维护定时任务未能自动写入，稍后可在“安装与更新”中修复。"
+  install_periodic_sync_cron || warn "后台定时任务未能自动写入，稍后可在「更新与卸载」中修复。"
+  remove_daily_maintenance_cron || true
   remove_user_watch_cron || true
   remove_log_maintain_cron || true
   remove_tg_agent_cron || true
@@ -1214,14 +1233,15 @@ uninstall_singbox_keep_config() {
 install_and_uninstall_menu() {
   while true; do
     clear
-    print_rect_title "安装与卸载" 46
-    printf '  %b脚本%b  %bv%s%b\n' "$D" "$NC" "$C" "$SCRIPT_VERSION" "$NC"
-    singbox_status_summary
-    echo ""
-    local core_action_label="安装 sing-box"
+    local page_title="安装与卸载" core_action_label="安装 sing-box"
     if singbox_command_exists; then
+      page_title="更新与卸载"
       core_action_label="更新 sing-box"
     fi
+    print_rect_title "$page_title" 46
+    ui_kv_line "脚本版本" "${C}v${SCRIPT_VERSION}${NC}"
+    singbox_status_summary
+    echo ""
     echo -e "  ${C}1.${NC} ${UI_TXT}${core_action_label}${NC}"
     echo -e "  ${C}2.${NC} ${UI_TXT}更新脚本${NC}"
     echo -e "  ${R}3.${NC} ${UI_TXT}卸载 sing-box${NC}"

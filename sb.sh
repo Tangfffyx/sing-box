@@ -45,6 +45,7 @@ DAILY_MAINTENANCE_CRON_MARK="sb.sh --daily-maintenance"
 DAILY_MAINTENANCE_CRON_SCHEDULE="47 4 * * *"
 UPSTREAM_TAG_CACHE_FILE="/etc/sing-box-manager/.upstream-tag-cache"
 UPSTREAM_TAG_CACHE_MAX_AGE_SECS=172800
+UPSTREAM_TAG_REFRESH_INTERVAL_SECS=86400
 SCRIPT_LOG_FILE="/var/log/sing-box/access.log"
 LOG_MAX_BYTES=$((10 * 1024 * 1024))
 USER_DB_FILE="/etc/sing-box-manager/user-manager.json"
@@ -184,7 +185,17 @@ run_with_spinner() {
 
 param_echo() {
   local label="$1" value="$2"
-  printf '  %b%s%b: %b%s%b\n' "$W" "$label" "$NC" "$C" "$value" "$NC" >&2
+  local k_pad
+  k_pad="$(pad_display_text "${D}${label}${NC}" 12)"
+  printf '  %b%b%s%b\n' "$k_pad" "$C" "$value" "$NC" >&2
+}
+
+# 统一信息卡片键值对行：2 格缩进 + 冷灰等宽标签 + 值（默认标签占 10 格，刚好容纳 4 个汉字 + 2 格间距）
+ui_kv_line() {
+  local label="$1" value="$2" width="${3:-10}"
+  local k_pad
+  k_pad="$(pad_display_text "${D}${label}${NC}" "$width")"
+  printf '  %b%b\n' "$k_pad" "$value"
 }
 
 text_display_width() {
@@ -4766,6 +4777,32 @@ merge_user_edit() {
   '
 }
 
+# 单个用户状态实时重算（清零 / 补正 / 改套餐 / 续期共用同一套优先级）
+# 优先级：1. 手动停用 > 2. 已过期 > 3. 超流量 > 4. 正常启用
+user_db_reconcile_user_status() {
+  local db_json="$1" username="$2" today="${3:-$(user_today_date 2>/dev/null || date +%F)}"
+  printf '%s' "$db_json" | jq --arg u "$username" --arg today "$today" '
+    if .users[$u] == null then .
+    else
+      .users[$u] |= (
+        (.disabled_reason // null) as $reason
+        | (.expire_at // "0") as $exp
+        | (.quota_gb // 0) as $quota
+        | ((.used_up_bytes // 0) + (.used_down_bytes // 0) + (.manual_added_bytes // 0)) as $used
+        | if ($reason == "manual" and (.enabled != true)) then
+            .enabled = false | .disabled_reason = "manual"
+          elif ($exp != "0" and $today >= $exp) then
+            .enabled = false | .disabled_reason = "expired"
+          elif ($quota > 0 and $used >= ($quota * 1073741824)) then
+            .enabled = false | .disabled_reason = "quota_exceeded"
+          else
+            .enabled = true | .disabled_reason = null
+          end
+      )
+    end
+  '
+}
+
 user_manager_commit_edit() {
   with_manager_lock _user_manager_commit_edit_body "$@"
 }
@@ -4777,6 +4814,9 @@ _user_manager_commit_edit_body() {
     err "数据已变化或输入无效，请重新打开菜单后操作。"
     return 1
   }
+  if [ -n "$target" ]; then
+    merged="$(user_db_reconcile_user_status "$merged" "$target")" || return 1
+  fi
   _user_manager_apply_changes_body "$merged"
 }
 
@@ -5226,17 +5266,16 @@ show_user_status_table() {
 
       hdr = ""
       for (k = 1; k <= ncols; k++) hdr = hdr pad_cell(h[k], colw[k])
-      printf "%s%s%s\n", c_w, hdr, c_nc
-      printf "%s%s%s\n", c_d, div, c_nc
+      printf "  %s%s%s\n", c_d, hdr, c_nc
 
       for (r = 1; r <= shown; r++) {
         line = ""
         for (k = 1; k <= ncols; k++) line = line pad_cell(cell[r, k], colw[k])
-        printf "%s\n", line
+        printf "  %s\n", line
       }
-      printf "%s%s%s\n", c_d, div, c_nc
+      printf "\n"
       if (total_pages > 1) {
-        printf "  %s第 %d / %d 页（共 %d 位用户，输入 n 下一页 / p 上一页）%s\n", c_d, page, total_pages, total, c_nc
+        printf "  %s第 %d / %d 页（共 %d 位用户，输入 n 下一页 / p 上一页）%s\n\n", c_d, page, total_pages, total, c_nc
       }
     }
   '
@@ -5272,18 +5311,23 @@ show_user_detail_card() {
     st_txt="${D}已手动停用${NC}"
   fi
   if [ "${qgb:-0}" -gt 0 ] 2>/dev/null; then
-    quota_txt="$(format_bytes_human "$total") / ${qgb}GB"
+    quota_txt="$(format_bytes_human "$total") / ${qgb} GB"
   else
     quota_txt="$(format_bytes_human "$total") / 不限"
   fi
-  printf '  %b用户状态：%b%b  ·  %b额度：%b%b%s%b\n' "$D" "$NC" "$st_txt" "$D" "$NC" "$W" "$quota_txt" "$NC"
-  printf '  %b账期设置：%b重置日 %b%s%b  ·  到期 %b%s%b\n' \
-    "$D" "$NC" "$C" "$(reset_day_text "$reset_day")" "$NC" "$C" "$(expire_text "$expire_at")" "$NC"
-  printf '  %b流量明细：%b上传 %b%s%b · 下载 %b%s%b · 补正 %b%s%b · 合计 %b%s%b\n' \
-    "$D" "$NC" "$C" "$(format_bytes_human "$up")" "$NC" \
-    "$C" "$(format_bytes_human "$down")" "$NC" \
-    "$C" "$(format_bytes_human "$manual")" "$NC" \
-    "$W" "$(format_bytes_human "$total")" "$NC"
+
+  local col_reset col_expire col_up col_down col_manual col_total
+  col_reset="$(pad_display_text "${D}重置日${NC} ${C}$(reset_day_text "$reset_day")${NC}" 20)"
+  col_expire="${D}到期${NC} ${C}$(expire_text "$expire_at")${NC}"
+  col_up="$(pad_display_text "${D}上传${NC} ${C}$(format_bytes_human "$up")${NC}" 20)"
+  col_down="$(pad_display_text "${D}下载${NC} ${C}$(format_bytes_human "$down")${NC}" 18)"
+  col_manual="$(pad_display_text "${D}补正${NC} ${C}$(format_bytes_human "$manual")${NC}" 18)"
+  col_total="${D}合计${NC} ${W}$(format_bytes_human "$total")${NC}"
+
+  ui_kv_line "用户状态" "$st_txt"
+  ui_kv_line "套餐额度" "${W}${quota_txt}${NC}"
+  ui_kv_line "账期设置" "${col_reset}${col_expire}"
+  ui_kv_line "流量明细" "${col_up}${col_down}${col_manual}${col_total}"
 }
 
 prompt_reset_day() {
@@ -5308,7 +5352,8 @@ prompt_reset_day() {
 }
 
 prompt_expire_date() {
-  local outvar="$1" val norm
+  local outvar="$1" val norm today
+  today="$(user_today_date 2>/dev/null || date +%F)"
   while true; do
     read -r -p "请输入到期日期（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val || return 1
     val="$(trim_ws "${val:-}")"
@@ -5320,6 +5365,10 @@ prompt_expire_date() {
       return 0
     fi
     if norm="$(normalize_ymd_date "$val")"; then
+      if [[ ! "$norm" > "$today" ]]; then
+        ui_echo "${Y}[WARN]${NC} 到期日期必须晚于今天（今天为 ${today}），输入 0 表示永久，请重新输入。"
+        continue
+      fi
       printf -v "$outvar" '%s' "$norm"
       return 0
     fi
@@ -5366,23 +5415,22 @@ select_nodes_multi() {
 
 show_user_allowed_nodes() {
   local db_json="$1" username="$2"
-  ui_echo "允许节点："
   if echo "$db_json" | jq -e --arg u "$username" '.users[$u].allow_all_nodes == true' >/dev/null 2>&1; then
-    if [ "$username" = "admin" ]; then
-      ui_echo "  - 全部节点（admin）"
-    else
-      ui_echo "  - 全部节点"
-    fi
+    ui_kv_line "允许节点" "${UI_TXT}全部节点${NC}"
     return 0
   fi
 
   local has_node=0 node
   while IFS= read -r node; do
     [ -n "$node" ] || continue
-    ui_echo "  - $node"
+    if [ "$has_node" -eq 0 ]; then
+      ui_kv_line "允许节点" "${UI_TXT}${node}${NC}"
+    else
+      printf '            %b%s%b\n' "$UI_TXT" "$node" "$NC"
+    fi
     has_node=1
   done < <(echo "$db_json" | jq -r --arg u "$username" '.users[$u].nodes[]? // empty' | sort_node_keys_by_protocol)
-  [ "$has_node" -eq 1 ] || ui_echo "  - （无）"
+  [ "$has_node" -eq 1 ] || ui_kv_line "允许节点" "${D}无${NC}"
 }
 
 user_add_menu() {
@@ -5583,29 +5631,19 @@ user_manage_package_menu() {
     return 1
   fi
 
-  echo "$db_json" | jq --arg u "$username" --argjson quota "$quota_val" --argjson reset "$reset_val" --arg exp "$expire_val" --arg today "$(user_today_date 2>/dev/null || date +%F)" '
+  local next_db
+  next_db="$(echo "$db_json" | jq --arg u "$username" --argjson quota "$quota_val" --argjson reset "$reset_val" --arg exp "$expire_val" '
     (.users[$u].reset_day // 0) as $old_reset
-    | (.users[$u].disabled_reason // "") as $reason
-    | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + (.users[$u].manual_added_bytes // 0)) as $current_used
     | .users[$u].quota_gb = $quota
     | .users[$u].reset_day = $reset
     | .users[$u].expire_at = $exp
     | if ($old_reset != $reset) then .users[$u].last_reset_period = "" else . end
-    # 自动解封逻辑：改大套餐或续期后，如果停用原因已解决则自动恢复启用
-    | if ($reason == "quota_exceeded") then
-        if ($quota == 0 or $current_used < ($quota * 1073741824)) then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      elif ($reason == "expired") then
-        if ($exp == "0" or $exp > $today) then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      else . end
-  '
+  ')" || return 1
+  user_db_reconcile_user_status "$next_db" "$username"
 }
 
 user_add_usage_menu() {
-  local db_json="$1" username="$2" raw bytes
+  local db_json="$1" username="$2" raw bytes next_db
   clear >&2
   print_rect_title "补正流量" 56 >&2
   show_user_status_table "$db_json" >&2
@@ -5616,29 +5654,31 @@ user_add_usage_menu() {
     pause >&2
     return 1
   }
-  echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
+  next_db="$(echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
     .users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)
     # 防止总用量变成负数：确保 used_up + used_down + manual_added >= 0
     | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + .users[$u].manual_added_bytes) as $total
     | if $total < 0 then
         .users[$u].manual_added_bytes = (.users[$u].manual_added_bytes - $total)
       else . end
-  '
+  ')" || return 1
+  user_db_reconcile_user_status "$next_db" "$username"
 }
 
 user_reset_usage_menu() {
-  local db_json="$1" username="$2"
+  local db_json="$1" username="$2" next_db
   clear >&2
   print_rect_title "清零流量" 56 >&2
   show_user_status_table "$db_json" >&2
   ui_echo "${D}清零已用流量，不影响套餐和到期时间${NC}"
   local ans
   ask_confirm_yes "输入 yes 确认清零该用户流量（回车取消）: " || return 1
-  echo "$db_json" | jq --arg u "$username" '
+  next_db="$(echo "$db_json" | jq --arg u "$username" '
     .users[$u].used_up_bytes = 0
     | .users[$u].used_down_bytes = 0
     | .users[$u].manual_added_bytes = 0
-  '
+  ')" || return 1
+  user_db_reconcile_user_status "$next_db" "$username"
 }
 
 user_date_add_months() {
@@ -5732,22 +5772,23 @@ user_renew_menu() {
     return 1
   }
 
-  echo "$db_json" | jq --arg u "$username" --arg exp "$new_expire" --argjson expired "$expired" '
+  local next_db was_manual=0
+  if echo "$db_json" | jq -e --arg u "$username" '(.users[$u].enabled != true) and ((.users[$u].disabled_reason // "") == "manual")' >/dev/null 2>&1; then
+    was_manual=1
+  fi
+  next_db="$(echo "$db_json" | jq --arg u "$username" --arg exp "$new_expire" --argjson expired "$expired" '
     .users[$u].expire_at = $exp
     | if $expired == 1 then
         .users[$u].used_up_bytes = 0
         | .users[$u].used_down_bytes = 0
         | .users[$u].manual_added_bytes = 0
         | .users[$u].last_reset_period = ""
-        | if (.users[$u].disabled_reason // null) == "manual" then .
-          else .users[$u].enabled = true | .users[$u].disabled_reason = null
-          end
-      else
-        if (.users[$u].disabled_reason // null) == "expired" then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      end
-  '
+      else . end
+  ')" || return 1
+  if [ "$was_manual" -eq 1 ]; then
+    ui_flash_warn "续期已完成；该用户此前为手动停用，如需恢复请手动启用。"
+  fi
+  user_db_reconcile_user_status "$next_db" "$username" "$today"
 }
 
 user_manage_single() {
@@ -5783,10 +5824,25 @@ user_manage_single() {
       1)
         if user_db_user_is_enabled "$db_json" "$username"; then
           new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = false | .users[$u].disabled_reason = "manual"')"
+          user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
         else
-          new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')"
+          local _chk_today _chk_exp _chk_qgb _chk_used
+          _chk_today="$(user_today_date)"
+          IFS=$'\x01' read -r _chk_exp _chk_qgb _chk_used < <(
+            printf '%s\n' "$db_json" | jq -r --arg u "$username" '
+              .users[$u] as $v
+              | [($v.expire_at // "0"), (($v.quota_gb // 0) | tostring), (((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0))) | tostring)] | join("\u0001")
+            '
+          )
+          if [ "$_chk_exp" != "0" ] && [[ ! "$_chk_exp" > "$_chk_today" ]]; then
+            ui_flash_warn "无法启用：该用户已过期（${_chk_exp}），请先续期或修改到期日。"
+          elif [ "${_chk_qgb:-0}" -gt 0 ] && [ "${_chk_used:-0}" -ge $((_chk_qgb * 1073741824)) ]; then
+            ui_flash_warn "无法启用：该用户已超流量，请先清零流量或调大套餐。"
+          else
+            new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')"
+            user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+          fi
         fi
-        user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
         ;;
       2)
         if [ $is_admin -eq 1 ]; then
@@ -9226,20 +9282,20 @@ warp_print_status() {
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
     ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
-    echo -e "  ${D}状态${NC}  ${G}● 全部出口流量走 WARP${NC} ${D}(${ep_host}:${ep_port})${NC}"
-    echo -e "  ${D}当前所有直连出口均已走 WARP，无需单独添加网站；若选择下方网站将自动切回按网站分流。${NC}"
+    ui_kv_line "当前状态" "${G}● 全部出口流量走 WARP${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    echo -e "            ${D}所有直连出口已走 WARP，无需单独添加；选下方网站将切回按网站分流。${NC}"
   elif warp_native_ready; then
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
     ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
-    echo -e "  ${D}状态${NC}  ${G}● 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    ui_kv_line "当前状态" "${G}● 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
     if warp_wireproxy_ready; then
-      echo -e "  ${Y}! 提示：已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
+      echo -e "            ${Y}! 已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
     fi
   elif warp_wireproxy_ready; then
-    echo -e "  ${D}状态${NC}  ${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display))${NC}"
+    ui_kv_line "当前状态" "${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display))${NC}"
   else
-    echo -e "  ${D}状态${NC}  ${D}○ 未开启（选择下方任意项将自动配置）${NC}"
+    ui_kv_line "当前状态" "${D}○ 未开启（选择下方任意项将自动配置）${NC}"
   fi
   echo ""
   split_rule_overview_lines
@@ -10070,6 +10126,22 @@ refresh_upstream_tag_cache() {
   return 1
 }
 
+# 距上次检查不足 24 小时直接跳过，避免高频请求触发 GitHub 限流
+refresh_upstream_tag_cache_if_stale() {
+  if [ -s "$UPSTREAM_TAG_CACHE_FILE" ] && has_cmd jq; then
+    local now fetched age interval
+    now="$(date +%s)"
+    fetched="$(jq -r '.fetched_at // 0' "$UPSTREAM_TAG_CACHE_FILE" 2>/dev/null || echo 0)"
+    [[ "$fetched" =~ ^[0-9]+$ ]] || fetched=0
+    age=$((now - fetched))
+    interval="${UPSTREAM_TAG_REFRESH_INTERVAL_SECS:-86400}"
+    if [ "$fetched" -gt 0 ] && [ "$age" -ge 0 ] && [ "$age" -lt "$interval" ]; then
+      return 0
+    fi
+  fi
+  refresh_upstream_tag_cache
+}
+
 # 读缓存中的 upstream 版本号（已 strip "v" 前缀）。
 # 缓存不存在或过期返回空字符串，调用方据此显示"未知"。
 get_cached_upstream_version() {
@@ -10121,8 +10193,8 @@ is_install_complete() {
   [ -s "$SINGBOX_VERSION_STAMP" ] || return 1
   user_db_exists || return 1
   _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" || return 1
-  _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" || return 1
-  # 6.0.8 及以前的老 cron 残留也算"组件不一致"，引导用户清理。
+  # 旧版拆分 cron 残留也算"组件不一致"，引导自动合并清理。
+  ! _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" || return 1
   ! _cron_job_installed "$USER_WATCH_CRON_MARK" || return 1
   ! _cron_job_installed "$LOG_MAINTAIN_CRON_MARK" || return 1
   ! _cron_job_installed "$TG_AGENT_CRON_MARK" || return 1
@@ -10365,18 +10437,19 @@ _ensure_crond_running() {
 
 cron_job_status_line() {
   local label="$1" mark="$2"
-  local installed daemon_state
-  if _cron_job_installed "$mark"; then
-    installed="${G}已安装${NC}"
+  local ok_inst=0 ok_daemon=0 val
+  _cron_job_installed "$mark" && ok_inst=1
+  _crond_daemon_active && ok_daemon=1
+  if [ "$ok_inst" -eq 1 ] && [ "$ok_daemon" -eq 1 ]; then
+    val="${G}● 正常${NC}"
+  elif [ "$ok_inst" -eq 0 ] && [ "$ok_daemon" -eq 0 ]; then
+    val="${R}○ 未安装${NC} ${D}(定时服务未运行)${NC}"
+  elif [ "$ok_inst" -eq 0 ]; then
+    val="${R}○ 未安装${NC}"
   else
-    installed="${R}未安装${NC}"
+    val="${Y}● 定时服务未运行${NC}"
   fi
-  if _crond_daemon_active; then
-    daemon_state="${G}运行中${NC}"
-  else
-    daemon_state="${R}未运行${NC}"
-  fi
-  printf '  %b%s%b : %b  定时服务 %b\n' "$W" "$label" "$NC" "$installed" "$daemon_state"
+  ui_kv_line "$label" "$val"
 }
 
 _install_cron_job() {
@@ -10421,10 +10494,12 @@ remove_daily_maintenance_cron() { _remove_cron_job "$DAILY_MAINTENANCE_CRON_MARK
 # 6.0.9 起合并定时任务的执行入口。
 # periodic-sync：每 3 分钟，跑 user_watch + tg_agent_sync（TG 内部自检 enabled）。
 # daily-maintenance：本地凌晨一次，跑 log 截尾 + 上游版本号刷新缓存。
-# 两个 runner 内部都用 `|| true` 隔离故障，避免一步挂导致另一步不跑。
+# 统一后台守护任务（每 3 分钟一次）：流量结算与管控 + TG 同步 + 超限日志即时清理 + 每 24 小时检查一次新版本
 periodic_sync_run() {
   user_watch_run || true
   tg_agent_sync || true
+  maintain_logs || true
+  refresh_upstream_tag_cache_if_stale >/dev/null 2>&1 || true
 }
 
 daily_maintenance_run() {
@@ -10716,8 +10791,8 @@ install_or_update_singbox() {
 
   ensure_sb_shortcut || true
   ensure_user_manager_ready || warn "用户数据初始化未完成，进入用户管理时会自动重试。"
-  install_periodic_sync_cron || warn "实时同步定时任务未能自动写入，稍后可在“安装与更新”中修复。"
-  install_daily_maintenance_cron || warn "日常维护定时任务未能自动写入，稍后可在“安装与更新”中修复。"
+  install_periodic_sync_cron || warn "后台定时任务未能自动写入，稍后可在「更新与卸载」中修复。"
+  remove_daily_maintenance_cron || true
   remove_user_watch_cron || true
   remove_log_maintain_cron || true
   remove_tg_agent_cron || true
@@ -11198,14 +11273,15 @@ uninstall_singbox_keep_config() {
 install_and_uninstall_menu() {
   while true; do
     clear
-    print_rect_title "安装与卸载" 46
-    printf '  %b脚本%b  %bv%s%b\n' "$D" "$NC" "$C" "$SCRIPT_VERSION" "$NC"
-    singbox_status_summary
-    echo ""
-    local core_action_label="安装 sing-box"
+    local page_title="安装与卸载" core_action_label="安装 sing-box"
     if singbox_command_exists; then
+      page_title="更新与卸载"
       core_action_label="更新 sing-box"
     fi
+    print_rect_title "$page_title" 46
+    ui_kv_line "脚本版本" "${C}v${SCRIPT_VERSION}${NC}"
+    singbox_status_summary
+    echo ""
     echo -e "  ${C}1.${NC} ${UI_TXT}${core_action_label}${NC}"
     echo -e "  ${C}2.${NC} ${UI_TXT}更新脚本${NC}"
     echo -e "  ${R}3.${NC} ${UI_TXT}卸载 sing-box${NC}"
@@ -12224,9 +12300,9 @@ singbox_status_summary() {
   fi
 
   if [ "$_version" = "未安装" ]; then
-    printf '  %b状态%b  %b  %b(未安装 sing-box)%b\n' "$D" "$NC" "$_status" "$Y" "$NC"
+    ui_kv_line "运行状态" "${_status}  ${Y}(未安装 sing-box)${NC}"
   else
-    printf '  %b状态%b  %b  %bv%s%b%b\n' "$D" "$NC" "$_status" "$C" "$_version" "$NC" "$_suffix"
+    ui_kv_line "运行状态" "${_status}  ${C}v${_version}${NC}${_suffix}"
   fi
 }
 
@@ -12382,7 +12458,7 @@ show_system_diagnostics() {
   local core_ver="未安装" svc_state="已停止" cfg_state="未找到"
   local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0
   local sync_ok_at="暂无记录" sync_err="无" warp_state="未开启" tg_state="未启用"
-  local cron_sync="未安装" cron_daily="未安装"
+  local cron_bg="未安装"
 
   if [ -x "$SINGBOX_BIN" ]; then
     core_ver="$("$SINGBOX_BIN" version 2>/dev/null | awk '/^sing-box version / {print $3; exit}')"
@@ -12438,20 +12514,17 @@ show_system_diagnostics() {
     read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
     [ "$tg_en" = "true" ] && tg_state="已启用（${tg_role:-未知}）"
   fi
-  _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" 2>/dev/null && cron_sync="已安装"
-  _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" 2>/dev/null && cron_daily="已安装"
+  _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" 2>/dev/null && cron_bg="已安装"
 
-  echo "===== Sing-box 诊断摘要（已脱敏）====="
-  echo "脚本版本: v${SCRIPT_VERSION}"
-  echo "sing-box: ${core_ver}"
-  echo "系统环境: $(uname -s)/$(uname -m) | init=${INIT_SYSTEM:-unknown} | pkg=${PKG_MANAGER:-unknown}"
-  echo "服务状态: ${svc_state} | 配置检查: ${cfg_state}"
-  echo "定时任务: 实时同步=${cron_sync} | 日常维护=${cron_daily}"
-  echo "最近同步: ${sync_ok_at}"
-  echo "同步异常: ${sync_err}"
-  echo "节点概况: 节点=${node_cnt} | 中转=${relay_cnt} | 用户=${user_cnt}（停用 ${disabled_cnt}）"
-  echo "扩展功能: WARP=${warp_state} | Telegram=${tg_state}"
-  echo "======================================"
+  ui_kv_line "脚本版本" "v${SCRIPT_VERSION}"
+  ui_kv_line "sing-box" "${core_ver}"
+  ui_kv_line "系统环境" "$(uname -s)/$(uname -m) | init=${INIT_SYSTEM:-unknown} | pkg=${PKG_MANAGER:-unknown}"
+  ui_kv_line "服务状态" "${svc_state} | 配置检查: ${cfg_state}"
+  ui_kv_line "后台任务" "${cron_bg}"
+  ui_kv_line "最近同步" "${sync_ok_at}"
+  ui_kv_line "同步异常" "${sync_err}"
+  ui_kv_line "节点概况" "节点=${node_cnt} | 中转=${relay_cnt} | 用户=${user_cnt}（停用 ${disabled_cnt}）"
+  ui_kv_line "扩展功能" "WARP=${warp_state} | Telegram=${tg_state}"
   echo ""
   pause
 }
@@ -12461,8 +12534,7 @@ system_tools_menu() {
     clear
     print_rect_title "系统工具" 46
     singbox_status_summary
-    cron_job_status_line "实时同步" "$PERIODIC_SYNC_CRON_MARK"
-    cron_job_status_line "日常维护" "$DAILY_MAINTENANCE_CRON_MARK"
+    cron_job_status_line "后台任务" "$PERIODIC_SYNC_CRON_MARK"
     echo ""
     local toggle_label
     if singbox_service_active; then
@@ -12558,30 +12630,33 @@ main_menu() {
       fi
     fi
 
-    ui_section "核心功能"
-    echo -e "    ${C}1.${NC} ${UI_TXT}节点管理${NC}"
-    echo -e "    ${C}2.${NC} ${UI_TXT}中转管理${NC}"
-    echo -e "    ${C}3.${NC} ${UI_TXT}用户管理${NC}${user_badge}"
-    echo -e "    ${C}4.${NC} ${UI_TXT}导出配置${NC}"
+    local install_label="安装与卸载"
+    if singbox_command_exists; then
+      install_label="更新与卸载"
+    fi
 
-    ui_section "系统与扩展"
-    echo -e "    ${C}5.${NC} ${UI_TXT}安装与卸载${NC}${install_badge}"
-    echo -e "    ${C}6.${NC} ${UI_TXT}系统工具${NC}"
-    echo -e "    ${C}7.${NC} ${UI_TXT}WARP 分流${NC}"
-    echo -e "    ${C}8.${NC} ${UI_TXT}Telegram Bot${NC}"
     echo ""
-    echo -e "    ${D}0. 退出${NC}"
+    echo -e "  ${C}1.${NC} ${UI_TXT}${install_label}${NC}${install_badge}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}节点管理${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}中转管理${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}导出配置${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}用户管理${NC}${user_badge}"
+    echo -e "  ${C}6.${NC} ${UI_TXT}WARP 分流${NC}"
+    echo -e "  ${C}7.${NC} ${UI_TXT}Telegram Bot${NC}"
+    echo -e "  ${C}8.${NC} ${UI_TXT}系统工具${NC}"
+    echo ""
+    echo -e "  ${D}0. 退出${NC}"
     echo ""
     read -r -p "  请选择操作: " opt
     case "${opt:-}" in
-      1) protocol_manager || true ;;
-      2) manage_relay_nodes || true ;;
-      3) user_manager_menu || true ;;
+      1) install_and_uninstall_menu || true ;;
+      2) protocol_manager || true ;;
+      3) manage_relay_nodes || true ;;
       4) export_configs || true ;;
-      5) install_and_uninstall_menu || true ;;
-      6) system_tools_menu || true ;;
-      7) warp_manager_menu || true ;;
-      8) telegram_bot_manager_menu || true ;;
+      5) user_manager_menu || true ;;
+      6) warp_manager_menu || true ;;
+      7) telegram_bot_manager_menu || true ;;
+      8) system_tools_menu || true ;;
       0|q|Q) exit 0 ;;
       "") continue ;;
       *) warn "无效输入：$opt"; sleep 1 ;;

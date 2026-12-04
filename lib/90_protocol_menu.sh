@@ -997,9 +997,9 @@ singbox_status_summary() {
   fi
 
   if [ "$_version" = "未安装" ]; then
-    printf '  %b状态%b  %b  %b(未安装 sing-box)%b\n' "$D" "$NC" "$_status" "$Y" "$NC"
+    ui_kv_line "运行状态" "${_status}  ${Y}(未安装 sing-box)${NC}"
   else
-    printf '  %b状态%b  %b  %bv%s%b%b\n' "$D" "$NC" "$_status" "$C" "$_version" "$NC" "$_suffix"
+    ui_kv_line "运行状态" "${_status}  ${C}v${_version}${NC}${_suffix}"
   fi
 }
 
@@ -1155,7 +1155,7 @@ show_system_diagnostics() {
   local core_ver="未安装" svc_state="已停止" cfg_state="未找到"
   local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0
   local sync_ok_at="暂无记录" sync_err="无" warp_state="未开启" tg_state="未启用"
-  local cron_sync="未安装" cron_daily="未安装"
+  local cron_bg="未安装"
 
   if [ -x "$SINGBOX_BIN" ]; then
     core_ver="$("$SINGBOX_BIN" version 2>/dev/null | awk '/^sing-box version / {print $3; exit}')"
@@ -1211,20 +1211,17 @@ show_system_diagnostics() {
     read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
     [ "$tg_en" = "true" ] && tg_state="已启用（${tg_role:-未知}）"
   fi
-  _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" 2>/dev/null && cron_sync="已安装"
-  _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" 2>/dev/null && cron_daily="已安装"
+  _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" 2>/dev/null && cron_bg="已安装"
 
-  echo "===== Sing-box 诊断摘要（已脱敏）====="
-  echo "脚本版本: v${SCRIPT_VERSION}"
-  echo "sing-box: ${core_ver}"
-  echo "系统环境: $(uname -s)/$(uname -m) | init=${INIT_SYSTEM:-unknown} | pkg=${PKG_MANAGER:-unknown}"
-  echo "服务状态: ${svc_state} | 配置检查: ${cfg_state}"
-  echo "定时任务: 实时同步=${cron_sync} | 日常维护=${cron_daily}"
-  echo "最近同步: ${sync_ok_at}"
-  echo "同步异常: ${sync_err}"
-  echo "节点概况: 节点=${node_cnt} | 中转=${relay_cnt} | 用户=${user_cnt}（停用 ${disabled_cnt}）"
-  echo "扩展功能: WARP=${warp_state} | Telegram=${tg_state}"
-  echo "======================================"
+  ui_kv_line "脚本版本" "v${SCRIPT_VERSION}"
+  ui_kv_line "sing-box" "${core_ver}"
+  ui_kv_line "系统环境" "$(uname -s)/$(uname -m) | init=${INIT_SYSTEM:-unknown} | pkg=${PKG_MANAGER:-unknown}"
+  ui_kv_line "服务状态" "${svc_state} | 配置检查: ${cfg_state}"
+  ui_kv_line "后台任务" "${cron_bg}"
+  ui_kv_line "最近同步" "${sync_ok_at}"
+  ui_kv_line "同步异常" "${sync_err}"
+  ui_kv_line "节点概况" "节点=${node_cnt} | 中转=${relay_cnt} | 用户=${user_cnt}（停用 ${disabled_cnt}）"
+  ui_kv_line "扩展功能" "WARP=${warp_state} | Telegram=${tg_state}"
   echo ""
   pause
 }
@@ -1234,8 +1231,7 @@ system_tools_menu() {
     clear
     print_rect_title "系统工具" 46
     singbox_status_summary
-    cron_job_status_line "实时同步" "$PERIODIC_SYNC_CRON_MARK"
-    cron_job_status_line "日常维护" "$DAILY_MAINTENANCE_CRON_MARK"
+    cron_job_status_line "后台任务" "$PERIODIC_SYNC_CRON_MARK"
     echo ""
     local toggle_label
     if singbox_service_active; then

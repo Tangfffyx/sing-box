@@ -55,30 +55,33 @@ main_menu() {
       fi
     fi
 
-    ui_section "核心功能"
-    echo -e "    ${C}1.${NC} ${UI_TXT}节点管理${NC}"
-    echo -e "    ${C}2.${NC} ${UI_TXT}中转管理${NC}"
-    echo -e "    ${C}3.${NC} ${UI_TXT}用户管理${NC}${user_badge}"
-    echo -e "    ${C}4.${NC} ${UI_TXT}导出配置${NC}"
+    local install_label="安装与卸载"
+    if singbox_command_exists; then
+      install_label="更新与卸载"
+    fi
 
-    ui_section "系统与扩展"
-    echo -e "    ${C}5.${NC} ${UI_TXT}安装与卸载${NC}${install_badge}"
-    echo -e "    ${C}6.${NC} ${UI_TXT}系统工具${NC}"
-    echo -e "    ${C}7.${NC} ${UI_TXT}WARP 分流${NC}"
-    echo -e "    ${C}8.${NC} ${UI_TXT}Telegram Bot${NC}"
     echo ""
-    echo -e "    ${D}0. 退出${NC}"
+    echo -e "  ${C}1.${NC} ${UI_TXT}${install_label}${NC}${install_badge}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}节点管理${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}中转管理${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}导出配置${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}用户管理${NC}${user_badge}"
+    echo -e "  ${C}6.${NC} ${UI_TXT}WARP 分流${NC}"
+    echo -e "  ${C}7.${NC} ${UI_TXT}Telegram Bot${NC}"
+    echo -e "  ${C}8.${NC} ${UI_TXT}系统工具${NC}"
+    echo ""
+    echo -e "  ${D}0. 退出${NC}"
     echo ""
     read -r -p "  请选择操作: " opt
     case "${opt:-}" in
-      1) protocol_manager || true ;;
-      2) manage_relay_nodes || true ;;
-      3) user_manager_menu || true ;;
+      1) install_and_uninstall_menu || true ;;
+      2) protocol_manager || true ;;
+      3) manage_relay_nodes || true ;;
       4) export_configs || true ;;
-      5) install_and_uninstall_menu || true ;;
-      6) system_tools_menu || true ;;
-      7) warp_manager_menu || true ;;
-      8) telegram_bot_manager_menu || true ;;
+      5) user_manager_menu || true ;;
+      6) warp_manager_menu || true ;;
+      7) telegram_bot_manager_menu || true ;;
+      8) system_tools_menu || true ;;
       0|q|Q) exit 0 ;;
       "") continue ;;
       *) warn "无效输入：$opt"; sleep 1 ;;
