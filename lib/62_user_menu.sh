@@ -396,8 +396,11 @@ user_add_menu() {
     ui_echo "  已跳过分配节点，默认不分配节点。"
   fi
 
-  db_json="$(echo "$db_json" | jq --arg u "$username" --argjson quota "$quota" --argjson reset "$reset_day" --arg expire "$expire_at" --argjson allow "$allow_all_json" --argjson nodes "$nodes_json" '
+  local account_uid
+  account_uid="$(random_url_safe_password 10)"
+  db_json="$(echo "$db_json" | jq --arg u "$username" --arg uid "$account_uid" --argjson quota "$quota" --argjson reset "$reset_day" --arg expire "$expire_at" --argjson allow "$allow_all_json" --argjson nodes "$nodes_json" '
     .users[$u] = {
+      uid: $uid,
       enabled: true,
       disabled_reason: null,
       quota_gb: $quota,

@@ -690,6 +690,15 @@ install_or_update_singbox() {
     sync_user_usage_counters || { pause; return 1; }
   fi
 
+  # 若上次升级在替换瞬间断电导致正式路径缺失，先从回滚文件恢复唯一旧程序，绝不误删
+  if [ ! -x "$SINGBOX_BIN" ]; then
+    local _rb_bin
+    _rb_bin="$(ls -1t "${SINGBOX_BIN}.rollback."* 2>/dev/null | head -n1 || true)"
+    if [ -n "$_rb_bin" ] && [ -x "$_rb_bin" ]; then
+      mv -f "$_rb_bin" "$SINGBOX_BIN" 2>/dev/null || true
+    fi
+  fi
+
   # 清理上次意外中断可能残留的临时安装包、回滚文件与旧备份，释放小硬盘空间
   rm -rf /var/tmp/sb-install.* /tmp/sb-install.* "${SINGBOX_BIN}.new."* "${SINGBOX_BIN}.rollback."* "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
 

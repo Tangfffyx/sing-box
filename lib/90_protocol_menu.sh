@@ -402,8 +402,18 @@ protocol_install_menu() {
           esac
           obfs_pass=""
           if [ -n "$obfs_type" ]; then
-            prompt_password_or_return "混淆密码（回车随机生成）: " obfs_pass || { pause; return 0; }
-            [ -n "$obfs_pass" ] || obfs_pass="$(random_url_safe_password 16)"
+            while true; do
+              prompt_password_or_return "混淆密码（至少 4 位，回车随机生成）: " obfs_pass || { pause; return 0; }
+              if [ -z "$obfs_pass" ]; then
+                obfs_pass="$(random_url_safe_password 16)"
+                break
+              fi
+              if [ "${#obfs_pass}" -lt 4 ]; then
+                warn "混淆密码至少需要 4 个字符（兼容 Quantumult X 要求），请重新输入或回车随机生成。"
+                continue
+              fi
+              break
+            done
             param_echo "混淆类型" "$obfs_type"
             param_echo "混淆密码" "$obfs_pass"
           fi

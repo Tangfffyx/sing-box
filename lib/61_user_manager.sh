@@ -113,6 +113,8 @@ merge_user_edit() {
             else reduce $fields[] as $f (. ;
               if $f == "manual_added_bytes" and $mode == "add" then
                 .users[$u][$f] = ((.users[$u][$f] // 0) + ($new[$f] // 0) - ($old[$f] // 0))
+                | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + (.users[$u].manual_added_bytes // 0)) as $tot
+                | if $tot < 0 then .users[$u].manual_added_bytes = (.users[$u].manual_added_bytes - $tot) else . end
               elif $f == "manual_added_bytes" and $mode == "reset" then .
               elif .users[$u][$f] != $old[$f] then error("字段已被其他操作修改: " + $u + "." + $f)
               else .users[$u][$f]=$new[$f] end)
@@ -186,9 +188,8 @@ _user_manager_commit_edit_body() {
   if [ -n "$target" ]; then
     merged="$(user_db_reconcile_user_status "$merged" "$target")" || return 1
   fi
-  # 纯资料变更快速通道：不影响运行中节点权限/启停状态时，直接保存用户库，毫秒级完成
-  if [ -s "$CONFIG_FILE" ] && singbox_service_active 2>/dev/null \
-     && user_db_runtime_projection_unchanged "$current_db" "$merged"; then
+  # 纯资料变更快速通道：不影响运行中节点权限/启停状态时，直接保存用户库，毫秒级完成（停服维护期间也不会意外拉起服务）
+  if user_db_runtime_projection_unchanged "$current_db" "$merged"; then
     user_db_save "$merged" || {
       err "用户数据库保存失败。"
       return 1
@@ -301,11 +302,11 @@ user_manager_runtime_sync() {
 # ---------- 自动控制（到期/超额/重置） ----------
 
 user_today_date() {
-  TZ="${BUSINESS_TZ:-Asia/Shanghai}" date +%F
+  TZ="${BUSINESS_TZ:-CST-8}" date +%F
 }
 
 user_current_period() {
-  TZ="${BUSINESS_TZ:-Asia/Shanghai}" date +%Y-%m
+  TZ="${BUSINESS_TZ:-CST-8}" date +%Y-%m
 }
 
 user_manager_reconcile_user_state() {

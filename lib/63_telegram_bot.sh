@@ -377,6 +377,7 @@ tg_collect_report_json() {
           | to_entries[]
           | {
               username: .key,
+              uid: (.value.uid // ""),
               enabled: (.value.enabled // false),
               disabled_reason: (.value.disabled_reason // null),
               quota_gb: (.value.quota_gb // 0),
@@ -746,6 +747,10 @@ tg_agent_sync_now() {
 }
 
 tg_ensure_unified_sync_cron() {
+  # 已写入统一后台任务且无旧 TG 任务残留时直接跳过，避免打开菜单反复重写 crontab
+  if _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" && ! _cron_job_installed "$TG_AGENT_CRON_MARK"; then
+    return 0
+  fi
   install_periodic_sync_cron >/dev/null 2>&1 || return 1
   remove_tg_agent_cron >/dev/null 2>&1 || true
   return 0
@@ -1109,11 +1114,14 @@ tg_generate_bind_link_menu() {
     center_url="$(echo "$cfg" | jq -r '.center_url // empty')"
   fi
   secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
+  local _u_uid
+  _u_uid="$(echo "$db_json" | jq -r --arg u "$username" '.users[$u].uid // ""')"
   payload="$(echo "$cfg" | jq -n \
     --arg vps_id "$(echo "$cfg" | jq -r '.vps_id // empty')" \
     --arg vps_name "$(echo "$cfg" | jq -r '.vps_name // empty')" \
     --arg username "$username" \
-    '{vps_id:$vps_id,vps_name:$vps_name,username:$username}')"
+    --arg account_uid "$_u_uid" \
+    '{vps_id:$vps_id,vps_name:$vps_name,username:$username,account_uid:$account_uid}')"
   resp="$(tg_center_api_post "$center_url" "$secret" "/api/bind-token" "$payload" 2>/dev/null || true)"
   link="$(echo "$resp" | jq -r '.link // empty' 2>/dev/null || true)"
   echo ""
