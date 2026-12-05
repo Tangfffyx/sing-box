@@ -1369,7 +1369,12 @@ ensure_manager_file_permissions() {
 }
 
 check_config_or_print() {
-  if ! has_cmd sing-box; then
+  local sb_bin=""
+  if [ -n "${SINGBOX_BIN:-}" ] && [ -x "$SINGBOX_BIN" ]; then
+    sb_bin="$SINGBOX_BIN"
+  elif has_cmd sing-box; then
+    sb_bin="sing-box"
+  else
     err "未找到 sing-box 命令。请先安装。"
     return 1
   fi
@@ -1377,11 +1382,11 @@ check_config_or_print() {
     err "未找到配置文件：$CONFIG_FILE"
     return 1
   fi
-  if sing-box check -c "$CONFIG_FILE" >/dev/null 2>&1; then
+  if "$sb_bin" check -c "$CONFIG_FILE" >/dev/null 2>&1; then
     return 0
   fi
-  err "配置校验失败：sing-box check -c $CONFIG_FILE"
-  sing-box check -c "$CONFIG_FILE" 2>&1 | sed 's/^/  /'
+  err "配置校验失败：${sb_bin} check -c $CONFIG_FILE"
+  "$sb_bin" check -c "$CONFIG_FILE" 2>&1 | sed 's/^/  /'
   return 1
 }
 
@@ -11491,7 +11496,16 @@ install_candidate_singbox() {
   fi
 
   chmod 755 "$candidate" 2>/dev/null || true
-  if { mv -f "$candidate" "$SINGBOX_BIN" 2>/dev/null || install -m 755 "$candidate" "$SINGBOX_BIN"; } &&
+  local _place_ok=0
+  case "$candidate" in
+    */sb-install.*/*)
+      { mv -f "$candidate" "$SINGBOX_BIN" 2>/dev/null || install -m 755 "$candidate" "$SINGBOX_BIN"; } && _place_ok=1
+      ;;
+    *)
+      install -m 755 "$candidate" "$SINGBOX_BIN" && _place_ok=1
+      ;;
+  esac
+  if [ "$_place_ok" -eq 1 ] &&
       mv -f "$next_config" "$CONFIG_FILE" &&
       prepare_script_runtime && _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
       mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then

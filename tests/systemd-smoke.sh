@@ -78,6 +78,6 @@ systemctl is-active --quiet sing-box
 query_v2ray_api_uptime >/dev/null
 echo 'PASS real systemd: failing candidate restores core/config and preserves version'
 with_manager_lock install_candidate_singbox /usr/local/bin/sing-box v1.14.2 >/dev/null
-[ -s "$SINGBOX_BIN.bak" ] && [ -s "$CONFIG_FILE.bak.upgrade" ]
+[ ! -e "$SINGBOX_BIN.bak" ] && [ -s "$CONFIG_FILE.bak.upgrade" ]
 query_v2ray_api_uptime >/dev/null
-echo 'PASS real systemd: successful candidate commits and retains rollback files'
+echo 'PASS real systemd: successful candidate commits without retaining bulky .bak binary'

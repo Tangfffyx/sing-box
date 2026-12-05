@@ -148,7 +148,12 @@ ensure_manager_file_permissions() {
 }
 
 check_config_or_print() {
-  if ! has_cmd sing-box; then
+  local sb_bin=""
+  if [ -n "${SINGBOX_BIN:-}" ] && [ -x "$SINGBOX_BIN" ]; then
+    sb_bin="$SINGBOX_BIN"
+  elif has_cmd sing-box; then
+    sb_bin="sing-box"
+  else
     err "未找到 sing-box 命令。请先安装。"
     return 1
   fi
@@ -156,11 +161,11 @@ check_config_or_print() {
     err "未找到配置文件：$CONFIG_FILE"
     return 1
   fi
-  if sing-box check -c "$CONFIG_FILE" >/dev/null 2>&1; then
+  if "$sb_bin" check -c "$CONFIG_FILE" >/dev/null 2>&1; then
     return 0
   fi
-  err "配置校验失败：sing-box check -c $CONFIG_FILE"
-  sing-box check -c "$CONFIG_FILE" 2>&1 | sed 's/^/  /'
+  err "配置校验失败：${sb_bin} check -c $CONFIG_FILE"
+  "$sb_bin" check -c "$CONFIG_FILE" 2>&1 | sed 's/^/  /'
   return 1
 }
 

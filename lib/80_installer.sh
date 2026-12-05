@@ -856,7 +856,16 @@ install_candidate_singbox() {
   fi
 
   chmod 755 "$candidate" 2>/dev/null || true
-  if { mv -f "$candidate" "$SINGBOX_BIN" 2>/dev/null || install -m 755 "$candidate" "$SINGBOX_BIN"; } &&
+  local _place_ok=0
+  case "$candidate" in
+    */sb-install.*/*)
+      { mv -f "$candidate" "$SINGBOX_BIN" 2>/dev/null || install -m 755 "$candidate" "$SINGBOX_BIN"; } && _place_ok=1
+      ;;
+    *)
+      install -m 755 "$candidate" "$SINGBOX_BIN" && _place_ok=1
+      ;;
+  esac
+  if [ "$_place_ok" -eq 1 ] &&
       mv -f "$next_config" "$CONFIG_FILE" &&
       prepare_script_runtime && _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
       mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then
