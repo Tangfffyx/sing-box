@@ -881,8 +881,14 @@ tg_setup_center() {
   local cfg token admin_id port public_url secret vps_id vps_name username join_uri
   local cur_token cur_admin cur_port cur_vps_name cur_username
   clear
-  print_rect_title "设为主控机" 54
-  echo -e "  ${D}说明：主控机负责运行机器人并汇总所有 VPS 的流量，只需填写一次 Bot Token。${NC}"
+  print_rect_title "把本机设为主控机" 56
+  echo -e "  ${B}配置前请准备以下 2 项信息（仅主控机需要填一次）：${NC}"
+  echo -e "    ${D}1. Bot Token ：在 Telegram 搜索 @BotFather，发送 /newbot 创建机器人即可获得${NC}"
+  echo -e "    ${D}2. 管理员 ID ：在 Telegram 搜索 @userinfobot，发送任意消息即可看到纯数字 ID${NC}"
+  echo ""
+  echo -e "  ${B}注意事项：${NC}"
+  echo -e "    ${D}• 请先打开你创建的机器人并点击「开始 / Start」，否则机器人无法主动给你发消息${NC}"
+  echo -e "    ${D}• 若有其他 VPS 要接入，请确保本机防火墙放行下方设置的监听端口（默认 25888）${NC}"
   echo ""
   cfg="$(tg_config_load)"
   cur_token="$(echo "$cfg" | jq -r '.bot_token // empty')"
@@ -985,8 +991,11 @@ tg_setup_agent() {
   local cfg raw center_url secret vps_id vps_name
   local cur_url cur_secret cur_vps_name
   clear
-  print_rect_title "接入主控机" 54
-  echo -e "  ${D}说明：粘贴主控机生成的接入串即可一键接入，也支持回车后手动填写地址与密钥。${NC}"
+  print_rect_title "把本机接入主控机" 56
+  echo -e "  ${B}接入步骤（3 秒完成）：${NC}"
+  echo -e "    ${D}1. 先在「主控机」的 Telegram Bot 页面复制以 sb-tg:// 开头的「接入串」${NC}"
+  echo -e "    ${D}2. 在下方直接粘贴该接入串，并给当前这台 VPS 起一个好认的名字（如 日本东京）${NC}"
+  echo -e "    ${D}3. 确保主控机已放行监听端口（默认 25888），接入后即可在主控机器人里统一管理${NC}"
   echo ""
   cfg="$(tg_config_load)"
   cur_url="$(echo "$cfg" | jq -r '.center_url // empty')"
@@ -1073,8 +1082,11 @@ tg_generate_bind_link_menu() {
   mapfile -t usernames < <(echo "$db_json" | jq -r '.users | keys[] | select(. != "admin")')
   [ ${#usernames[@]} -gt 0 ] || { warn "当前没有可绑定的普通用户。"; pause; return 0; }
   clear
-  print_rect_title "绑定用户查流量" 54
-  echo -e "  ${D}说明：为用户生成一次性链接（10 分钟有效），对方直接粘贴发送到 Telegram Bot 即可自助查流量和接收到期提醒。${NC}"
+  print_rect_title "生成用户查流量链接" 56
+  echo -e "  ${B}使用说明：${NC}"
+  echo -e "    ${D}1. 在下方选择要绑定的拼车用户，脚本会生成一条 10 分钟内有效的一次性链接${NC}"
+  echo -e "    ${D}2. 把链接发给对方，对方直接粘贴发送给机器人（或在 Telegram 中点开）即可完成绑定${NC}"
+  echo -e "    ${D}3. 绑定后对方只能查看自己的流量、套餐与到期日，并接收 90% 流量与临期提醒，看不到其他用户${NC}"
   echo ""
   local i=1
   for username in "${usernames[@]}"; do
@@ -1153,7 +1165,7 @@ tg_prune_offline_reports() {
 
 tg_disable_menu() {
   clear
-  print_rect_title "卸载 TG Bot" 48
+  print_rect_title "停用或卸载 TG Bot" 48
   echo -e "  ${C}1.${NC} ${UI_TXT}仅停用（保留配置与用户绑定）${NC}"
   echo -e "  ${R}2.${NC} ${UI_TXT}彻底卸载（清空全部 TG 配置）${NC}"
   echo -e "  ${D}0. 返回${NC}"
@@ -1186,9 +1198,7 @@ tg_disable_menu() {
 telegram_bot_manager_menu() {
   while true; do
     clear
-    print_rect_title "Telegram Bot" 54
-    echo -e "  ${D}说明：选一台 VPS 设为主控机，其余机器粘贴接入串即可集中管理。${NC}"
-    echo ""
+    print_rect_title "Telegram Bot" 56
     local cfg enabled role role_label vps_name center_url access_secret join_uri
     cfg="$(tg_config_load)"
     enabled="$(tg_config_enabled_value "$cfg")"
@@ -1199,6 +1209,26 @@ telegram_bot_manager_menu() {
     if [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
       tg_ensure_unified_sync_cron || true
     fi
+
+    if [ "$role" = "center" ]; then
+      echo -e "  ${D}本机是主控机（同时管理本机用户）。复制下方「接入串」到其他 VPS 即可接入。${NC}"
+      echo ""
+    elif [ "$role" = "agent" ]; then
+      echo -e "  ${D}本机是被控机，数据与远程管理已接入主控机。${NC}"
+      echo ""
+    else
+      echo -e "  ${UI_TXT}通过 Telegram 机器人集中管理多台 VPS 的用户流量（类似 VPS 探针）：${NC}"
+      echo -e "    ${D}• 管理员：随时查所有机器流量、远程停用/续期/改套餐，接收失联与到期提醒${NC}"
+      echo -e "    ${D}• 拼车用户：绑定后可自助查自己的流量，自动收到超额和到期提醒${NC}"
+      echo ""
+      echo -e "  ${B}快速上手（共 4 步）：${NC}"
+      echo -e "    ${D}第 1 步：挑 1 台稳定的 VPS，选「1. 把本机设为主控机」（只需填一次机器人信息）${NC}"
+      echo -e "    ${D}第 2 步：在主控机复制「接入串」，去其他 VPS 选「2. 把本机接入主控机」粘贴即可${NC}"
+      echo -e "    ${D}第 3 步：在任意一台机器选「生成用户查流量链接」，把链接发给拼车用户${NC}"
+      echo -e "    ${D}第 4 步：拼车用户把链接直接粘贴发送给 TG Bot，即可自助查询流量与接收提醒${NC}"
+      echo ""
+    fi
+
     case "$role" in
       center)
         if [ "$enabled" = "true" ]; then
@@ -1224,7 +1254,7 @@ telegram_bot_manager_menu() {
       join_uri="$(tg_build_join_uri "$center_url" "$access_secret" 2>/dev/null || true)"
     fi
 
-    local _tg_sum _tg_line _tg_w _tg_max=54
+    local _tg_sum _tg_line _tg_w _tg_max=56
     _tg_sum="$(ui_kv_line "当前角色" "$role_label")"
     [ -n "$vps_name" ] && _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "本机名称" "${W}${vps_name}${NC}")"
     if [ "$role" = "agent" ] && [ -n "$center_url" ]; then
@@ -1247,26 +1277,22 @@ telegram_bot_manager_menu() {
     if [ "$role" = "center" ] || [ "$role" = "agent" ]; then
       local opt1_label
       if [ "$role" = "center" ]; then
-        [ "$enabled" = "true" ] && opt1_label="修改 / 刷新主控机" || opt1_label="启动 / 修改主控机"
+        [ "$enabled" = "true" ] && opt1_label="修改主控机设置" || opt1_label="启动主控机"
       else
-        [ "$enabled" = "true" ] && opt1_label="修改被控机配置" || opt1_label="启动 / 修改被控机"
+        [ "$enabled" = "true" ] && opt1_label="修改被控机设置" || opt1_label="启动被控机"
       fi
       echo -e "  ${C}1.${NC} ${UI_TXT}${opt1_label}${NC}"
-      echo -e "  ${C}2.${NC} ${UI_TXT}绑定用户查流量${NC}"
-      echo -e "  ${C}3.${NC} ${UI_TXT}发送测试消息${NC}"
-      echo -e "  ${R}4.${NC} ${UI_TXT}卸载 TG Bot${NC}"
+      echo -e "  ${C}2.${NC} ${UI_TXT}生成用户查流量链接${NC}"
+      echo -e "  ${C}3.${NC} ${UI_TXT}给管理员发测试消息${NC}"
+      echo -e "  ${R}4.${NC} ${UI_TXT}停用或卸载 TG Bot${NC}"
       echo -e "  ${D}0. 返回${NC}"
       echo ""
       read -r -p "  请选择操作（回车返回）: " act
       case "${act:-}" in
         1)
           if [ "$enabled" != "true" ]; then
-            local _role_cn="被控机"
-            [ "$role" = "center" ] && _role_cn="主控机"
-            if ask_confirm_default_yes "  检测到已保留${_role_cn}配置，是否直接重新启动？[Y/n]: "; then
-              tg_start_existing_config && pause
-              continue
-            fi
+            tg_start_existing_config && pause
+            continue
           fi
           if [ "$role" = "center" ]; then tg_setup_center; else tg_setup_agent; fi
           ;;
@@ -1277,8 +1303,8 @@ telegram_bot_manager_menu() {
         *) warn "无效输入：$act"; sleep 1 ;;
       esac
     else
-      echo -e "  ${C}1.${NC} ${UI_TXT}设为主控机${NC}"
-      echo -e "  ${C}2.${NC} ${UI_TXT}接入主控机${NC}"
+      echo -e "  ${C}1.${NC} ${UI_TXT}把本机设为主控机${NC}"
+      echo -e "  ${C}2.${NC} ${UI_TXT}把本机接入主控机${NC}"
       echo -e "  ${D}0. 返回${NC}"
       echo ""
       read -r -p "  请选择操作（回车返回）: " act
