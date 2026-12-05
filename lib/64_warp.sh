@@ -541,7 +541,8 @@ warp_apply_meta_json_state() {
   fi
   projected="$(warp_config_project_json "$json" "$rules_json" "$ready" "$port" "$acc_json")" || return 1
   rebuilt="$(route_rebuild "$projected" "$meta_json")" || return 1
-  _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$rebuilt" "$meta_json"
+  _warp_apply_quiet() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+  run_with_spinner "正在应用 WARP 分流配置..." _warp_apply_quiet "$rebuilt" "$meta_json"
 }
 
 warp_toggle_all_mode() {

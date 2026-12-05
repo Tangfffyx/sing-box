@@ -586,12 +586,13 @@ export_configs() {
 
     if [ "$filter_user" != "admin" ]; then
       local user_file printed=0 user_name
-      while IFS= read -r -d '' user_file; do
+      while IFS= read -r user_file; do
+        [ -n "$user_file" ] || continue
         printed=1
         user_name="$(basename "$user_file" .tmp)"
         echo -e "\n  ${B}用户：${user_name}${NC}"
         cat "$user_file"
-      done < <(find "$user_dir" -maxdepth 1 -type f -name '*.tmp' -print0 | sort -z)
+      done < <(find "$user_dir" -maxdepth 1 -type f -name '*.tmp' 2>/dev/null | LC_ALL=C sort)
 
       if [ "$printed" -eq 0 ] && [ -n "$filter_user" ]; then
         echo -e "\n  ${Y}用户 ${filter_user} 暂无可用节点（请确认已分配节点且已启用）。${NC}"

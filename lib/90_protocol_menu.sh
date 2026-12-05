@@ -654,16 +654,18 @@ protocol_install_menu() {
     for node_key in "${added_node_keys[@]}"; do
       db_json="$(user_db_on_node_added "$db_json" "$node_key")"
     done
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$updated_json" "$candidate_meta"; then
+    _proto_apply_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2" "$3"; }
+    if run_with_spinner "正在应用节点配置..." _proto_apply_with_db "$db_json" "$updated_json" "$candidate_meta"; then
       _install_ok=1
     else
-      warn "协议安装/更新失败，已返回上一级。"
+      warn "节点安装/更新失败，已返回。"
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$updated_json" "$candidate_meta"; then
+    _proto_apply_plain() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+    if run_with_spinner "正在应用节点配置..." _proto_apply_plain "$updated_json" "$candidate_meta"; then
       _install_ok=1
     else
-      warn "协议安装/更新失败，已返回上一级。"
+      warn "节点安装/更新失败，已返回。"
     fi
   fi
   if [ "$_install_ok" -eq 1 ]; then
@@ -801,16 +803,18 @@ protocol_remove_menu() {
     local db_json
     sync_user_usage_counters || true
     db_json="$(user_db_load)"
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$updated_json"; then
+    _proto_rm_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2"; }
+    if run_with_spinner "正在卸载节点并应用配置..." _proto_rm_with_db "$db_json" "$updated_json"; then
       _apply_ok=1
     else
-      warn "协议卸载失败，已返回上一级。"
+      warn "节点卸载失败，已返回。"
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_apply "$updated_json"; then
+    _proto_rm_plain() { _CONFIG_APPLY_QUIET_OK=1 config_apply "$1"; }
+    if run_with_spinner "正在卸载节点并应用配置..." _proto_rm_plain "$updated_json"; then
       _apply_ok=1
     else
-      warn "协议卸载失败，已返回上一级。"
+      warn "节点卸载失败，已返回。"
     fi
   fi
   if [ "$_apply_ok" -eq 1 ] && [ ${#_cert_files_to_clean[@]} -gt 0 ]; then

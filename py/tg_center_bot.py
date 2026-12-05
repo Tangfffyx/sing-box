@@ -1589,7 +1589,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not admin_ids:
                 errors.append("管理员 TG ID 未配置")
             for chat_id in admin_ids:
-                resp = send_message(chat_id, f"通知测试成功：{payload.get('vps_name') or payload.get('vps_id') or '主控节点'}")
+                resp = send_message(chat_id, f"通知测试成功：{payload.get('vps_name') or payload.get('vps_id') or '主控机'}")
                 if not resp.get("ok"):
                     errors.append(resp.get("description") or "sendMessage failed")
             write_json(self, 200, {"ok": len(errors) == 0, "errors": errors})

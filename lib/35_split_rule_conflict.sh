@@ -179,7 +179,7 @@ split_rule_overview_lines() {
       relay:*) arrow="落地机 ${dest#relay:}" ;;
       *)       arrow="$dest" ;;
     esac
-    padded="$(pad_display_text "$display" 22)"
+    padded="$(pad_display_text "$display" 24)"
     printf '  %s → %s\n' "$padded" "$arrow"
   done <<< "$sorted"
 }

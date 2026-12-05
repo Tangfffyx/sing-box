@@ -73,8 +73,8 @@ show_managed_relay_lines() {
 }
 
 relay_full_summary_lines() {
-  local json="$1" summary
-  summary="$(
+  local json="$1" pairs node land padded
+  pairs="$(
     relay_list_table "$json" | awk -F '\x01' '
       function node_part(s) { sub(/@.*/, "", s); return s }
       function land_part(s) { sub(/^.*-to-/, "", s); return s }
@@ -84,24 +84,21 @@ relay_full_summary_lines() {
         land = land_part(node)
         if (!(node in seen)) {
           seen[node] = 1
-          nodes[++node_count] = node
-          node_land[node] = land
-        }
-      }
-      END {
-        if (node_count == 0) {
-          print "中转节点（全部流量转发）：未启用"
-        } else {
-          print "中转节点（全部流量转发）："
-          for (i = 1; i <= node_count; i++) {
-            node = nodes[i]
-            printf "  - %-22s → 落地机：%s\n", node, node_land[node]
-          }
+          printf "%s\x01%s\n", node, land
         }
       }
     '
   )"
-  printf '%s\n' "$summary"
+  if [ -z "$pairs" ]; then
+    echo "中转节点（全部流量转发）：未启用"
+    return 0
+  fi
+  echo "中转节点（全部流量转发）："
+  while IFS=$'\x01' read -r node land; do
+    [ -n "$node" ] || continue
+    padded="$(pad_display_text "$node" 24)"
+    printf '  %s → 落地机：%s\n' "$padded" "$land"
+  done <<< "$pairs"
 }
 
 # ---------- SOCKS 落地 ----------
@@ -289,12 +286,13 @@ relay_choose_landing_by_id_or_return() {
   existing="$(relay_known_landing_json "$json" "$selected_land")"
 
   if echo "$existing" | jq -e 'type == "object" and (.server // "") != ""' >/dev/null 2>&1; then
-    echo
-    echo "当前落地机：$(relay_landing_display "$existing")"
-    echo
-    echo -e "  ${C}1.${NC} 使用已有落地机"
-    echo -e "  ${C}2.${NC} 更新落地机信息"
-    echo -e "  ${R}0.${NC} 返回上一级"
+    echo ""
+    echo -e "  ${D}当前落地机：${NC}${UI_TXT}$(relay_landing_display "$existing")${NC}"
+    echo ""
+    echo -e "  ${C}1.${NC} ${UI_TXT}使用已有落地机${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}更新落地机信息${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
     read -r -p "  请选择操作: " choice
     case "${choice:-}" in
       1) printf -v "$outvar" '%s' "$existing"; return 0 ;;
@@ -304,7 +302,7 @@ relay_choose_landing_by_id_or_return() {
         printf -v "$outvar" '%s' "$candidate"
         return 0
         ;;
-      *) warn "已取消，返回上一级。"; return 1 ;;
+      *) warn "已取消，返回。"; return 1 ;;
     esac
   fi
 
@@ -323,7 +321,7 @@ relay_add() {
 
   mapfile -t lines < <(protocol_entry_inventory "$json" | sort_tsv_by_protocol 1 | head -100)
   if [ ${#lines[@]} -eq 0 ]; then
-    err "当前没有任何入站协议，请先在协议管理里安装协议。"
+    err "当前没有任何入站节点，请先在「节点管理」里安装节点。"
     pause
     return 1
   fi
@@ -412,18 +410,20 @@ relay_add() {
     sync_user_usage_counters || true
     db_json="$(user_db_load)"
     db_json="$(user_db_on_node_added "$db_json" "$relay_user")"
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$updated_json" "$meta_json"; then
+    _relay_apply_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2" "$3"; }
+    if run_with_spinner "正在应用中转配置..." _relay_apply_with_db "$db_json" "$updated_json" "$meta_json"; then
       _relay_ok=1
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$updated_json" "$meta_json"; then
+    _relay_apply_plain() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+    if run_with_spinner "正在应用中转配置..." _relay_apply_plain "$updated_json" "$meta_json"; then
       _relay_ok=1
     fi
   fi
   if [ "$_relay_ok" -eq 1 ]; then
     ok "全部流量中转已添加：${relay_user}（落地 SOCKS: ${ip}:${relay_port}）"
   else
-    warn "全部流量中转添加失败，已返回上一级。"
+    warn "全部流量中转添加失败，已返回。"
   fi
   pause
   return 0
@@ -942,11 +942,13 @@ relay_delete() {
     sync_user_usage_counters || true
     db_json="$(user_db_load)"
     db_json="$(user_db_cleanup_missing_nodes "$db_json" "$final_json")"
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$final_json" "$meta_json"; then
+    _relay_del_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2" "$3"; }
+    if run_with_spinner "正在删除中转规则并应用配置..." _relay_del_with_db "$db_json" "$final_json" "$meta_json"; then
       _delete_ok=1
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$final_json" "$meta_json"; then
+    _relay_del_plain() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+    if run_with_spinner "正在删除中转规则并应用配置..." _relay_del_plain "$final_json" "$meta_json"; then
       _delete_ok=1
     fi
   fi
@@ -960,7 +962,7 @@ relay_delete() {
       ok "部分流量中转已删除。"
     fi
   else
-    warn "中转规则删除失败，已返回上一级。"
+    warn "中转规则删除失败，已返回。"
   fi
   pause
   return 0

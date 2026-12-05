@@ -9,13 +9,32 @@
 
 _install_core_deps_quiet() {
   local _PKG_INSTALL_QUIET=1
-  local -a pkgs=(curl jq openssl tar)
+  local -a pkgs=(curl jq openssl tar) missing=()
   case "$PKG_MANAGER" in
     apt) pkgs+=(ca-certificates gnupg gzip util-linux) ;;
     apk) pkgs+=(ca-certificates gcompat flock) ;;
   esac
   local pkg
   for pkg in "${pkgs[@]}"; do
+    pkg_installed "$pkg" || missing+=("$pkg")
+  done
+  [ ${#missing[@]} -eq 0 ] && return 0
+
+  pkg_update_once
+  case "$PKG_MANAGER" in
+    apt)
+      if apt-get install -y "${missing[@]}" >/dev/null 2>&1; then
+        return 0
+      fi
+      ;;
+    apk)
+      if apk add -q "${missing[@]}" >/dev/null 2>&1; then
+        return 0
+      fi
+      ;;
+  esac
+  # 批量安装失败时回退逐个安装，精准定位缺失包
+  for pkg in "${missing[@]}"; do
     if ! install_pkg "$pkg"; then
       err "必备依赖安装失败：${pkg}（请检查网络或软件源后重试）"
       return 1
@@ -454,12 +473,12 @@ remove_daily_maintenance_cron() { _remove_cron_job "$DAILY_MAINTENANCE_CRON_MARK
 # 6.0.9 起合并定时任务的执行入口。
 # periodic-sync：每 3 分钟，跑 user_watch + tg_agent_sync（TG 内部自检 enabled）。
 # daily-maintenance：本地凌晨一次，跑 log 截尾 + 上游版本号刷新缓存。
-# 统一后台守护任务（每 3 分钟一次）：流量结算与管控 + TG 同步 + 超限日志即时清理 + 每 24 小时检查一次新版本
+# 统一后台守护任务（每 3 分钟一次）：先执行所有瞬时任务（结算/日志/24h版本检测），最后进入 TG 长轮询待命
 periodic_sync_run() {
   user_watch_run || true
-  tg_agent_sync || true
   maintain_logs || true
   refresh_upstream_tag_cache_if_stale >/dev/null 2>&1 || true
+  tg_agent_sync || true
 }
 
 daily_maintenance_run() {
