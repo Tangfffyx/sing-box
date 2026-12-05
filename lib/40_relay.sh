@@ -73,41 +73,32 @@ show_managed_relay_lines() {
 }
 
 relay_full_summary_lines() {
-  local json="$1" summary
-  summary="$(
+  local json="$1" pairs node land padded
+  pairs="$(
     relay_list_table "$json" | awk -F '\x01' '
       function node_part(s) { sub(/@.*/, "", s); return s }
       function land_part(s) { sub(/^.*-to-/, "", s); return s }
       NF >= 2 {
         node = node_part($2)
         if (node !~ /-to-/) next
-        entry = node
-        sub(/-to-.*/, "", entry)
         land = land_part(node)
-        key = entry SUBSEP land
-        if (!(key in seen)) {
-          seen[key] = 1
-          if (!(entry in entry_seen)) {
-            entry_seen[entry] = 1
-            entries[++entry_count] = entry
-          }
-          lands[entry] = lands[entry] (lands[entry] == "" ? "" : "、") land
-        }
-      }
-      END {
-        if (entry_count == 0) {
-          print "全部流量转发：未启用"
-        } else {
-          print "全部流量转发："
-          for (i = 1; i <= entry_count; i++) {
-            entry = entries[i]
-            printf "  - %-18s → 落地机：%s\n", entry, lands[entry]
-          }
+        if (!(node in seen)) {
+          seen[node] = 1
+          printf "%s\x01%s\n", node, land
         }
       }
     '
   )"
-  printf '%s\n' "$summary"
+  if [ -z "$pairs" ]; then
+    echo "中转节点（全部流量转发）：未启用"
+    return 0
+  fi
+  echo "中转节点（全部流量转发）："
+  while IFS=$'\x01' read -r node land; do
+    [ -n "$node" ] || continue
+    padded="$(pad_display_text "$node" 24)"
+    printf '  %s → 落地机：%s\n' "$padded" "$land"
+  done <<< "$pairs"
 }
 
 # ---------- SOCKS 落地 ----------
@@ -120,12 +111,24 @@ relay_socks_outbound_json() {
   '
 }
 
+is_valid_landing_id() {
+  local v="${1:-}"
+  [ -n "$v" ] || return 1
+  # 支持中文、字母、数字、点、下划线、短横线；禁止空白、控制字符、分隔/引号保留字符以及 -to- 子串
+  [[ "$v" =~ [[:space:][:cntrl:]] ]] && return 1
+  case "$v" in
+    *@*|*/*|*:*|*\"*|*\'*|*\\*|*-to-*) return 1 ;;
+  esac
+  return 0
+}
+
 relay_prompt_landing_id() {
   local land_var="$1" _land
-  read -r -p "落地标识（回车返回，如 sg01）: " _land
-  [ -z "${_land:-}" ] && { warn "已取消，返回上一级。"; return 1; }
-  if ! [[ "$_land" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-    warn "落地标识仅允许字母、数字、点、下划线、短横线。"
+  read -r -p "  落地标识（回车返回，支持中文，如 阿里香港1 或 sg01）: " _land
+  _land="$(trim_ws "${_land:-}")"
+  [ -z "${_land:-}" ] && { warn "已取消，返回。"; return 1; }
+  if ! is_valid_landing_id "$_land"; then
+    warn "落地标识不能包含空格、@ / : 引号或 -to-。"
     return 1
   fi
   printf -v "$land_var" '%s' "$_land"
@@ -136,15 +139,15 @@ relay_prompt_landing_details() {
   local _ip _relay_port _username _password input
 
   echo ""
-  echo -e "${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
-  echo -e "${D}或直接回车手动输入各项参数${NC}"
-  read -r -p "> " input
+  echo -e "  ${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
+  echo -e "  ${D}或直接回车手动输入各项参数${NC}"
+  read -r -p "  > " input
   input="$(trim_ws "${input:-}")"
 
-  # 尝试解析 SOCKS5 URI（支持有密码、无密码、以及无认证 socks5://host:port，兼容 IPv6 [::1]:port）
+  # 尝试解析 SOCKS5 URI（支持有密码、无密码、URL 编码与含 / 的存量密码、无认证，兼容 IPv6 [::1]:port）
   if [[ "$input" =~ ^socks5:// ]]; then
     local rest="${input#socks5://}"
-    rest="${rest%%/*}"
+    rest="${rest%%#*}"
     local auth_part="" hostport=""
     if [[ "$rest" == *"@"* ]]; then
       auth_part="${rest%@*}"
@@ -152,6 +155,7 @@ relay_prompt_landing_details() {
     else
       hostport="$rest"
     fi
+    hostport="${hostport%%/*}"
     if [[ "$hostport" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
       _ip="${BASH_REMATCH[1]}"
       _relay_port="${BASH_REMATCH[2]}"
@@ -165,10 +169,10 @@ relay_prompt_landing_details() {
     if [ -n "$_ip" ] && is_valid_port "$_relay_port"; then
       if [ -n "$auth_part" ]; then
         if [[ "$auth_part" == *:* ]]; then
-          _username="${auth_part%%:*}"
-          _password="${auth_part#*:}"
+          _username="$(url_decode "${auth_part%%:*}")"
+          _password="$(url_decode "${auth_part#*:}")"
         else
-          _username="$auth_part"
+          _username="$(url_decode "$auth_part")"
           _password=""
         fi
       else
@@ -177,23 +181,6 @@ relay_prompt_landing_details() {
       fi
 
       param_echo "解析成功" "IP=${_ip}，端口=${_relay_port}，用户=${_username:-无}"
-
-      # 连通性测试（使用参数数组，防止特殊密码字符拆词；套 spinner，4 秒超时）
-      if has_cmd curl; then
-        local _test_host
-        _test_host="$(format_host_for_uri "$_ip")"
-        _relay_test_socks() {
-          local -a args=(curl -fsS --max-time 4 --connect-timeout 3 --socks5 "${_test_host}:${_relay_port}")
-          if [ -n "$_username" ]; then
-            args+=(--proxy-user "${_username}:${_password}")
-          fi
-          args+=(https://www.cloudflare.com/cdn-cgi/trace)
-          "${args[@]}" >/dev/null 2>&1
-        }
-        if ! run_with_spinner "正在测试落地机 SOCKS5 连通性..." _relay_test_socks; then
-          warn "连通性测试未通过（仍可保存，请检查落地机防火墙是否放行 TCP ${_relay_port}）。"
-        fi
-      fi
 
       printf -v "$ip_var" '%s' "$_ip"
       printf -v "$port_var" '%s' "$_relay_port"
@@ -209,19 +196,19 @@ relay_prompt_landing_details() {
     echo ""
   fi
 
-  read -r -p "落地 IP 地址（回车返回）: " _ip
-  [ -z "${_ip:-}" ] && { warn "已取消，返回上一级。"; return 1; }
+  read -r -p "  落地 IP 地址（回车返回）: " _ip
+  [ -z "${_ip:-}" ] && { warn "已取消，返回。"; return 1; }
 
-  read -r -p "落地 SOCKS 端口（默认: 1080）: " _relay_port
+  read -r -p "  落地 SOCKS 端口（默认: 1080）: " _relay_port
   _relay_port="${_relay_port:-1080}"
   if ! is_valid_port "$_relay_port"; then
-    warn "落地 SOCKS 端口无效，已返回上一级。"
+    warn "落地 SOCKS 端口无效，已返回。"
     return 1
   fi
 
-  read -r -p "落地 SOCKS Username（无认证可留空）: " _username
+  read -r -p "  落地 SOCKS Username（无认证可留空）: " _username
   if [ -n "${_username:-}" ]; then
-    read -r -p "落地 SOCKS Password: " _password
+    read -r -p "  落地 SOCKS Password: " _password
   else
     _password=""
   fi
@@ -299,13 +286,14 @@ relay_choose_landing_by_id_or_return() {
   existing="$(relay_known_landing_json "$json" "$selected_land")"
 
   if echo "$existing" | jq -e 'type == "object" and (.server // "") != ""' >/dev/null 2>&1; then
-    echo
-    echo "当前落地机：$(relay_landing_display "$existing")"
-    echo
-    echo -e "  ${C}1.${NC} 使用已有落地机"
-    echo -e "  ${C}2.${NC} 更新落地机信息"
-    echo -e "  ${R}0.${NC} 返回上一级"
-    read -r -p "请选择操作: " choice
+    echo ""
+    echo -e "  ${D}当前落地机：${NC}${UI_TXT}$(relay_landing_display "$existing")${NC}"
+    echo ""
+    echo -e "  ${C}1.${NC} ${UI_TXT}使用已有落地机${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}更新落地机信息${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
+    read -r -p "  请选择操作: " choice
     case "${choice:-}" in
       1) printf -v "$outvar" '%s' "$existing"; return 0 ;;
       2)
@@ -314,7 +302,7 @@ relay_choose_landing_by_id_or_return() {
         printf -v "$outvar" '%s' "$candidate"
         return 0
         ;;
-      *) warn "已取消，返回上一级。"; return 1 ;;
+      *) warn "已取消，返回。"; return 1 ;;
     esac
   fi
 
@@ -333,26 +321,27 @@ relay_add() {
 
   mapfile -t lines < <(protocol_entry_inventory "$json" | sort_tsv_by_protocol 1 | head -100)
   if [ ${#lines[@]} -eq 0 ]; then
-    err "当前没有任何入站协议，请先在协议管理里安装协议。"
+    err "当前没有任何入站节点，请先在「节点管理」里安装节点。"
     pause
     return 1
   fi
 
   clear
-  echo -e "${C}--- 添加/覆盖全部流量中转 ---${NC}"
-  echo -e "${C}请选择入站协议：${NC}"
+  print_rect_title "本机作为中转机" 48
+  echo -e "  ${D}请选择要转发的入站节点：${NC}"
   local i=1 tag proto port
   for line in "${lines[@]}"; do
     IFS=$'\x01' read -r tag proto port <<< "$line"
-    echo -e "  [$i] ${G}${tag}${NC}"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${tag}${NC}"
     i=$((i+1))
   done
   echo ""
-  echo -e "${C}当前已配置全部流量中转：${NC}"
+  echo -e "  ${D}当前已配置全部流量中转：${NC}"
   if ! show_managed_relay_lines "$json"; then
-    echo -e "  ${Y}当前没有全部流量中转。${NC}"
+    echo -e "    ${D}暂无全部流量中转${NC}"
   fi
-  read -r -p "请选择编号（回车返回上一级）: " choice
+  echo ""
+  read -r -p "  请选择编号（回车返回）: " choice
   if [ -z "${choice:-}" ]; then
     return 0
   fi
@@ -373,11 +362,18 @@ relay_add() {
   out_tag="$(relay_outbound_tag "$entry_key" "$land")"
 
   local new_user new_out updated_json meta_json relay_json
-  new_user="$(build_user_object_from_inbound "$inbound" "$relay_user")" || {
-    err "不支持的入站协议，无法生成中转用户。"
-    pause
-    return 1
-  }
+  # 若该入口+落地组合已有中转凭据，优先复用原凭据，避免更新落地地址后老客户端链接失效
+  new_user="$(find_user_obj_in_inbound "$inbound" "$relay_user")"
+  if [ -z "$new_user" ] && user_db_exists; then
+    new_user="$(user_db_load | jq -c --arg ru "$relay_user" '.users.admin.credentials[$ru] // empty' 2>/dev/null || true)"
+  fi
+  if [ -z "$new_user" ]; then
+    new_user="$(build_user_object_from_inbound "$inbound" "$relay_user")" || {
+      err "不支持的入站协议，无法生成中转用户。"
+      pause
+      return 1
+    }
+  fi
   new_out="$(relay_socks_outbound_json "$out_tag" "$ip" "$relay_port" "$username" "$password")"
 
   updated_json="$(echo "$json" | jq "${JQ_AUTH_USERS}"'
@@ -414,18 +410,20 @@ relay_add() {
     sync_user_usage_counters || true
     db_json="$(user_db_load)"
     db_json="$(user_db_on_node_added "$db_json" "$relay_user")"
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$updated_json" "$meta_json"; then
+    _relay_apply_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2" "$3"; }
+    if run_with_spinner "正在应用中转配置..." _relay_apply_with_db "$db_json" "$updated_json" "$meta_json"; then
       _relay_ok=1
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$updated_json" "$meta_json"; then
+    _relay_apply_plain() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+    if run_with_spinner "正在应用中转配置..." _relay_apply_plain "$updated_json" "$meta_json"; then
       _relay_ok=1
     fi
   fi
   if [ "$_relay_ok" -eq 1 ]; then
     ok "全部流量中转已添加：${relay_user}（落地 SOCKS: ${ip}:${relay_port}）"
   else
-    warn "全部流量中转添加失败，已返回上一级。"
+    warn "全部流量中转添加失败，已返回。"
   fi
   pause
   return 0
@@ -711,7 +709,7 @@ relay_apply_meta_json_state() {
   meta_json="$(relay_meta_replace_in_meta_json "$meta_json" "$normalized_relay")" || return 1
   json="$(config_load)"
   projected="$(relay_project_partial_state_with_meta "$json" "$meta_json")" || return 1
-  _CONFIG_APPLY_QUIET_OK=1 _CONFIG_SKIP_USAGE_SYNC=1 config_and_meta_apply "$projected" "$meta_json"
+  _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$projected" "$meta_json"
 }
 
 relay_apply_partial_state() {
@@ -768,12 +766,11 @@ relay_custom_rule_menu() {
   init_manager_env || return 1
   json="$(config_load)"
   clear
-  print_rect_title "自定义网站规则"
-  echo "请先在以下页面查找规则名："
-  echo "$RELAY_RULE_LOOKUP_URL"
-  echo
-  echo "例如：openai 或 geosite-openai 或 geosite-openai.srs"
-  read -r -p "请输入规则名（回车返回）：" raw
+  print_rect_title "自定义网站规则" 50
+  echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将转发至所选落地机。${NC}"
+  echo -e "  ${D}规则列表：${RELAY_RULE_LOOKUP_URL}${NC}"
+  echo ""
+  read -r -p "  请输入规则名（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   file="$(relay_normalize_rule_file "$raw")" || { pause; return 1; }
   if ! relay_validate_rule_file "$file"; then
@@ -833,33 +830,32 @@ relay_delete() {
   fi
 
   clear
-  print_rect_title "删除中转规则"
-  relay_hr
+  print_rect_title "删除中转规则" 50
   local i=1
   if [ ${#node_lines[@]} -gt 0 ]; then
-    echo "全部流量转发至落地机："
+    echo -e "  ${D}全部流量转发至落地机：${NC}"
     for line in "${node_lines[@]}"; do
       IFS=$'\x01' read -r entry relay_user out_tag <<< "$line"
       display="全部流量：${relay_user}"
       item_lines+=("full"$'\x01'"$relay_user"$'\x01'"$display")
-      echo -e "  ${C}${i}.${NC} ${display}"
+      echo -e "  ${C}${i}.${NC} ${UI_TXT}${display}${NC}"
       i=$((i+1))
     done
   fi
   if [ "$partial_count" -gt 0 ]; then
-    echo "部分流量转发至落地机："
+    echo -e "  ${D}部分流量转发至落地机：${NC}"
     while IFS=$'\x01' read -r tag display; do
       item_lines+=("partial"$'\x01'"$tag"$'\x01'"部分流量：${display}")
-      echo -e "  ${C}${i}.${NC} 部分流量：${display}"
+      echo -e "  ${C}${i}.${NC} ${UI_TXT}部分流量：${display}${NC}"
       i=$((i+1))
     done < <(echo "$partial_json" | jq -r '.[] | [(.tag // ""), ((.landing_id // "未设置") + "：" + (.name // "") + "：" + (.file // ""))] | join("\u0001")')
   fi
-  relay_hr
-  echo -e "  ${C}99.${NC} 删除全部中转规则"
-  echo -e "  ${R}0.${NC} 返回上一级"
-  echo
-  echo "多个编号用+连接，例如：1+3"
-  read -r -p "请输入要删除的编号：" choice
+  echo ""
+  echo -e "  ${R}99.${NC} ${UI_TXT}删除全部中转规则${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
+  read -r -p "  请输入要删除的编号（回车返回）：" choice
   [ -n "${choice:-}" ] || return 0
   [ "$choice" = "0" ] && return 0
 
@@ -946,11 +942,13 @@ relay_delete() {
     sync_user_usage_counters || true
     db_json="$(user_db_load)"
     db_json="$(user_db_cleanup_missing_nodes "$db_json" "$final_json")"
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$final_json" "$meta_json"; then
+    _relay_del_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2" "$3"; }
+    if run_with_spinner "正在删除中转规则并应用配置..." _relay_del_with_db "$db_json" "$final_json" "$meta_json"; then
       _delete_ok=1
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$final_json" "$meta_json"; then
+    _relay_del_plain() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+    if run_with_spinner "正在删除中转规则并应用配置..." _relay_del_plain "$final_json" "$meta_json"; then
       _delete_ok=1
     fi
   fi
@@ -964,7 +962,7 @@ relay_delete() {
       ok "部分流量中转已删除。"
     fi
   else
-    warn "中转规则删除失败，已返回上一级。"
+    warn "中转规则删除失败，已返回。"
   fi
   pause
   return 0
@@ -978,37 +976,37 @@ manage_relay_nodes() {
     clear
     local json act count
     json="$(config_load)"
-    print_rect_title "中转管理"
-    echo -e "${C}提示：${NC}请先在落地机用本脚本安装 socks 节点，再回来填写对接信息。"
+    print_rect_title "中转管理" 54
+    echo -e "  ${D}说明：先在落地机安装 SOCKS5 并复制对接串，再到这里粘贴即可对接。${NC}"
     echo ""
-    echo "当前中转规则："
+    ui_thin_hr 54
+    echo -e "  ${D}当前中转规则：${NC}"
     while IFS= read -r line; do
       echo "  $line"
     done < <(relay_full_summary_lines "$json")
-    echo
+    echo ""
     while IFS= read -r line; do
       echo "  $line"
     done < <(split_rule_overview_lines)
-    relay_hr
-    echo "----- 全部流量转发至落地机 -----"
-    echo -e "  ${C}1.${NC} 本机作为中转机"
-    echo
-    echo "----- 部分流量转发至落地机 -----"
-    echo -e "  ${C}2.${NC} AI 服务"
-    echo -e "  ${C}3.${NC} Google"
-    echo -e "  ${C}4.${NC} Netflix"
-    echo -e "  ${C}5.${NC} Disney+"
-    echo -e "  ${C}6.${NC} YouTube"
-    echo -e "  ${C}7.${NC} TikTok"
-    echo -e "  ${C}8.${NC} 自定义网站规则"
+    ui_thin_hr 54
+    ui_section "全部流量转发至落地机"
+    echo -e "    ${C}1.${NC} ${UI_TXT}本机作为中转机${NC}"
+    ui_section "部分流量转发至落地机"
+    echo -e "    ${C}2.${NC} ${UI_TXT}AI 服务${NC}"
+    echo -e "    ${C}3.${NC} ${UI_TXT}Google${NC}"
+    echo -e "    ${C}4.${NC} ${UI_TXT}Netflix${NC}"
+    echo -e "    ${C}5.${NC} ${UI_TXT}Disney+${NC}"
+    echo -e "    ${C}6.${NC} ${UI_TXT}YouTube${NC}"
+    echo -e "    ${C}7.${NC} ${UI_TXT}TikTok${NC}"
+    echo -e "    ${C}8.${NC} ${UI_TXT}自定义网站规则${NC}"
     count="$(relay_rules_count)"
     if [ "$count" -gt 0 ] || relay_list_table "$json" | awk 'NF {found=1} END {exit !found}'; then
-      echo -e "  ${C}9.${NC} 删除中转规则"
+      echo -e "    ${R}9.${NC} ${UI_TXT}删除中转规则${NC}"
     fi
-    echo -e "  ${R}0.${NC} 返回主菜单"
-    echo
-    echo "2-7支持用+连接，例如：2+4+7"
-    read -r -p "请选择操作: " act
+    echo -e "    ${D}0. 返回${NC}"
+    echo ""
+    echo -e "  ${D}提示：2-7 支持多选（如 2+4+7）${NC}"
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1) relay_add || true ;;
       8) relay_custom_rule_menu || true ;;

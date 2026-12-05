@@ -33,10 +33,16 @@ user_manager_apply_to_json() {
        allowed($entry), ($relays[] | . as $node | $node, allowed($node))] as $desired
       | (reduce ($ib.users // [])[] as $u ({}; .[$u.name // $u.username] //= $u)) as $existing
       | [$desired[] | . as $name
-          | ($existing[$name] // (if $proto == "socks" and node_part($name) == $entry then
-              [$ib.users[]? | select((.username // "") != "")
-               | select((node_part(.username)|contains("-to-")|not) and business(.username) == business($name))
-               | .username=$name][0] else null end)) as $object
+          | ($db.users[business($name)].credentials[$name] // null) as $cached
+          | ($existing[$name]
+             // (if $cached != null then
+                   (if $proto == "socks" then ($cached | del(.name) | .username = $name)
+                    else ($cached | del(.username) | .name = $name) end)
+                 else null end)
+             // (if $proto == "socks" and node_part($name) == $entry then
+                  [$ib.users[]? | select((.username // "") != "")
+                   | select((node_part(.username)|contains("-to-")|not) and business(.username) == business($name))
+                   | .username=$name][0] else null end)) as $object
           | {name:$name,object:$object}]
     ')" || return 1
     users_json="$(echo "$plan" | jq -c '[.[].object | select(. != null)]')" || return 1
@@ -90,7 +96,7 @@ filter_disabled_auth_users() {
 merge_user_edit() {
   local current="$1" before="$2" after="$3" mode="${4:-edit}" target="${5:-}"
   printf '%s' "$current" | jq --argjson before "$before" --argjson after "$after" --arg mode "$mode" --arg target "$target" '
-    def policy: del(.used_up_bytes,.used_down_bytes,.last_live_up_bytes,.last_live_down_bytes,.manual_added_bytes);
+    def policy: del(.used_up_bytes,.used_down_bytes,.last_live_up_bytes,.last_live_down_bytes,.manual_added_bytes,.credentials);
     reduce ((($before.users|keys) + ($after.users|keys)) | unique[]) as $u (. ;
       ($before.users[$u]) as $old | ($after.users[$u]) as $new
       | if $old == null then
@@ -100,7 +106,7 @@ merge_user_edit() {
           elif ((.users[$u]|policy) != ($old|policy)) then error("用户状态已变化，请重新确认删除: " + $u)
           else del(.users[$u]) end
         else
-          ([$new|keys[] | select(. != "used_up_bytes" and . != "used_down_bytes" and . != "last_live_up_bytes" and . != "last_live_down_bytes")
+          ([$new|keys[] | select(. != "used_up_bytes" and . != "used_down_bytes" and . != "last_live_up_bytes" and . != "last_live_down_bytes" and . != "credentials")
             | . as $f | select($new[$f] != $old[$f])]) as $fields
           | if ($fields|length) == 0 and ($u != $target or $mode != "reset") then .
             elif .users[$u] == null then error("用户已被删除: " + $u)
@@ -120,17 +126,76 @@ merge_user_edit() {
   '
 }
 
+# 单个用户状态实时重算（清零 / 补正 / 改套餐 / 续期共用同一套优先级）
+# 优先级：1. 手动停用 > 2. 已过期 > 3. 超流量 > 4. 正常启用
+user_db_reconcile_user_status() {
+  local db_json="$1" username="$2" today="${3:-$(user_today_date 2>/dev/null || date +%F)}"
+  printf '%s' "$db_json" | jq --arg u "$username" --arg today "$today" '
+    if .users[$u] == null then .
+    else
+      .users[$u] |= (
+        (.disabled_reason // null) as $reason
+        | (.expire_at // "0") as $exp
+        | (.quota_gb // 0) as $quota
+        | ((.used_up_bytes // 0) + (.used_down_bytes // 0) + (.manual_added_bytes // 0)) as $used
+        | if ($reason == "manual" and (.enabled != true)) then
+            .enabled = false | .disabled_reason = "manual"
+          elif ($exp != "0" and $today >= $exp) then
+            .enabled = false | .disabled_reason = "expired"
+          elif ($quota > 0 and $used >= ($quota * 1073741824)) then
+            .enabled = false | .disabled_reason = "quota_exceeded"
+          else
+            .enabled = true | .disabled_reason = null
+          end
+      )
+    end
+  '
+}
+
+# 判断两次 user_db 变更是否会影响 sing-box 运行配置（节点凭据或路由规则）
+# 返回 0 表示纯资料改动（如仅调整未触发状态变化的套餐/到期日/修正流量，或增删无节点用户），可直接落盘无需重载
+user_db_runtime_projection_unchanged() {
+  local old_db="$1" new_db="$2"
+  jq -ne --argjson a "$old_db" --argjson b "$new_db" '
+    def runtime_view:
+      (.users // {})
+      | with_entries(
+          select(.key == "admin" or (.value.allow_all_nodes == true) or ((.value.nodes // []) | length > 0))
+          | .value = {
+              enabled: (.value.enabled == true),
+              allow_all_nodes: (.value.allow_all_nodes == true),
+              nodes: ((.value.nodes // []) | sort)
+            }
+        );
+    ($a | runtime_view) == ($b | runtime_view)
+  ' >/dev/null 2>&1
+}
+
 user_manager_commit_edit() {
   with_manager_lock _user_manager_commit_edit_body "$@"
 }
 
 _user_manager_commit_edit_body() {
-  local before="$1" after="$2" mode="${3:-edit}" target="${4:-}" merged
+  local before="$1" after="$2" mode="${3:-edit}" target="${4:-}" current_db merged
   sync_user_usage_counters || return 1
-  merged="$(merge_user_edit "$(user_db_load)" "$before" "$after" "$mode" "$target")" || {
+  current_db="$(user_db_load)"
+  merged="$(merge_user_edit "$current_db" "$before" "$after" "$mode" "$target")" || {
     err "数据已变化或输入无效，请重新打开菜单后操作。"
     return 1
   }
+  if [ -n "$target" ]; then
+    merged="$(user_db_reconcile_user_status "$merged" "$target")" || return 1
+  fi
+  # 纯资料变更快速通道：不影响运行中节点权限/启停状态时，直接保存用户库，毫秒级完成
+  if [ -s "$CONFIG_FILE" ] && singbox_service_active 2>/dev/null \
+     && user_db_runtime_projection_unchanged "$current_db" "$merged"; then
+    user_db_save "$merged" || {
+      err "用户数据库保存失败。"
+      return 1
+    }
+    [ "${_USER_MANAGER_APPLY_QUIET_OK:-0}" = "1" ] || ok "用户变更已保存。"
+    return 0
+  fi
   _user_manager_apply_changes_body "$merged"
 }
 
@@ -153,6 +218,7 @@ _user_manager_apply_changes_body() {
     err "生成用户节点关系失败。"
     return 1
   }
+  db_json="$(user_db_capture_credentials_from_config "$db_json" "$applied_json")" || return 1
 
   local old_db_json="" had_db=0
   if user_db_exists; then
@@ -198,10 +264,13 @@ _user_manager_apply_changes_body() {
 }
 
 user_manager_runtime_sync() {
-  local db_json current_json desired_json current_norm desired_norm
+  local db_json current_json desired_json current_norm desired_norm updated_db
   db_json="$(user_db_load)"
-  if [ ! -s "$USER_DB_FILE" ]; then
+  if [ ! -e "$USER_DB_FILE" ]; then
     user_db_save "$db_json" || return 1
+  elif ! user_db_exists; then
+    err "用户数据库异常，已跳过自动同步以保护现有数据：$USER_DB_FILE"
+    return 1
   fi
 
   current_json="$(config_load)"
@@ -209,6 +278,11 @@ user_manager_runtime_sync() {
     err "生成用户流量统计配置失败。"
     return 1
   }
+
+  updated_db="$(user_db_capture_credentials_from_config "$db_json" "$desired_json")" || return 1
+  if [ "$(printf '%s' "$db_json" | jq -Sc .)" != "$(printf '%s' "$updated_db" | jq -Sc .)" ]; then
+    user_db_save "$updated_db" || return 1
+  fi
 
   current_norm="$(echo "$current_json" | jq -S .)"
   desired_norm="$(echo "$desired_json" | jq -S .)"
@@ -241,7 +315,14 @@ user_manager_reconcile_user_state() {
 _user_manager_reconcile_user_state_body() {
   init_manager_env || return 1
   user_db_exists || return 0
-  sync_user_usage_counters || return 1
+  local usage_sync_rc=0
+  if ! sync_user_usage_counters; then
+    if [ "${_USER_WATCH_ALLOW_STALE_SYNC:-0}" = "1" ]; then
+      usage_sync_rc=1
+    else
+      return 1
+    fi
+  fi
 
   local db_json json today period today_day last_day result changed
   db_json="$(user_db_load)"
@@ -316,7 +397,7 @@ _user_manager_reconcile_user_state_body() {
   if [ "$changed" = "1" ]; then
     user_manager_apply_changes "$result" "$json" >/dev/null 2>&1 || return 1
   fi
-  return 0
+  return "$usage_sync_rc"
 }
 
 apply_automatic_user_controls() {
@@ -325,7 +406,7 @@ apply_automatic_user_controls() {
 
 user_watch_run() {
   # cron 场景下用 flock 排他锁，避免与交互式操作并发修改文件
-  local lock_fd
+  local lock_fd sync_ok=1 ctrl_ok=1 err_msg="" sync_err="" ctrl_err=""
   user_db_exists || return 0
   mkdir -p "$(dirname "$SB_LOCK_FILE")" 2>/dev/null || true
   if ! has_cmd flock || ! { exec {lock_fd}>"$SB_LOCK_FILE"; } 2>/dev/null; then
@@ -335,23 +416,45 @@ user_watch_run() {
   flock -n "$lock_fd" || { exec {lock_fd}>&-; return 0; }
   # 设置哨兵告知嵌套的 config_apply 已持锁，避免重入死锁
   _CONFIG_LOCK_HELD=1
-  if user_manager_background_sync >/dev/null 2>&1; then
-    apply_automatic_user_controls >/dev/null 2>&1 || true
-    user_db_touch_data_updated_at >/dev/null 2>&1 || true
+  if ! sync_err="$(user_manager_background_sync 2>&1 >/dev/null)"; then
+    sync_ok=0
+    sync_err="$(printf '%s' "$sync_err" | tr '\r\n' ' ' | sed 's/  */ /g' | cut -c1-120)"
+    err_msg="配置同步失败${sync_err:+：${sync_err}}"
+  fi
+  if ! ctrl_err="$(_USER_WATCH_ALLOW_STALE_SYNC=1 apply_automatic_user_controls 2>&1 >/dev/null)"; then
+    ctrl_ok=0
+    ctrl_err="$(printf '%s' "$ctrl_err" | tr '\r\n' ' ' | sed 's/  */ /g' | cut -c1-120)"
+    err_msg="${err_msg:+${err_msg}；}自动控制失败${ctrl_err:+：${ctrl_err}}"
+  fi
+  if [ "$sync_ok" -eq 1 ] && [ "$ctrl_ok" -eq 1 ]; then
+    user_db_record_sync_status ok >/dev/null 2>&1 || true
+  else
+    user_db_record_sync_status err "${err_msg:-后台同步失败}" >/dev/null 2>&1 || true
   fi
   _CONFIG_LOCK_HELD=0
   exec {lock_fd}>&-
+  [ "$sync_ok" -eq 1 ] && [ "$ctrl_ok" -eq 1 ]
 }
 
 ensure_user_manager_ready() {
   init_manager_env || return 1
-  if ! user_db_exists; then
-    user_db_save "$(user_db_min_template)" || {
-      err "用户数据库初始化失败：$USER_DB_FILE"
-      return 1
-    }
-    ok "已初始化用户数据库，默认启用 admin 用户。"
+  if user_db_exists; then
+    return 0
   fi
+  if [ -e "$USER_DB_FILE" ]; then
+    if [ -s "$USER_DB_FILE" ]; then
+      backup_corrupt_json_file "$USER_DB_FILE" || true
+    fi
+    err "检测到用户数据库异常（为空、格式损坏或缺少 admin 记录）：$USER_DB_FILE"
+    warn "为防止丢失已有用户和流量数据，已停止自动重置；当前服务保持原状。"
+    warn "建议：检查该文件内容，或从同目录 .corrupt.* 备份文件恢复。"
+    return 1
+  fi
+  user_db_save "$(user_db_min_template)" || {
+    err "用户数据库初始化失败：$USER_DB_FILE"
+    return 1
+  }
+  ok "已初始化用户数据库，默认启用 admin 用户。"
   return 0
 }
 

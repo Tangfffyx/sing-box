@@ -9,14 +9,38 @@
 
 _install_core_deps_quiet() {
   local _PKG_INSTALL_QUIET=1
-  install_pkg curl
-  install_pkg jq
-  install_pkg openssl
-  install_pkg tar
+  local -a pkgs=(curl jq openssl tar) missing=()
   case "$PKG_MANAGER" in
-    apt) install_pkg ca-certificates; install_pkg gnupg; install_pkg gzip; install_pkg util-linux ;;
-    apk) install_pkg ca-certificates; install_pkg gcompat; install_pkg flock ;;
+    apt) pkgs+=(ca-certificates gnupg gzip util-linux) ;;
+    apk) pkgs+=(ca-certificates gcompat flock) ;;
   esac
+  local pkg
+  for pkg in "${pkgs[@]}"; do
+    pkg_installed "$pkg" || missing+=("$pkg")
+  done
+  [ ${#missing[@]} -eq 0 ] && return 0
+
+  pkg_update_once
+  case "$PKG_MANAGER" in
+    apt)
+      if apt-get install -y "${missing[@]}" >/dev/null 2>&1; then
+        return 0
+      fi
+      ;;
+    apk)
+      if apk add -q "${missing[@]}" >/dev/null 2>&1; then
+        return 0
+      fi
+      ;;
+  esac
+  # 批量安装失败时回退逐个安装，精准定位缺失包
+  for pkg in "${missing[@]}"; do
+    if ! install_pkg "$pkg"; then
+      err "必备依赖安装失败：${pkg}（请检查网络或软件源后重试）"
+      return 1
+    fi
+  done
+  return 0
 }
 
 ensure_deps_for_installer() {
@@ -81,6 +105,22 @@ refresh_upstream_tag_cache() {
   return 1
 }
 
+# 距上次检查不足 24 小时直接跳过，避免高频请求触发 GitHub 限流
+refresh_upstream_tag_cache_if_stale() {
+  if [ -s "$UPSTREAM_TAG_CACHE_FILE" ] && has_cmd jq; then
+    local now fetched age interval
+    now="$(date +%s)"
+    fetched="$(jq -r '.fetched_at // 0' "$UPSTREAM_TAG_CACHE_FILE" 2>/dev/null || echo 0)"
+    [[ "$fetched" =~ ^[0-9]+$ ]] || fetched=0
+    age=$((now - fetched))
+    interval="${UPSTREAM_TAG_REFRESH_INTERVAL_SECS:-86400}"
+    if [ "$fetched" -gt 0 ] && [ "$age" -ge 0 ] && [ "$age" -lt "$interval" ]; then
+      return 0
+    fi
+  fi
+  refresh_upstream_tag_cache
+}
+
 # 读缓存中的 upstream 版本号（已 strip "v" 前缀）。
 # 缓存不存在或过期返回空字符串，调用方据此显示"未知"。
 get_cached_upstream_version() {
@@ -132,8 +172,8 @@ is_install_complete() {
   [ -s "$SINGBOX_VERSION_STAMP" ] || return 1
   user_db_exists || return 1
   _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" || return 1
-  _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" || return 1
-  # 6.0.8 及以前的老 cron 残留也算"组件不一致"，引导用户清理。
+  # 旧版拆分 cron 残留也算"组件不一致"，引导自动合并清理。
+  ! _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" || return 1
   ! _cron_job_installed "$USER_WATCH_CRON_MARK" || return 1
   ! _cron_job_installed "$LOG_MAINTAIN_CRON_MARK" || return 1
   ! _cron_job_installed "$TG_AGENT_CRON_MARK" || return 1
@@ -158,17 +198,35 @@ resolve_current_script_file() {
 }
 
 write_local_script_entrypoint() {
-  mkdir -p /usr/local/bin
-  local source_file
+  mkdir -p /usr/local/bin "$(dirname "$SB_TARGET_SCRIPT")"
+  local source_file tmp_target
   source_file="$(resolve_current_script_file)" || {
     warn "快捷命令 s 安装失败：无法读取当前脚本。"
     return 1
   }
   if [ "$source_file" != "$SB_TARGET_SCRIPT" ]; then
-    cp -f "$source_file" "$SB_TARGET_SCRIPT" || {
-      warn "快捷命令 s 安装失败：无法写入 $SB_TARGET_SCRIPT"
+    if ! bash -n "$source_file" 2>/dev/null; then
+      warn "快捷命令 s 更新已中止：当前脚本语法校验未通过。"
       return 1
-    }
+    fi
+    if [ ! -s "$SB_TARGET_SCRIPT" ] || ! cmp -s "$source_file" "$SB_TARGET_SCRIPT"; then
+      [ -s "$SB_TARGET_SCRIPT" ] && cp -a "$SB_TARGET_SCRIPT" "${SB_TARGET_SCRIPT}.bak" 2>/dev/null || true
+      tmp_target="$(mktemp "${SB_TARGET_SCRIPT}.tmp.XXXXXX")" || {
+        warn "快捷命令 s 安装失败：无法创建临时文件。"
+        return 1
+      }
+      if ! cp -f "$source_file" "$tmp_target"; then
+        rm -f "$tmp_target" >/dev/null 2>&1 || true
+        warn "快捷命令 s 安装失败：无法写入 $SB_TARGET_SCRIPT"
+        return 1
+      fi
+      chmod +x "$tmp_target" >/dev/null 2>&1 || true
+      if ! mv -f "$tmp_target" "$SB_TARGET_SCRIPT"; then
+        rm -f "$tmp_target" >/dev/null 2>&1 || true
+        warn "快捷命令 s 安装失败：原子替换 $SB_TARGET_SCRIPT 失败。"
+        return 1
+      fi
+    fi
   fi
   chmod +x "$SB_TARGET_SCRIPT" >/dev/null 2>&1 || true
   install_sb_shortcut
@@ -183,8 +241,67 @@ EOF2
 }
 
 ensure_local_script_entrypoint_once() {
-  [ -s "$SB_TARGET_SCRIPT" ] && [ -x "$SB_SHORTCUT" ] && return 0
+  local source_file=""
+  source_file="$(resolve_current_script_file 2>/dev/null || true)"
+  if [ -s "$SB_TARGET_SCRIPT" ] && [ -x "$SB_SHORTCUT" ]; then
+    if [ -z "$source_file" ] || [ "$source_file" = "$SB_TARGET_SCRIPT" ] || cmp -s "$source_file" "$SB_TARGET_SCRIPT"; then
+      return 0
+    fi
+  fi
   write_local_script_entrypoint >/dev/null 2>&1 || true
+}
+
+# 独立原子更新管理脚本（临时文件下载 + 语法校验 + 备份旧版 + 原子切换，不影响运行中的 sing-box）
+update_management_script() {
+  require_root
+  clear
+  print_rect_title "更新脚本" 46
+  param_echo "当前脚本版本" "v${SCRIPT_VERSION}"
+  echo ""
+  local repo="${SINGBOX_RELEASE_REPO:-Tangfffyx/sing-box}"
+  local url="https://raw.githubusercontent.com/${repo}/main/sb.sh"
+  local target_dir tmp_file remote_ver
+  target_dir="$(dirname "$SB_TARGET_SCRIPT")"
+  mkdir -p "$target_dir" || { err "无法创建目录：$target_dir"; pause; return 1; }
+  tmp_file="$(mktemp "${SB_TARGET_SCRIPT}.dl.XXXXXX")" || { err "无法创建临时文件。"; pause; return 1; }
+
+  if ! download_file "$url" "$tmp_file" 20 3 "下载最新管理脚本"; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    pause
+    return 1
+  fi
+  if ! bash -n "$tmp_file" 2>/dev/null; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    err "下载的脚本语法校验失败，已保留原脚本不变。"
+    pause
+    return 1
+  fi
+  remote_ver="$(grep -E '^SCRIPT_VERSION=' "$tmp_file" | head -n1 | sed -E 's/^[^"]*"([^"]+)".*/\1/' || true)"
+  if [ -z "$remote_ver" ]; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    err "下载的文件不是有效的 sing-box 管理脚本，已放弃更新。"
+    pause
+    return 1
+  fi
+  if [ -s "$SB_TARGET_SCRIPT" ] && cmp -s "$tmp_file" "$SB_TARGET_SCRIPT"; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    ok "当前管理脚本已是最新版本 (v${remote_ver})，无需更新。"
+    pause
+    return 0
+  fi
+  [ -s "$SB_TARGET_SCRIPT" ] && cp -a "$SB_TARGET_SCRIPT" "${SB_TARGET_SCRIPT}.bak" 2>/dev/null || true
+  chmod +x "$tmp_file" >/dev/null 2>&1 || true
+  if ! mv -f "$tmp_file" "$SB_TARGET_SCRIPT"; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    err "替换脚本失败：$SB_TARGET_SCRIPT"
+    pause
+    return 1
+  fi
+  install_sb_shortcut
+  ok "管理脚本已更新为 v${remote_ver}（旧版备份在 ${SB_TARGET_SCRIPT}.bak）。"
+  say "下次输入 s 将使用新版本脚本，运行中的节点不受影响。"
+  pause
+  return 0
 }
 
 ensure_sb_shortcut() {
@@ -299,18 +416,19 @@ _ensure_crond_running() {
 
 cron_job_status_line() {
   local label="$1" mark="$2"
-  local installed daemon_state
-  if _cron_job_installed "$mark"; then
-    installed="${G}已安装${NC}"
+  local ok_inst=0 ok_daemon=0 val
+  _cron_job_installed "$mark" && ok_inst=1
+  _crond_daemon_active && ok_daemon=1
+  if [ "$ok_inst" -eq 1 ] && [ "$ok_daemon" -eq 1 ]; then
+    val="${G}● 正常${NC}"
+  elif [ "$ok_inst" -eq 0 ] && [ "$ok_daemon" -eq 0 ]; then
+    val="${R}○ 未安装${NC} ${D}(定时服务未运行)${NC}"
+  elif [ "$ok_inst" -eq 0 ]; then
+    val="${R}○ 未安装${NC}"
   else
-    installed="${R}未安装${NC}"
+    val="${Y}● 定时服务未运行${NC}"
   fi
-  if _crond_daemon_active; then
-    daemon_state="${G}运行中${NC}"
-  else
-    daemon_state="${R}未运行${NC}"
-  fi
-  printf '  %b%s%b : %b  定时服务 %b\n' "$W" "$label" "$NC" "$installed" "$daemon_state"
+  ui_kv_line "$label" "$val"
 }
 
 _install_cron_job() {
@@ -355,9 +473,11 @@ remove_daily_maintenance_cron() { _remove_cron_job "$DAILY_MAINTENANCE_CRON_MARK
 # 6.0.9 起合并定时任务的执行入口。
 # periodic-sync：每 3 分钟，跑 user_watch + tg_agent_sync（TG 内部自检 enabled）。
 # daily-maintenance：本地凌晨一次，跑 log 截尾 + 上游版本号刷新缓存。
-# 两个 runner 内部都用 `|| true` 隔离故障，避免一步挂导致另一步不跑。
+# 统一后台守护任务（每 3 分钟一次）：先执行所有瞬时任务（结算/日志/24h版本检测），最后进入 TG 长轮询待命
 periodic_sync_run() {
   user_watch_run || true
+  maintain_logs || true
+  refresh_upstream_tag_cache_if_stale >/dev/null 2>&1 || true
   tg_agent_sync || true
 }
 
@@ -489,7 +609,11 @@ prepare_script_runtime() {
 
 install_or_update_singbox() {
   clear
-  print_rect_title "安装 / 更新 sing-box"
+  if singbox_command_exists; then
+    print_rect_title "更新 sing-box" 46
+  else
+    print_rect_title "安装 sing-box" 46
+  fi
 
   ui_step 1 5 "准备环境与检查版本"
   ensure_deps_for_installer || { pause; return 1; }
@@ -566,6 +690,22 @@ install_or_update_singbox() {
     sync_user_usage_counters || { pause; return 1; }
   fi
 
+  # 清理上次意外中断可能残留的临时安装包、回滚文件与旧备份，释放小硬盘空间
+  rm -rf /var/tmp/sb-install.* /tmp/sb-install.* "${SINGBOX_BIN}.new."* "${SINGBOX_BIN}.rollback."* "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
+
+  # 预检磁盘剩余空间（解压与替换至少需约 200 MB）
+  local _avail_mb="" _check_path="/var/tmp"
+  [ -d "$_check_path" ] || _check_path="/tmp"
+  if has_cmd df; then
+    _avail_mb="$(df -Pm "$_check_path" 2>/dev/null | awk 'NR==2 {print $4}')"
+    if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && [ "$_avail_mb" -lt 200 ]; then
+      err "磁盘剩余空间不足（当前仅剩 ${_avail_mb} MB，安装/更新 sing-box 至少需要约 200 MB）。"
+      warn "建议：清理系统日志或无用文件（如 journalctl --vacuum-size=50M）后再试。"
+      pause
+      return 1
+    fi
+  fi
+
   tmp_dir="$(make_disk_tmp_dir sb-install)" || {
     err "创建临时目录失败。"
     pause
@@ -575,10 +715,10 @@ install_or_update_singbox() {
   download_url="${base_url}/${file}"
   sha_url="${base_url}/sha256sum.txt"
 
-  ui_step 2 5 "下载 sing-box 内核"
+  ui_step 2 5 "下载 sing-box"
   if ! download_file "$download_url" "$tmp_dir/$file" 20 3 "下载 sing-box"; then
     rm -rf "$tmp_dir"
-    err "内核下载失败，请检查网络连接后重试。"
+    err "sing-box 下载失败，请检查网络连接后重试。"
     pause
     return 1
   fi
@@ -605,10 +745,12 @@ install_or_update_singbox() {
 
   tar -xzf "$tmp_dir/$file" -C "$tmp_dir" || {
     rm -rf "$tmp_dir"
-    err "安装包解压失败。"
+    err "安装包解压失败（可能是磁盘剩余空间不足）。"
     pause
     return 1
   }
+  # 解压完成立刻删掉压缩包，省出约 50MB 空间
+  rm -f "$tmp_dir/$file" "$tmp_dir/sha256sum.txt" >/dev/null 2>&1 || true
 
   [ -f "$tmp_dir/sing-box" ] || {
     rm -rf "$tmp_dir"
@@ -620,7 +762,7 @@ install_or_update_singbox() {
   chmod +x "$tmp_dir/sing-box" 2>/dev/null || true
   if ! "$tmp_dir/sing-box" version 2>/dev/null | grep -q 'with_v2ray_api'; then
     rm -rf "$tmp_dir"
-    err "下载的内核不支持流量统计，已取消替换。"
+    err "下载的 sing-box 不支持流量统计，已取消替换。"
     if [ "$PKG_MANAGER" = "apk" ]; then
       warn "Alpine 系统如果提示无法运行，请先执行：apk add gcompat"
     fi
@@ -636,8 +778,8 @@ install_or_update_singbox() {
     return 1
   fi
 
-  ui_step 5 5 "写入内核并启动服务"
-  if ! run_with_spinner "正在部署内核并验证服务运行..." with_manager_lock install_candidate_singbox "$tmp_dir/sing-box" "$tag"; then
+  ui_step 5 5 "写入 sing-box 并启动服务"
+  if ! run_with_spinner "正在部署 sing-box 并验证服务运行..." with_manager_lock install_candidate_singbox "$tmp_dir/sing-box" "$tag"; then
     rm -rf "$tmp_dir"
     pause
     return 1
@@ -646,8 +788,8 @@ install_or_update_singbox() {
 
   ensure_sb_shortcut || true
   ensure_user_manager_ready || warn "用户数据初始化未完成，进入用户管理时会自动重试。"
-  install_periodic_sync_cron || warn "实时同步定时任务未能自动写入，稍后可在“安装与更新”中修复。"
-  install_daily_maintenance_cron || warn "日常维护定时任务未能自动写入，稍后可在“安装与更新”中修复。"
+  install_periodic_sync_cron || warn "后台定时任务未能自动写入，稍后可在「更新与卸载」中修复。"
+  remove_daily_maintenance_cron || true
   remove_user_watch_cron || true
   remove_log_maintain_cron || true
   remove_tg_agent_cron || true
@@ -663,7 +805,7 @@ install_or_update_singbox() {
   if [ "${inbound_cnt:-0}" -eq 0 ]; then
     echo ""
     if ask_confirm_default_yes "当前还没有任何节点，是否现在添加第一个节点？[Y/n]: "; then
-      protocol_manager || true
+      protocol_install_menu "$(config_load)" || true
       return 0
     fi
   else
@@ -687,7 +829,7 @@ install_candidate_singbox() {
   fi
   if ! "$candidate" check -c "$next_config"; then
     rm -f "$next_config"
-    err "新内核不接受当前配置，正式文件未替换。"
+    err "新版 sing-box 不接受当前配置，正式文件未替换。"
     return 1
   fi
   sync_user_usage_counters || { rm -f "$next_config"; return 1; }
@@ -695,30 +837,40 @@ install_candidate_singbox() {
   if [ "$had_config" = 1 ]; then
     cp -p "$CONFIG_FILE" "$old_config" || { rm -f "$old_config" "$next_config"; return 1; }
   fi
-  next_bin="$(mktemp "${SINGBOX_BIN}.new.XXXXXX")" || { rm -f "$old_config" "$next_config"; return 1; }
-  old_bin="$(mktemp "${SINGBOX_BIN}.rollback.XXXXXX")" || { rm -f "$next_bin" "$old_config" "$next_config"; return 1; }
-  if [ -x "$SINGBOX_BIN" ]; then
-    had_bin=1
-    cp -p "$SINGBOX_BIN" "$old_bin" || { rm -f "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1; }
-  fi
-  if ! install -m 755 "$candidate" "$next_bin"; then
-    rm -f "$old_bin" "$next_bin" "$old_config" "$next_config"
-    return 1
-  fi
+  old_bin="${SINGBOX_BIN}.rollback.$$"
+  rm -f "$old_bin" "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
   stamp_tmp="$(mktemp "${SINGBOX_VERSION_STAMP}.tmp.XXXXXX")" || {
-    rm -f "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1;
+    rm -f "$old_config" "$next_config"; return 1;
   }
   if ! printf '%s\n' "$tag" > "$stamp_tmp"; then
-    rm -f "$stamp_tmp" "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1
+    rm -f "$stamp_tmp" "$old_config" "$next_config"; return 1
   fi
-  if mv -f "$next_bin" "$SINGBOX_BIN" && mv -f "$next_config" "$CONFIG_FILE" &&
-      prepare_script_runtime && _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
-      mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then
-    if [ "$had_bin" = 1 ]; then
-      mv -f "$old_bin" "${SINGBOX_BIN}.bak" || warn "旧内核保留于 $old_bin"
-    else
-      rm -f "$old_bin"
+
+  # 零拷贝替换：同分区直接 mv 旧版到回滚位、mv 新版到正式位（不额外复制 100MB+ 占用小硬盘）
+  if [ -x "$SINGBOX_BIN" ]; then
+    had_bin=1
+    if ! mv -f "$SINGBOX_BIN" "$old_bin"; then
+      rm -f "$stamp_tmp" "$old_config" "$next_config"
+      return 1
     fi
+  fi
+
+  chmod 755 "$candidate" 2>/dev/null || true
+  local _place_ok=0
+  case "$candidate" in
+    */sb-install.*/*)
+      { mv -f "$candidate" "$SINGBOX_BIN" 2>/dev/null || install -m 755 "$candidate" "$SINGBOX_BIN"; } && _place_ok=1
+      ;;
+    *)
+      install -m 755 "$candidate" "$SINGBOX_BIN" && _place_ok=1
+      ;;
+  esac
+  if [ "$_place_ok" -eq 1 ] &&
+      mv -f "$next_config" "$CONFIG_FILE" &&
+      prepare_script_runtime && _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
+      mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then
+    # 验证成功即释放旧版程序，不在磁盘常驻百兆 .bak
+    rm -f "$old_bin" "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
     if [ "$had_config" = 1 ]; then
       mv -f "$old_config" "${CONFIG_FILE}.bak.upgrade" || warn "旧配置保留于 $old_config"
     else
@@ -730,16 +882,16 @@ install_candidate_singbox() {
     esac
     return 0
   fi
-  err "升级未通过运行检查，正在恢复旧内核及配置。"
-  rm -f "$next_bin" "$next_config" "$stamp_tmp"
+  err "升级未通过运行检查，正在恢复旧版 sing-box 及配置。"
+  rm -f "$next_config" "$stamp_tmp"
   if [ "$had_config" = 1 ]; then
     mv -f "$old_config" "$CONFIG_FILE" || { err "配置回滚失败，备份：$old_config"; return 1; }
   else
     rm -f "$CONFIG_FILE" "$old_config"
   fi
   if [ "$had_bin" = 1 ]; then
-    mv -f "$old_bin" "$SINGBOX_BIN" || { err "内核回滚失败，备份：$old_bin"; return 1; }
-    _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧内核恢复后启动失败，请检查服务日志。"
+    mv -f "$old_bin" "$SINGBOX_BIN" || { err "sing-box 回滚失败，备份：$old_bin"; return 1; }
+    _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧版 sing-box 恢复后启动失败，请检查服务日志。"
   else
     case "$INIT_SYSTEM" in
       systemd) systemctl stop sing-box >/dev/null 2>&1 || true ;;
@@ -969,7 +1121,7 @@ chrony_repair_service() {
 sync_system_time_chrony() {
   require_root
   clear
-  echo -e "${R}--- 一键同步系统时间 ---${NC}"
+  print_rect_title "同步系统时间" 46
   if ! has_cmd chronyc; then
     warn "未检测到 chrony，开始安装..."
     install_pkg chrony || { err "chrony 安装失败。"; pause; return 1; }
@@ -1091,14 +1243,13 @@ _uninstall_core_runtime() {
 uninstall_singbox_keep_config() {
   require_root
   clear
-  print_rect_title "卸载 sing-box"
+  print_rect_title "卸载 sing-box" 46
+  echo -e "  ${C}1.${NC} ${UI_TXT}仅卸载程序（保留配置与用户数据）${NC}"
+  echo -e "  ${R}2.${NC} ${UI_TXT}彻底卸载并清空全部数据${NC}"
+  echo -e "  ${D}0. 返回${NC}"
   echo ""
-  echo -e "  ${C}1.${NC} 仅卸载程序（保留节点配置与用户数据，方便重装）"
-  echo -e "  ${R}2.${NC} 彻底卸载并清空全部数据（删除配置、用户、日志、防火墙规则与脚本）"
-  echo -e "  ${D}0. 返回上一级${NC}"
-  ui_hr
   local mode
-  read -r -p "请选择卸载方式（回车返回）: " mode
+  read -r -p "  请选择卸载方式（回车返回）: " mode
   case "${mode:-}" in
     1)
       echo ""
@@ -1112,7 +1263,7 @@ uninstall_singbox_keep_config() {
       echo ""
       warn "彻底卸载将永久删除所有节点配置、用户与流量记录、TG 配置、日志、端口跳跃规则及本脚本。"
       ask_confirm_yes "输入 yes 确认彻底卸载（回车取消）: " || return 0
-      run_with_spinner "正在清理服务、防火墙规则与全部数据..." _uninstall_core_runtime 0
+      run_with_spinner "正在清理服务、端口跳跃规则与全部数据..." _uninstall_core_runtime 0
       rm -rf /etc/sing-box /etc/sing-box-manager /var/lib/sing-box /var/log/sing-box \
              /var/lock/singbox-manager.lock /var/lock/singbox-tg-agent.lock /var/lock/singbox-tg-agent.lock.d \
              "$SB_SHORTCUT" "$SB_TARGET_SCRIPT" /root/sing-box.sh >/dev/null 2>&1 || true
@@ -1129,18 +1280,28 @@ uninstall_singbox_keep_config() {
 install_and_uninstall_menu() {
   while true; do
     clear
-    print_rect_title "安装 / 更新 / 卸载"
+    local page_title="安装与卸载" core_action_label="安装 sing-box"
+    if singbox_command_exists; then
+      page_title="更新与卸载"
+      core_action_label="更新 sing-box"
+    fi
+    print_rect_title "$page_title" 46
+    ui_thin_hr 46
+    ui_kv_line "脚本版本" "${C}v${SCRIPT_VERSION}${NC}"
     singbox_status_summary
-    ui_hr
-    echo -e "  ${C}1.${NC} 安装或更新 sing-box"
-    echo -e "  ${R}2.${NC} 卸载 sing-box"
-    echo -e "  ${D}0. 返回主菜单${NC}"
-    ui_hr
+    ui_thin_hr 46
+    echo ""
+    echo -e "  ${C}1.${NC} ${UI_TXT}${core_action_label}${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}更新脚本${NC}"
+    echo -e "  ${R}3.${NC} ${UI_TXT}卸载 sing-box${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
     local opt
-    read -r -p "请选择操作（回车返回）: " opt
+    read -r -p "  请选择操作（回车返回）: " opt
     case "${opt:-}" in
       1) install_or_update_singbox || true ;;
-      2) uninstall_singbox_keep_config || true ;;
+      2) update_management_script || true ;;
+      3) uninstall_singbox_keep_config || true ;;
       ""|0|q|Q) return 0 ;;
       *) warn "无效输入：$opt"; sleep 1 ;;
     esac

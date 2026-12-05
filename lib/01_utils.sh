@@ -29,6 +29,49 @@ random_b64_password() {
   [ -n "$value" ] && echo "$value"
 }
 
+# 生成 URL 安全的随机密码（仅含字母与数字，避免 / + = @ : 截断通用链接或对接串）
+random_url_safe_password() {
+  local length="${1:-16}" value="" chunk
+  while [ "${#value}" -lt "$length" ]; do
+    chunk="$(openssl rand -base64 $((length * 2)) 2>/dev/null | tr -dc 'A-Za-z0-9' || true)"
+    if [ -z "$chunk" ]; then
+      chunk="$(head -c $((length * 4)) /dev/urandom 2>/dev/null | tr -dc 'A-Za-z0-9' || true)"
+    fi
+    [ -n "$chunk" ] || break
+    value="${value}${chunk}"
+  done
+  [ "${#value}" -ge "$length" ] && printf '%s\n' "${value:0:$length}"
+}
+
+# URL 解码（纯 awk 实现，兼容 %XX 编码与未编码的存量字符串）
+url_decode() {
+  printf '%s' "${1:-}" | LC_ALL=C awk '
+    BEGIN {
+      for (i = 0; i < 256; i++) ord[sprintf("%02X", i)] = sprintf("%c", i)
+    }
+    {
+      s = $0
+      out = ""
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "%" && i + 2 <= n) {
+          hex = toupper(substr(s, i + 1, 2))
+          if (hex in ord) {
+            out = out ord[hex]
+            i += 3
+            continue
+          }
+        }
+        out = out c
+        i += 1
+      }
+      printf "%s", out
+    }
+  '
+}
+
 run_with_timeout() {
   local seconds="$1"
   shift
@@ -42,17 +85,17 @@ run_with_timeout() {
 download_file() {
   local url="$1" output="$2" connect_timeout="${3:-20}" retry_count="${4:-3}" label="${5:-正在下载}"
   if [ ! -t 1 ] || [ ! -t 2 ]; then
-    curl -fsSL --connect-timeout "$connect_timeout" --retry "$retry_count" "$url" -o "$output" >/dev/null 2>&1
+    curl -fsSL --connect-timeout "$connect_timeout" --speed-limit 1024 --speed-time 20 --retry "$retry_count" "$url" -o "$output" >/dev/null 2>&1
     return $?
   fi
 
   local total tmp_err curl_pid rc size prev_size=0 speed=0 tick=0
-  printf '\r%b⠋%b %s（连接中...）\033[K' "$C" "$NC" "$label" >&2
+  printf '\r  %b⠋%b %s（连接中...）\033[K' "$C" "$NC" "$label" >&2
   total="$(download_file_total_bytes "$url" "$connect_timeout")"
   tmp_err="$(mktemp /tmp/sb-download-err.XXXXXX)" || return 1
   rm -f "$output" >/dev/null 2>&1 || true
 
-  curl -fsSL --connect-timeout "$connect_timeout" --retry "$retry_count" "$url" -o "$output" 2>"$tmp_err" &
+  curl -fsSL --connect-timeout "$connect_timeout" --speed-limit 1024 --speed-time 20 --retry "$retry_count" "$url" -o "$output" 2>"$tmp_err" &
   curl_pid=$!
   while kill -0 "$curl_pid" 2>/dev/null; do
     size="$(file_size_bytes "$output")"
@@ -76,9 +119,9 @@ download_file() {
   clear_download_progress
   if [ "$rc" -eq 0 ]; then
     size="$(file_size_bytes "$output")"
-    printf '%b✓%b %s完成 %b(%s)%b\n' "$G" "$NC" "$label" "$D" "$(format_download_bytes "$size")" "$NC" >&2
+    printf '  %b✓%b %s 完成 %b(%s)%b\n' "$G" "$NC" "$label" "$D" "$(format_download_bytes "$size")" "$NC" >&2
   else
-    printf '%b✗%b %s失败\n' "$R" "$NC" "$label" >&2
+    printf '  %b✗%b %s 失败（网络中断、超时或传输过慢，请稍后重试）\n' "$R" "$NC" "$label" >&2
     if [ -s "$tmp_err" ]; then
       sed 's/^/  /' "$tmp_err" >&2
     fi
@@ -136,13 +179,15 @@ print_download_progress() {
     empty=$((width - filled))
     for ((i=0; i<filled; i++)); do bar+="█"; done
     for ((i=0; i<empty; i++)); do bar+="░"; done
-    printf '\r%b%s%b [%b%s%b] %3d%%  %s / %s%s%s\033[K' \
+    printf '\r  %b%s%b [%b%s%b] %3d%%  %s / %s%s%s\033[K' \
       "$C" "$label" "$NC" "$G" "$bar" "$NC" "$percent" \
       "$(format_download_bytes "$size")" "$(format_download_bytes "$total")" "$speed_txt" "$eta_txt" >&2
   else
     local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
-    printf '\r%b%s%b %s  %s%s\033[K' \
-      "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$(format_download_bytes "$size")" "$speed_txt" >&2
+    local elapsed_txt=""
+    [ "${tick:-0}" -gt 0 ] && elapsed_txt="  已用 ${tick}s"
+    printf '\r  %b%s%b %s  %s%s%s\033[K' \
+      "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$(format_download_bytes "$size")" "$speed_txt" "$elapsed_txt" >&2
   fi
 }
 
@@ -341,22 +386,13 @@ format_host_for_uri() {
   fi
 }
 
-# 统一公网 IP 获取：先读内存/meta.json 缓存，未命中则多源并行竞速（各自独立临时文件，无竞态）
-# 参数：$1=force（传 1 强制刷新）
+# 统一公网 IP 获取：同一次会话复用内存缓存；首次获取实时多源并行竞速，失败再回退 meta.json 兜底
+# 参数：$1=force（传 1 忽略内存缓存强制重查）
 get_public_ip() {
   local force="${1:-0}"
   if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
     echo "$_CACHED_PUBLIC_IP"
     return 0
-  fi
-  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
-    local cached_ip
-    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
-    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
-      _CACHED_PUBLIC_IP="$cached_ip"
-      echo "$cached_ip"
-      return 0
-    fi
   fi
 
   local tmp_dir ip=""
@@ -405,6 +441,15 @@ get_public_ip() {
       [ -n "$meta_json" ] && meta_save "$meta_json" >/dev/null 2>&1 || true
     fi
     echo "$ip"
+  elif [ -s "${META_FILE:-}" ] && has_cmd jq; then
+    local cached_ip
+    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
+    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
+      _CACHED_PUBLIC_IP="$cached_ip"
+      echo "$cached_ip"
+    else
+      echo "IP"
+    fi
   else
     echo "IP"
   fi
@@ -415,14 +460,6 @@ ensure_public_ip_cached() {
   local force="${1:-0}"
   if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
     return 0
-  fi
-  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
-    local cached_ip
-    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
-    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
-      _CACHED_PUBLIC_IP="$cached_ip"
-      return 0
-    fi
   fi
   local ip_out_file
   ip_out_file="$(mktemp /tmp/sb-ip-out.XXXXXX)" || { _CACHED_PUBLIC_IP="$(get_public_ip "$force")"; return 0; }
@@ -443,6 +480,7 @@ ensure_public_ip_cached() {
 
 ask_confirm_yes() {
   local prompt="${1:-输入 yes 确认继续（直接回车取消）: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -451,6 +489,7 @@ ask_confirm_yes() {
 
 ask_confirm_yn() {
   local prompt="${1:-确认继续吗？[y/N]: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -459,15 +498,19 @@ ask_confirm_yn() {
 
 ask_confirm_default_yes() {
   local prompt="${1:-是否继续？[Y/n]: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
   [[ -z "$ans" || "$ans" =~ ^[Yy]$ ]]
 }
 
-is_valid_ymd_date() {
-  local value="${1:-}"
-  [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+# 规范化用户输入日期（支持 YYYY-M-D、YYYY-MM-DD、YYYY/M/D 等，合法时输出补零后的 YYYY-MM-DD）
+normalize_ymd_date() {
+  local value
+  value="$(trim_ws "${1:-}")"
+  value="${value//\//-}"
+  [[ "$value" =~ ^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$ ]] || return 1
   awk -v value="$value" '
     function leap(y) { return (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) }
     function dim(y, m) {
@@ -479,8 +522,32 @@ is_valid_ymd_date() {
       split(value, a, "-")
       y = a[1] + 0; m = a[2] + 0; d = a[3] + 0
       if (y < 1 || m < 1 || m > 12 || d < 1 || d > dim(y, m)) exit 1
+      printf "%04d-%02d-%02d\n", y, m, d
     }
   '
+}
+
+is_valid_ymd_date() {
+  local value="${1:-}"
+  [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+  normalize_ymd_date "$value" >/dev/null
+}
+
+# 零开销 UUID 生成：优先直接读取 Linux 内核 /proc/sys/kernel/random/uuid，避免反复启动 sing-box 主程序
+generate_uuid_fast() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    local u
+    read -r u < /proc/sys/kernel/random/uuid 2>/dev/null || u=""
+    if [ -n "$u" ]; then
+      printf '%s\n' "$u"
+      return 0
+    fi
+  fi
+  if has_cmd uuidgen; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+    return 0
+  fi
+  sing-box generate uuid
 }
 
 is_valid_port() {
@@ -491,6 +558,7 @@ is_valid_port() {
 
 ask_port_or_return() {
   local prompt="$1" default="$2" outvar="$3"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local val
   while true; do
     read -r -p "$prompt" val || return 1
@@ -519,19 +587,28 @@ backup_corrupt_json_file() {
   ts="$(date +%Y%m%d_%H%M%S)"
   backup="${path}.corrupt.${ts}"
   if [ ! -e "$backup" ]; then
-    cp -a "$path" "$backup" 2>/dev/null || true
-    warn "检测到文件格式损坏，已自动备份到：${backup}" >&2
+    if cp -a "$path" "$backup" 2>/dev/null; then
+      warn "检测到文件格式损坏，已自动备份到：${backup}" >&2
+      return 0
+    else
+      err "检测到文件格式损坏，但自动备份失败（请检查磁盘空间或权限）：${path}" >&2
+      return 1
+    fi
   fi
 }
 
 atomic_write_json_file() {
   local target="$1" json="$2" label="${3:-数据文件}"
   local dir tmp_file
+  if [ -z "$json" ] || ! printf '%s' "$json" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    err "${label}内容为空或格式无效，已放弃写入以保护现有数据。"
+    return 1
+  fi
   dir="$(dirname "$target")"
   mkdir -p "$dir" || return 1
   chmod 700 "$dir" 2>/dev/null || true
   tmp_file="$(mktemp "${target}.tmp.XXXXXX")" || return 1
-  if printf '%s\n' "$json" | jq . > "$tmp_file"; then
+  if printf '%s\n' "$json" | jq . > "$tmp_file" && [ -s "$tmp_file" ]; then
     chmod 600 "$tmp_file" 2>/dev/null || true
     if ! mv -f "$tmp_file" "$target"; then
       err "${label}写入失败：${target}"

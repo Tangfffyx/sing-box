@@ -25,8 +25,12 @@ rc-service sing-box start
 wait_singbox_ready '' || { rc-service sing-box status || true; cat /run/sing-box.pid 2>/dev/null || true; timeout 3 "$SINGBOX_BIN" run -c "$CONFIG_FILE" || true; exit 1; }
 old=$(singbox_process_token)
 config_apply "$(jq '.log.level="warn"' "$CONFIG_FILE")"
+jq -e '.log.level == "warn"' "$CONFIG_FILE" >/dev/null
+rc-service sing-box status
+[ "$(singbox_process_token)" = "$old" ]
+_CONFIG_FORCE_RESTART=1 config_apply "$(jq '.log.level="info"' "$CONFIG_FILE")"
 [ "$(singbox_process_token)" != "$old" ]
-echo 'PASS real OpenRC start, config restart and PID verification'
+echo 'PASS real OpenRC start, config hot-reload, force-restart and PID verification'
 printf v1.14.2 > "$SINGBOX_VERSION_STAMP"
 cat > "$T/bad" <<'BAD'
 #!/bin/sh

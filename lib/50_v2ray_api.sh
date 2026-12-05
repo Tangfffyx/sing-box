@@ -36,24 +36,18 @@ ensure_grpcurl() {
   if [ -x "$GRPCURL_BIN" ]; then
     return 0
   fi
-  local asset_pattern tag api api_json tmp_dir download_url
+  local ver="${GRPCURL_PINNED_VERSION:-1.9.3}" asset_name download_url tmp_dir
   case "$(uname -m)" in
-    x86_64) asset_pattern='linux_x86_64.tar.gz' ;;
-    aarch64|arm64) asset_pattern='linux_arm64.tar.gz' ;;
+    x86_64) asset_name="grpcurl_${ver}_linux_x86_64.tar.gz" ;;
+    aarch64|arm64) asset_name="grpcurl_${ver}_linux_arm64.tar.gz" ;;
     *)
       warn "当前架构暂不支持自动下载 grpcurl：$(uname -m)"
       return 1
       ;;
   esac
-  api="https://api.github.com/repos/fullstorydev/grpcurl/releases/latest"
-  api_json="$(curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 "$api" 2>/dev/null || true)"
-  [ -n "$api_json" ] || { warn "未获取到 grpcurl 最新版本。"; return 1; }
-  tag="$(echo "$api_json" | jq -r '.tag_name // empty' 2>/dev/null)" || true
-  [ -n "$tag" ] || { warn "未获取到 grpcurl 最新版本。"; return 1; }
-  download_url="$(echo "$api_json" | jq -r --arg p "$asset_pattern" '.assets[]?.browser_download_url | select(contains($p))' 2>/dev/null | head -n1)" || true
-  [ -n "$download_url" ] || { warn "未找到 grpcurl 适配当前架构的安装包。"; return 1; }
+  download_url="https://github.com/fullstorydev/grpcurl/releases/download/v${ver}/${asset_name}"
   tmp_dir="$(make_disk_tmp_dir sb-install)" || { warn "创建临时目录失败。"; return 1; }
-  if ! download_file "$download_url" "$tmp_dir/grpcurl.tar.gz" 20 3 "下载流量统计组件"; then
+  if ! download_file "$download_url" "$tmp_dir/grpcurl.tar.gz" 20 3 "下载流量统计组件 (v${ver})"; then
     rm -rf "$tmp_dir"
     warn "下载流量统计组件失败。"
     return 1
@@ -125,14 +119,13 @@ query_v2ray_api_uptime() {
 }
 
 query_usage_snapshot() {
-  local before after first last stats monotonic
+  local before after last stats monotonic
   before="$(singbox_process_token)" || return 1
-  first="$(query_v2ray_api_uptime)" || return 1
   stats="$(query_v2ray_api_stats_json)" || return 1
   last="$(query_v2ray_api_uptime)" || return 1
   monotonic="$(awk '{print int($1)}' /proc/uptime)" || return 1
   after="$(singbox_process_token)" || return 1
-  [ "$before" = "$after" ] && [ "$last" -ge "$first" ] || return 1
+  [ "$before" = "$after" ] || return 1
   jq -nc --arg process "$after" --argjson start "$((monotonic - last))" --argjson stats "$stats" \
     '{process:$process, start:$start, stats:$stats}'
 }
@@ -148,7 +141,7 @@ account_usage_snapshot() {
     | (($prev.process // "") != $snap.process or (($prev.start // 0) - $snap.start | fabs) > 2) as $new_epoch
     | (reduce ($snap.stats[]? | select((.name // "")|test("^user>>>.+>>>traffic>>>(uplink|downlink)$"))) as $s
         ({}; ($s.name|capture("^user>>>(?<user>.+)>>>traffic>>>(?<dir>uplink|downlink)$")) as $m
-          | .[$m.user][$m.dir] = ($s.value|tonumber))) as $live
+          | .[$m.user][$m.dir] = (($s.value // 0)|tonumber))) as $live
     | (reduce ($live|to_entries[]) as $item ({};
         business($item.key) as $u
         | ($item.value.uplink // 0) as $up | ($item.value.downlink // 0) as $down
@@ -175,7 +168,19 @@ account_usage_snapshot() {
 }
 
 sync_user_usage_counters() {
-  with_manager_lock _sync_user_usage_counters_body
+  with_manager_lock _sync_user_usage_counters_body || return $?
+  _LAST_USAGE_SYNC_TS="$(date +%s)"
+  return 0
+}
+
+# 交互展示专用短缓存采样：默认 10 秒内复用上次采样结果，避免翻页/切子菜单反复启动 grpcurl 卡顿
+sync_user_usage_counters_cached() {
+  local max_age="${1:-10}" now
+  now="$(date +%s)"
+  if [ -n "${_LAST_USAGE_SYNC_TS:-}" ] && [ $((now - _LAST_USAGE_SYNC_TS)) -ge 0 ] && [ $((now - _LAST_USAGE_SYNC_TS)) -lt "$max_age" ]; then
+    return 0
+  fi
+  sync_user_usage_counters
 }
 
 _sync_user_usage_counters_body() {

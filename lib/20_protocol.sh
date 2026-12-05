@@ -191,10 +191,10 @@ choose_tls_domain() {
   if [ "$mode" = "reality" ]; then
     ui_echo "  ${C}1.${NC} 自动测速选择推荐域名（推荐，真实握手测速）"
     ui_echo "  ${C}2.${NC} 手动输入域名"
-    read -r -p "请选择域名填写方式（回车默认 1）: " choice
+    read -r -p "  请选择域名填写方式（回车默认 1）: " choice
     case "${choice:-1}" in
       2)
-        read -r -p "请输入${proto_label}域名（回车返回）: " manual
+        read -r -p "  请输入${proto_label}域名（回车返回）: " manual
         manual="$(trim_ws "${manual:-}")"
         if [ -z "$manual" ]; then
           warn "输入无效，已返回上一级。"
@@ -230,7 +230,7 @@ choose_tls_domain() {
     # 自签证书协议无需真实握手，直接随机挑选一个推荐域名或允许手动输入
     local suggested
     suggested="$(random_pick_tls_domain)"
-    read -r -p "伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
+    read -r -p "  伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
     manual="$(trim_ws "${manual:-}")"
     [ -n "$manual" ] || manual="$suggested"
     param_echo "SNI" "$manual"
@@ -295,7 +295,7 @@ build_vless_reality_inbound() {
   local port="$1" sni="$2" priv="$3" sid="$4"
   local entry_key uuid sid_json
   entry_key="$(entry_key_from_parts vless-reality "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   if [ -n "$sid" ]; then
     sid_json="[\"$sid\"]"
   else
@@ -326,7 +326,7 @@ build_anytls_inbound() {
   local port="$1" sni="$2" pass="${3:-}"
   local entry_key crt key
   entry_key="$(entry_key_from_parts anytls "$port")"
-  [ -n "$pass" ] || pass="$(random_b64_password 16)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "anytls" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
   jq -n --arg tag "$entry_key" --arg pass "$pass" --arg sni "$sni" --arg crt "$crt" --arg key "$key" --argjson port "$port" '
@@ -340,8 +340,7 @@ build_anytls_inbound() {
         "enabled":true,
         "server_name":$sni,
         "certificate_path":$crt,
-        "key_path":$key,
-        "alpn":["h2","http/1.1"]
+        "key_path":$key
       }
     }
   '
@@ -371,7 +370,7 @@ build_trojan_inbound() {
   local port="$1" sni="$2" pass="${3:-}"
   local entry_key crt key
   entry_key="$(entry_key_from_parts trojan "$port")"
-  [ -n "$pass" ] || pass="$(random_b64_password 16)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "trojan" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
   jq -n --arg tag "$entry_key" --arg pass "$pass" --arg sni "$sni" --arg crt "$crt" --arg key "$key" --argjson port "$port" '
@@ -384,7 +383,6 @@ build_trojan_inbound() {
       "tls":{
         "enabled":true,
         "server_name":$sni,
-        "alpn":["h2","http/1.1"],
         "certificate_path":$crt,
         "key_path":$key
       }
@@ -396,7 +394,7 @@ build_vmess_ws_inbound() {
   local port="$1" listen="$2" path="$3"
   local entry_key uuid
   entry_key="$(entry_key_from_parts vmess-ws "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   jq -n --arg tag "$entry_key" --arg uuid "$uuid" --arg listen "$listen" --arg path "$path" --argjson port "$port" '
     {
       "type":"vmess",
@@ -404,7 +402,7 @@ build_vmess_ws_inbound() {
       "listen":$listen,
       "listen_port":$port,
       "users":[{"name":$tag,"uuid":$uuid,"alterId":0}],
-      "transport":{"type":"ws","path":$path,"max_early_data":2048,"early_data_header_name":"Sec-WebSocket-Protocol"}
+      "transport":{"type":"ws","path":$path}
     }
   '
 }
@@ -413,7 +411,7 @@ build_vless_ws_inbound() {
   local port="$1" listen="$2" path="$3"
   local entry_key uuid
   entry_key="$(entry_key_from_parts vless-ws "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   jq -n --arg tag "$entry_key" --arg uuid "$uuid" --arg listen "$listen" --arg path "$path" --argjson port "$port" '
     {
       "type":"vless",
@@ -421,7 +419,7 @@ build_vless_ws_inbound() {
       "listen":$listen,
       "listen_port":$port,
       "users":[{"name":$tag,"uuid":$uuid}],
-      "transport":{"type":"ws","path":$path,"max_early_data":2048,"early_data_header_name":"Sec-WebSocket-Protocol"}
+      "transport":{"type":"ws","path":$path}
     }
   '
 }
@@ -430,8 +428,8 @@ build_tuic_inbound() {
   local port="$1" sni="$2" pass="${3:-}"
   local entry_key uuid crt key
   entry_key="$(entry_key_from_parts tuic "$port")"
-  uuid="$(sing-box generate uuid)"
-  [ -n "$pass" ] || pass="$(random_b64_password 12)"
+  uuid="$(generate_uuid_fast)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "tuic" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
   jq -n --arg tag "$entry_key" --arg uuid "$uuid" --arg pass "$pass" --arg sni "$sni" --arg crt "$crt" --arg key "$key" --argjson port "$port" '
@@ -455,9 +453,9 @@ build_hysteria2_inbound() {
     ""|salamander|gecko) ;;
     *) err "不支持的 Hysteria2 混淆类型：$obfs_type（仅支持 salamander/gecko/不启用）。"; return 1 ;;
   esac
-  [ -n "$pass" ] || pass="$(random_b64_password 16)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   if [ -n "$obfs_type" ]; then
-    [ -n "$obfs_pass" ] || obfs_pass="$(random_b64_password 16)"
+    [ -n "$obfs_pass" ] || obfs_pass="$(random_url_safe_password 16)"
   fi
   tls_cert_for_prefix "hy2" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
@@ -483,7 +481,7 @@ build_socks_inbound() {
   local port="$1" password="${2:-}"
   local entry_key
   entry_key="$(entry_key_from_parts socks "$port")"
-  [ -n "$password" ] || password="$(random_b64_password 12)"
+  [ -n "$password" ] || password="$(random_url_safe_password 16)"
   jq -n --arg tag "$entry_key" --arg password "$password" --argjson port "$port" '
     {
       "type":"socks",
@@ -504,22 +502,25 @@ build_user_object_from_inbound() {
   case "$inbound_type" in
     vless)
       if echo "$inbound" | jq -e '.tls.reality.enabled == true' >/dev/null 2>&1; then
-        jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid,flow:"xtls-rprx-vision"}'
+        jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" '{name:$name,uuid:$uuid,flow:"xtls-rprx-vision"}'
       else
-        jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid}'
+        jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" '{name:$name,uuid:$uuid}'
       fi
       ;;
     vmess)
-      jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid,alterId:0}'
+      jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" '{name:$name,uuid:$uuid,alterId:0}'
       ;;
-    shadowsocks|anytls|trojan|hysteria2)
+    shadowsocks)
       jq -n --arg name "$full_name" --arg pass "$(random_b64_password 16)" '{name:$name,password:$pass}'
       ;;
+    anytls|trojan|hysteria2)
+      jq -n --arg name "$full_name" --arg pass "$(random_url_safe_password 16)" '{name:$name,password:$pass}'
+      ;;
     tuic)
-      jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" --arg pass "$(random_b64_password 12)" '{name:$name,uuid:$uuid,password:$pass}'
+      jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" --arg pass "$(random_url_safe_password 16)" '{name:$name,uuid:$uuid,password:$pass}'
       ;;
     socks)
-      jq -n --arg username "$full_name" --arg pass "$(random_b64_password 12)" '{username:$username,password:$pass}'
+      jq -n --arg username "$full_name" --arg pass "$(random_url_safe_password 16)" '{username:$username,password:$pass}'
       ;;
     *)
       return 1

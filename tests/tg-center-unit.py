@@ -69,6 +69,89 @@ class TestTgCenterBot(unittest.TestCase):
         with open(self.cfg_path, "r", encoding="utf-8") as f:
             self.assertEqual(json.load(f), payload)
 
+    def test_parse_expire_input_padding(self):
+        self.assertEqual(self.bot.parse_expire_input("0"), "0")
+        self.assertEqual(self.bot.parse_expire_input("2026-12-5"), "2026-12-05")
+        self.assertEqual(self.bot.parse_expire_input("2026/6/5"), "2026-06-05")
+        self.assertIsNone(self.bot.parse_expire_input("2026-02-30"))
+
+    def test_admin_alerts_and_per_vps_offline_mute(self):
+        sent = []
+        orig_send = self.bot.send_message
+        self.bot.send_message = lambda cid, text, keyboard=None: (sent.append((cid, text)), {"ok": True})[1]
+        try:
+            cfg = {
+                "admin_chat_ids": ["1001"],
+                "reports": {
+                    "v1": {"vps_id": "v1", "vps_name": "主力香港", "received_at": 1000},
+                    "v2": {"vps_id": "v2", "vps_name": "抢占日本", "received_at": 1000},
+                },
+                "vps_settings": {"v2": {"offline_notify": False}},
+                "notify_state": {},
+            }
+            self.bot.save_config(cfg)
+            # 超过 15 分钟失联：v1 报警，v2 已单机静音不报
+            count = self.bot.check_offline_nodes_once(now=3000)
+            self.assertEqual(count, 1)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("主力香港", sent[0][1])
+            # 重复巡检不刷屏
+            self.assertEqual(self.bot.check_offline_nodes_once(now=3100), 0)
+            # v1 恢复上报：触发恢复通知 + 用户超流量停用提醒
+            cfg_now = self.bot.load_config()
+            report_v1 = {
+                "vps_id": "v1",
+                "vps_name": "主力香港",
+                "users": [
+                    {"username": "hann", "enabled": False, "disabled_reason": "quota_exceeded", "quota_gb": 10, "used_up_bytes": 11 * 1024**3, "used_down_bytes": 0, "manual_added_bytes": 0, "last_reset_period": "2026-12", "expire_at": "0"}
+                ],
+            }
+            self.bot.evaluate_reminders(cfg_now, report_v1)
+            self.assertTrue(any("恢复在线" in t and "主力香港" in t for _, t in sent))
+            self.assertTrue(any("超流量停用" in t and "hann" in t for _, t in sent))
+        finally:
+            self.bot.send_message = orig_send
+
+    def test_vps_event_wakeup(self):
+        ev = self.bot.get_vps_event("v-wake")
+        ev.clear()
+        self.assertFalse(ev.is_set())
+        self.bot.notify_vps_task("v-wake")
+        self.assertTrue(ev.is_set())
+
+    def test_extract_bind_token_from_link_or_start(self):
+        self.assertEqual(self.bot.extract_bind_token_from_text("/start bind_abc123"), "abc123")
+        self.assertEqual(
+            self.bot.extract_bind_token_from_text("https://t.me/my_sb_bot?start=bind_xyz_789"),
+            "xyz_789",
+        )
+        self.assertEqual(self.bot.extract_bind_token_from_text("bind_raw01"), "raw01")
+        self.assertIsNone(self.bot.extract_bind_token_from_text("/start"))
+        self.assertIsNone(self.bot.extract_bind_token_from_text("hello"))
+
+    def test_remove_offline_vps_and_unbound_text(self):
+        rendered = []
+        orig_render = self.bot.render_page
+        self.bot.render_page = lambda cid, text, kb=None, mid=None: rendered.append((text, kb))
+        try:
+            self.bot.render_unbound_user_state(123)
+            self.assertIn("生成绑定链接后发送到此", rendered[-1][0])
+
+            cfg = {
+                "reports": {"dead1": {"vps_id": "dead1", "vps_name": "旧测试机", "received_at": 100, "users": []}},
+                "vps_settings": {"dead1": {"offline_notify": False}},
+                "notify_state": {"admin:offline:dead1": 2000},
+            }
+            self.bot.save_config(cfg)
+            self.assertTrue(self.bot.is_report_offline(cfg["reports"]["dead1"], now=3000))
+            self.bot.do_remove_vps(123, "dead1")
+            after = self.bot.load_config()
+            self.assertNotIn("dead1", after.get("reports") or {})
+            self.assertNotIn("dead1", after.get("vps_settings") or {})
+            self.assertNotIn("admin:offline:dead1", after.get("notify_state") or {})
+        finally:
+            self.bot.render_page = orig_render
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestTgCenterBot)

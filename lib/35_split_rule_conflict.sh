@@ -152,10 +152,10 @@ split_rule_overview_lines() {
   ' 2>/dev/null)" || combined='[]'
   count="$(echo "$combined" | jq 'length' 2>/dev/null)" || count=0
   if [ "$count" -eq 0 ]; then
-    echo "分流总览：暂无规则"
+    echo "直连节点分流：暂无规则"
     return 0
   fi
-  echo "分流总览：（共 ${count} 条）"
+  echo "直连节点分流：（共 ${count} 条）"
   sorted="$(echo "$combined" | jq -r '
     def preset_index($file):
       if   $file == "geosite-category-ai-!cn.srs" then 0
@@ -179,7 +179,7 @@ split_rule_overview_lines() {
       relay:*) arrow="落地机 ${dest#relay:}" ;;
       *)       arrow="$dest" ;;
     esac
-    padded="$(pad_display_text "$display" 22)"
+    padded="$(pad_display_text "$display" 24)"
     printf '  %s → %s\n' "$padded" "$arrow"
   done <<< "$sorted"
 }

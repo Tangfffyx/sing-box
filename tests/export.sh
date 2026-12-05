@@ -14,3 +14,42 @@ link=$(printf '%s\n' "$result"|sed -n 's/.*ss:\/\/\([^@]*\)@.*/\1/p')
 [ "$(printf '%s' "$link"|openssl base64 -d -A)" = "2022-blake3-aes-128-gcm:$key:$key" ]
 ! printf '%s\n' "$result" | grep -q 'Surge:'
 echo 'PASS SS2022 equal server/user keys export both password components (no Surge)'
+
+# Hysteria2 自签链接包含 insecure=1、端口跳跃走 mport，且保留字符按规范编码
+hy2_link="$(build_v2rayn_hysteria2_link "127.0.0.1" "443" "ab/cd+ef" "www.bing.com" "gecko" "obfs123" "hy2-443" "42310-45545")"
+printf '%s\n' "$hy2_link" | grep -q 'insecure=1'
+printf '%s\n' "$hy2_link" | grep -q 'hysteria2://ab%2Fcd%2Bef@127.0.0.1:443/'
+printf '%s\n' "$hy2_link" | grep -q 'mport=42310-45545'
+
+# AnyTLS / Trojan / TUIC 通用链接规范检查
+anytls_link="$(build_v2rayn_anytls_link "127.0.0.1" "443" "pass123" "www.bing.com" "anytls-443")"
+printf '%s\n' "$anytls_link" | grep -q 'insecure=1'
+! printf '%s\n' "$anytls_link" | grep -q 'alpn='
+trojan_link="$(build_v2rayn_trojan_link "127.0.0.1" "443" "pass123" "www.bing.com" "trojan-443")"
+! printf '%s\n' "$trojan_link" | grep -q 'alpn='
+tuic_link="$(build_v2rayn_tuic_link "127.0.0.1" "443" "11111111-1111-1111-1111-111111111111" "pass123" "www.bing.com" "tuic-443")"
+printf '%s\n' "$tuic_link" | grep -q 'udp_relay_mode=native'
+
+# SOCKS5 对接串对含 / 的存量密码进行 URL 编码，且解码还原一致
+socks_uri="$(build_socks_pairing_uri "127.0.0.1" "1080" "socks-1080" "p/w+1=2")"
+printf '%s\n' "$socks_uri" | grep -q '^socks5://socks-1080:p%2Fw%2B1%3D2@127.0.0.1:1080$'
+[ "$(url_decode 'p%2Fw%2B1%3D2')" = "p/w+1=2" ]
+
+# 管理员传 admin 能正常导出（与首页一致），且缺失 Reality 公钥不输出 PUBLIC_KEY_MISSING
+config_load() {
+  jq -nc --arg key "$key" '{
+    inbounds:[
+      {type:"shadowsocks",tag:"ss-443",listen_port:443,method:"2022-blake3-aes-128-gcm",password:$key,users:[{name:"ss-443",password:$key}]},
+      {type:"vless",tag:"reality-8443",listen_port:8443,users:[{name:"reality-8443",uuid:"11111111-1111-1111-1111-111111111111",flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:"www.microsoft.com",reality:{enabled:true,short_id:["abcd1234"]}}}
+    ],
+    route:{rules:[]},
+    outbounds:[]
+  }'
+}
+meta_load() { echo '{}'; }
+user_db_exists() { return 1; }
+admin_out="$(export_configs admin)"
+printf '%s\n' "$admin_out" | grep -q 'ss://'
+! printf '%s\n' "$admin_out" | grep -q 'PUBLIC_KEY_MISSING'
+printf '%s\n' "$admin_out" | grep -q '缺少 Reality 公钥'
+echo 'PASS HY2 insecure=1, SOCKS5 URI encoding, admin export & missing Reality pubkey guard'

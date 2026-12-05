@@ -18,13 +18,17 @@ warp_hr() {
 warp_meta_json() {
   meta_load | jq -c '
     (.warp // {mode:"off", rules:[]})
-    | .mode = (if (.mode // "off") == "rules" then "rules" else "off" end)
+    | .mode = (if (.mode // "off") == "all" then "all" elif (.mode // "off") == "rules" then "rules" else "off" end)
     | .rules = [
         (.rules // [])[]?
         | select((.file // "") != "")
         | .tag = ("relay-" + ((.file // "" | sub("\\.srs$"; "")) | gsub("[^A-Za-z0-9_-]"; "-")))
       ]
   '
+}
+
+warp_mode_now() {
+  warp_meta_json | jq -r '.mode // "off"' 2>/dev/null || echo "off"
 }
 
 warp_meta_rules_json() {
@@ -41,7 +45,7 @@ warp_meta_save_obj() {
 warp_meta_save_rules_obj() {
   local warp_json="$1"
   warp_json="$(echo "$warp_json" | jq '
-    .mode = (if ((.rules // []) | length) > 0 then "rules" else "off" end)
+    .mode = (if (.mode // "off") == "all" then "all" elif ((.rules // []) | length) > 0 then "rules" else "off" end)
     | .rules = (.rules // [])
   ')" || return 1
   warp_meta_save_obj "$warp_json"
@@ -50,7 +54,7 @@ warp_meta_save_rules_obj() {
 warp_meta_normalize_obj() {
   local warp_json="$1"
   echo "$warp_json" | jq -c '
-    .mode = (if ((.rules // []) | length) > 0 then "rules" else "off" end)
+    .mode = (if (.mode // "off") == "all" then "all" elif ((.rules // []) | length) > 0 then "rules" else "off" end)
     | .rules = (.rules // [])
   '
 }
@@ -195,10 +199,11 @@ warp_enable_native_account() {
   warp_json="$(warp_meta_json)"
   warp_json="$(printf '%s' "$warp_json" | jq --argjson acc "$acc_json" '.account = $acc')" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
-  # 若已有分流规则，立即把出站切换并应用到 sing-box；否则先保存凭证
-  local r_cnt
+  # 若已有分流规则或处于全局模式，立即把出站切换并应用到 sing-box；否则先保存凭证
+  local r_cnt w_mode
   r_cnt="$(printf '%s' "$warp_json" | jq '(.rules // []) | length')"
-  if [ "${r_cnt:-0}" -gt 0 ]; then
+  w_mode="$(printf '%s' "$warp_json" | jq -r '.mode // "off"')"
+  if [ "$w_mode" = "all" ] || [ "${r_cnt:-0}" -gt 0 ]; then
     warp_apply_meta_json_state "$meta_json" || return 1
   else
     meta_save "$meta_json" || return 1
@@ -212,7 +217,7 @@ warp_set_custom_endpoint_menu() {
   cur_host="$(meta_load | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
   cur_port="$(meta_load | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
   echo -e "  当前 Endpoint：${C}${cur_host}:${cur_port}${NC}"
-  read -r -p "请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
+  read -r -p "  请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
   raw="$(trim_ws "${raw:-}")"
   [ -n "$raw" ] || return 0
   if [[ "$raw" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
@@ -258,7 +263,8 @@ warp_rule_add_meta_to_json() {
   tag="$(warp_rule_tag_for_file "$file")"
   url="$(warp_rule_url_for_file "$file")"
   echo "$warp_json" | jq --arg name "$name" --arg file "$file" --arg tag "$tag" --arg url "$url" '
-    .rules = ((.rules // []) + [{name:$name,file:$file,tag:$tag,url:$url}])
+    .mode = "rules"
+    | .rules = ((.rules // []) + [{name:$name,file:$file,tag:$tag,url:$url}])
     | .rules |= unique_by(.tag)
   '
 }
@@ -329,11 +335,11 @@ warp_init_env() {
 warp_require_singbox() {
   has_cmd sing-box || {
     err "尚未安装 sing-box，无法写入 WARP 分流规则。"
-    warn "请先在主菜单进入「7. 安装与卸载」安装 sing-box。"
+    warn "请先在主菜单进入「安装与卸载」安装 sing-box。"
     pause
     return 1
   }
-  config_ensure_exists
+  config_ensure_exists || { pause; return 1; }
   ensure_manager_file_permissions
 }
 
@@ -485,7 +491,8 @@ warp_config_project_json() {
                       address: ($acc.endpoint_host // "engage.cloudflareclient.com"),
                       port: ($acc.endpoint_port // 2408),
                       public_key: $acc.peer_public_key,
-                      allowed_ips: ["0.0.0.0/0", "::/0"]
+                      allowed_ips: ["0.0.0.0/0", "::/0"],
+                      persistent_keepalive_interval: 25
                     }
                     + (if (($acc.reserved // []) | length) == 3 then {reserved: $acc.reserved} else {} end)
                   )
@@ -503,11 +510,11 @@ warp_config_project_json() {
 }
 
 warp_apply_meta_json_state() {
-  local meta_json="$1" json warp_json rules_json ready port acc_json projected rebuilt
+  local meta_json="$1" json warp_json rules_json ready port acc_json projected rebuilt w_mode
   warp_require_singbox || return 1
   warp_json="$(echo "$meta_json" | jq -c '
     (.warp // {mode:"off", rules:[]})
-    | .mode = (if (.mode // "off") == "rules" then "rules" else "off" end)
+    | .mode = (if (.mode // "off") == "all" then "all" elif (.mode // "off") == "rules" then "rules" else "off" end)
     | .rules = [
         (.rules // [])[]?
         | select((.file // "") != "")
@@ -516,7 +523,12 @@ warp_apply_meta_json_state() {
   ')" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
   json="$(config_load)"
-  rules_json="$(echo "$warp_json" | jq -c '[.rules[]? | select((.tag // "") != "" and (.file // "") != "")] | unique_by(.tag)')" || return 1
+  w_mode="$(echo "$warp_json" | jq -r '.mode // "off"')"
+  if [ "$w_mode" = "rules" ]; then
+    rules_json="$(echo "$warp_json" | jq -c '[.rules[]? | select((.tag // "") != "" and (.file // "") != "")] | unique_by(.tag)')" || return 1
+  else
+    rules_json='[]'
+  fi
   ready=false
   port=0
   acc_json="$(warp_account_from_meta "$meta_json")"
@@ -529,7 +541,40 @@ warp_apply_meta_json_state() {
   fi
   projected="$(warp_config_project_json "$json" "$rules_json" "$ready" "$port" "$acc_json")" || return 1
   rebuilt="$(route_rebuild "$projected" "$meta_json")" || return 1
-  _CONFIG_APPLY_QUIET_OK=1 _CONFIG_SKIP_USAGE_SYNC=1 config_and_meta_apply "$rebuilt" "$meta_json"
+  _warp_apply_quiet() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+  run_with_spinner "正在应用 WARP 分流配置..." _warp_apply_quiet "$rebuilt" "$meta_json"
+}
+
+warp_toggle_all_mode() {
+  local meta_json warp_json cur_mode r_cnt
+  warp_require_singbox || return 1
+  cur_mode="$(warp_mode_now)"
+  if [ "$cur_mode" = "all" ]; then
+    meta_json="$(meta_load)"
+    warp_json="$(warp_meta_json)"
+    r_cnt="$(printf '%s' "$warp_json" | jq '(.rules // []) | length')"
+    if [ "${r_cnt:-0}" -gt 0 ]; then
+      warp_json="$(printf '%s' "$warp_json" | jq '.mode = "rules"')" || return 1
+    else
+      warp_json="$(printf '%s' "$warp_json" | jq '.mode = "off"')" || return 1
+    fi
+    meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+    warp_apply_meta_json_state "$meta_json" || { pause; return 1; }
+    if [ "${r_cnt:-0}" -gt 0 ]; then
+      ui_flash_ok "已关闭全部流量走 WARP，恢复按网站分流。"
+    else
+      ui_flash_ok "已关闭全部流量走 WARP，恢复直连。"
+    fi
+    return 0
+  fi
+
+  warp_require_wireproxy_ready || return 1
+  meta_json="$(meta_load)"
+  warp_json="$(warp_meta_json | jq '.mode = "all"')" || return 1
+  meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+  warp_apply_meta_json_state "$meta_json" || { pause; return 1; }
+  ui_flash_ok "已开启全部出口流量走 WARP（已有中转规则仍优先生效）。"
+  return 0
 }
 
 warp_apply_current_state() {
@@ -552,9 +597,10 @@ warp_require_wireproxy_ready() {
 }
 
 warp_add_preset_rules() {
-  local raw="$1" picks=() names=() files=() pick item name file files_json meta_json relay_json warp_json
+  local raw="$1" picks=() names=() files=() pick item name file files_json meta_json relay_json warp_json was_all=0
   warp_require_singbox || return 1
   warp_require_wireproxy_ready || return 1
+  [ "$(warp_mode_now)" = "all" ] && was_all=1
   mapfile -t picks < <(parse_plus_selections "$raw")
   [ "${#picks[@]}" -gt 0 ] || return 1
   for pick in "${picks[@]}"; do
@@ -586,21 +632,24 @@ warp_add_preset_rules() {
   meta_json="$(relay_meta_replace_in_meta_json "$meta_json" "$relay_json")" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
   warp_apply_meta_json_state "$meta_json" || return 1
-  ok "WARP 分流规则已应用。"
-  pause
+  if [ "$was_all" -eq 1 ]; then
+    ui_flash_ok "原为全部流量走 WARP（无需单独添加），已切回按网站分流并应用所选规则。"
+  else
+    ui_flash_ok "WARP 分流规则已应用。"
+  fi
 }
 
 warp_custom_rule_menu() {
-  local raw file name files_json meta_json relay_json warp_json
+  local raw file name files_json meta_json relay_json warp_json was_all=0
   warp_require_singbox || return 1
   warp_require_wireproxy_ready || return 1
+  [ "$(warp_mode_now)" = "all" ] && was_all=1
   clear
-  print_rect_title "自定义网站规则"
-  echo "请先在以下页面查找规则名："
-  echo "$WARP_RULE_LOOKUP_URL"
-  echo
-  echo "例如：openai 或 geosite-openai 或 geosite-openai.srs"
-  read -r -p "请输入规则名（回车返回）：" raw
+  print_rect_title "自定义网站规则" 50
+  echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将走 WARP。${NC}"
+  echo -e "  ${D}规则列表：${WARP_RULE_LOOKUP_URL}${NC}"
+  echo ""
+  read -r -p "  请输入规则名（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   file="$(warp_normalize_rule_file "$raw")" || { pause; return 1; }
   if ! warp_validate_rule_file "$file"; then
@@ -621,8 +670,11 @@ warp_custom_rule_menu() {
   meta_json="$(relay_meta_replace_in_meta_json "$meta_json" "$relay_json")" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
   warp_apply_meta_json_state "$meta_json" || return 1
-  ok "自定义 WARP 分流已添加：$file"
-  pause
+  if [ "$was_all" -eq 1 ]; then
+    ui_flash_ok "原为全部流量走 WARP（无需单独添加），已切回按网站分流并添加：$file"
+  else
+    ui_flash_ok "自定义 WARP 分流已添加：$file"
+  fi
 }
 
 warp_rules_delete_menu() {
@@ -634,16 +686,15 @@ warp_rules_delete_menu() {
   [ "$count" -gt 0 ] || { warn "当前没有可删除的 WARP 分流。"; pause; return 0; }
 
   clear
-  print_rect_title "删除 WARP 分流"
-  warp_hr
-  echo "当前分流至 WARP 的服务："
+  print_rect_title "删除分流规则" 50
+  echo -e "  ${D}当前分流至 WARP 的服务：${NC}"
   warp_rules_print_numbered
-  warp_hr
-  echo -e "  ${C}99.${NC} 删除全部分流"
-  echo -e "  ${R}0.${NC} 返回上一级"
-  echo
-  echo "多个编号用+连接，例如：1+3"
-  read -r -p "请输入要删除的编号：" raw
+  echo ""
+  echo -e "  ${R}99.${NC} ${UI_TXT}删除全部分流${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
+  read -r -p "  请输入要删除的编号（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   [ "$raw" = "0" ] && return 0
 
@@ -683,90 +734,100 @@ warp_rules_delete_menu() {
 }
 
 warp_print_header() {
-  print_rect_title "WARP 分流管理"
-  echo -e "  ${C}说明：${NC}让指定网站（如 ChatGPT、Netflix）改走 Cloudflare IP，其他流量不受影响。"
-  echo -e "  ${D}      使用 sing-box 原生内置 WireGuard 出站，无需安装第三方脚本。${NC}"
-  warp_hr
+  print_rect_title "WARP 分流" 54
+  echo -e "  ${D}说明：让指定网站或全部出口流量改走 Cloudflare IP，其他流量不受影响。${NC}"
+  echo ""
 }
 
 warp_print_status() {
-  if warp_native_ready; then
+  local w_mode
+  w_mode="$(warp_mode_now)"
+  ui_thin_hr 54
+  if [ "$w_mode" = "all" ]; then
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
     ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
-    echo -e "  ${D}WARP 状态：${NC}${G}● 内置原生 WARP 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    ui_kv_line "当前状态" "${G}● 全部出口流量走 WARP${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    echo -e "            ${D}所有直连出口已走 WARP，无需单独添加；选下方网站将切回按网站分流。${NC}"
+  elif warp_native_ready; then
+    local ep_host ep_port
+    ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
+    ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
+    ui_kv_line "当前状态" "${G}● 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
     if warp_wireproxy_ready; then
-      echo -e "  ${Y}! 提示：已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
+      echo -e "            ${Y}! 已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
     fi
   elif warp_wireproxy_ready; then
-    echo -e "  ${D}WARP 状态：${NC}${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display)) — 可按 9 一键切换为内置 WARP${NC}"
+    ui_kv_line "当前状态" "${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display))${NC}"
   else
-    echo -e "  ${D}WARP 状态：${NC}${D}○ 未启用（选择下方网站将自动注册，或按 9 手动启用）${NC}"
+    ui_kv_line "当前状态" "${D}○ 未开启（选择下方任意项将自动配置）${NC}"
   fi
   echo ""
-  split_rule_overview_lines
-  warp_hr
+  split_rule_overview_lines | sed 's/^/  /'
+  ui_thin_hr 54
+  echo ""
+}
+
+warp_advanced_menu() {
+  clear
+  print_rect_title "WARP 高级设置" 50
+  echo -e "  ${D}说明：若默认连接不稳定，可更换 Cloudflare 优选地址或重新注册免费凭证。${NC}"
+  echo ""
+  echo -e "  ${C}1.${NC} ${UI_TXT}修改 WARP 连接地址（优选 IP:端口）${NC}"
+  echo -e "  ${C}2.${NC} ${UI_TXT}重新注册免费 WARP 凭证${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  local w_sub
+  read -r -p "  请选择（回车返回）: " w_sub
+  case "$(trim_ws "${w_sub:-}")" in
+    1) warp_set_custom_endpoint_menu || true ;;
+    2)
+      if warp_enable_native_account; then
+        ui_flash_ok "已重新注册 WARP 凭证。"
+      else
+        pause
+      fi
+      ;;
+  esac
 }
 
 warp_manager_menu() {
-  local act count
+  local act count w_mode
   warp_init_env || { pause; return 0; }
   while true; do
     clear
     warp_print_header
     warp_print_status
     count="$(warp_rules_count)"
+    w_mode="$(warp_mode_now)"
 
-    echo -e "  ${C}1.${NC} AI 服务 ${D}(ChatGPT / Claude / Gemini)${NC}"
-    echo -e "  ${C}2.${NC} Google"
-    echo -e "  ${C}3.${NC} Netflix"
-    echo -e "  ${C}4.${NC} Disney+"
-    echo -e "  ${C}5.${NC} YouTube"
-    echo -e "  ${C}6.${NC} TikTok"
-    echo -e "  ${C}7.${NC} 自定义网站规则"
+    echo -e "  ${C}1.${NC} ${UI_TXT}AI 服务${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}Google${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}Netflix${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}Disney+${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}YouTube${NC}"
+    echo -e "  ${C}6.${NC} ${UI_TXT}TikTok${NC}"
+    echo -e "  ${C}7.${NC} ${UI_TXT}自定义网站规则${NC}"
     if [ "$count" -gt 0 ]; then
-      echo -e "  ${R}8.${NC} 删除分流规则"
+      echo -e "  ${R}8.${NC} ${UI_TXT}删除分流规则${NC}"
     fi
-    if warp_native_ready; then
-      echo -e "  ${C}9.${NC} 修改 WARP Endpoint / 重新注册凭证"
+    if [ "$w_mode" = "all" ]; then
+      echo -e "  ${Y}9.${NC} ${UI_TXT}关闭全部流量走 WARP${NC}"
     else
-      echo -e "  ${G}9.${NC} 一键启用内置 WARP（自动向 Cloudflare 注册免费凭证）"
+      echo -e "  ${G}9.${NC} ${UI_TXT}全部出口流量走 WARP${NC}"
     fi
-    echo -e "  ${D}0. 返回主菜单${NC}"
-    ui_hr
-    echo -e "  ${D}提示：1-6 支持多选（支持 +、逗号或空格，如 1+3 或 1 3）${NC}"
-    read -r -p "请选择操作（回车返回）: " act
+    echo -e "  ${D}e. 高级设置${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
+    echo -e "  ${D}提示：1-6 支持多选（如 1+3）${NC}"
+    read -r -p "  请选择操作（回车返回）: " act
     act="$(trim_ws "${act:-}")"
     case "$act" in
       0|q|Q|"") return 0 ;;
       7) warp_custom_rule_menu || true ;;
       8) [ "$count" -gt 0 ] && warp_rules_delete_menu || { warn "当前没有可删除的分流规则。"; sleep 1; } ;;
-      9)
-        if warp_native_ready; then
-          echo ""
-          echo -e "  ${C}1.${NC} 自定义 Endpoint 地址（优选 IP:端口）"
-          echo -e "  ${C}2.${NC} 重新注册新的免费 WARP 凭证"
-          echo -e "  ${D}0. 返回${NC}"
-          local w_sub
-          read -r -p "请选择（回车返回）: " w_sub
-          case "$(trim_ws "${w_sub:-}")" in
-            1) warp_set_custom_endpoint_menu || true ;;
-            2)
-              if warp_enable_native_account; then
-                ui_flash_ok "已重新注册内置 WARP 凭证。"
-              else
-                pause
-              fi
-              ;;
-          esac
-        else
-          if warp_enable_native_account; then
-            ui_flash_ok "内置 WARP 已启用，现在可直接选择要分流的网站。"
-          else
-            pause
-          fi
-        fi
-        ;;
+      9) warp_toggle_all_mode || true ;;
+      e|E) warp_advanced_menu || true ;;
       *)
         if [[ "$act" =~ ^[1-6]([+,\ ]+[1-6])*$ ]]; then
           warp_add_preset_rules "$act" || true

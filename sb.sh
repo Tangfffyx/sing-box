@@ -16,7 +16,7 @@
 set -Eeuo pipefail
 
 # -------------------- 版本 --------------------
-SCRIPT_VERSION="7.1.0"
+SCRIPT_VERSION="8.0.0"
 
 # -------------------- 路径常量 --------------------
 CONFIG_FILE="/etc/sing-box/config.json"
@@ -28,6 +28,7 @@ SINGBOX_INSTALL_DIR="/usr/local/bin"
 SINGBOX_BIN="${SINGBOX_INSTALL_DIR}/sing-box"
 SINGBOX_VERSION_STAMP="/etc/sing-box/.installed_release"
 GRPCURL_BIN="/usr/local/bin/grpcurl"
+GRPCURL_PINNED_VERSION="1.9.3"
 V2RAY_API_LISTEN="127.0.0.1:18080"
 V2RAY_PROTO_V2RAY="/etc/sing-box/v2rayapi-v2ray.proto"
 USER_WATCH_CRON_MARK="sb.sh --user-watch"
@@ -44,6 +45,7 @@ DAILY_MAINTENANCE_CRON_MARK="sb.sh --daily-maintenance"
 DAILY_MAINTENANCE_CRON_SCHEDULE="47 4 * * *"
 UPSTREAM_TAG_CACHE_FILE="/etc/sing-box-manager/.upstream-tag-cache"
 UPSTREAM_TAG_CACHE_MAX_AGE_SECS=172800
+UPSTREAM_TAG_REFRESH_INTERVAL_SECS=86400
 SCRIPT_LOG_FILE="/var/log/sing-box/access.log"
 LOG_MAX_BYTES=$((10 * 1024 * 1024))
 USER_DB_FILE="/etc/sing-box-manager/user-manager.json"
@@ -59,16 +61,32 @@ TG_AGENT_LOCK_FILE="/var/lock/singbox-tg-agent.lock"
 # 与 OS 时区无关，避免跨 VPS 因 OS 时区不同导致重置/到期时刻分裂。
 BUSINESS_TZ="Asia/Shanghai"
 
-# -------------------- 颜色 --------------------
-B='\033[1;34m'; G='\033[1;32m'; R='\033[1;31m'; Y='\033[1;33m'
-C='\033[1;36m'; NC='\033[0m'; W='\033[1;37m'; D='\033[2m'
+# -------------------- 颜色（256色克制高级调色板） --------------------
+B='\033[1;38;5;111m'         # 柔和蓝紫（分组标题）
+G='\033[1;38;5;78m'          # 翠绿（运行中 / 已安装 / WARP）
+R='\033[1;38;5;203m'         # 珊瑚红（危险操作 / 已停止）
+Y='\033[1;38;5;214m'         # 琥珀黄（提醒 / 更新 / 告警）
+C='\033[1;38;5;81m'          # 冰青高亮（编号 / 端口）
+W='\033[1;97m'               # 纯白粗体
+D='\033[38;5;244m'           # 高级冷灰（辅助文字 / 返回 / 未安装）
+UI_TXT='\033[38;5;252m'      # 柔和亮白正文
+UI_BAR='\033[48;5;24m\033[1;97m' # 深海靛蓝实底 + 纯白粗字（通栏顶栏）
+NC='\033[0m'
 
 # -------------------- 日志/UI 函数 --------------------
-say()  { echo -e "${C}•${NC} $*"; }
-ok()   { echo -e "${G}✓${NC} $*"; }
-warn() { echo -e "${Y}!${NC} $*" >&2; }
-err()  { echo -e "${R}✗${NC} $*" >&2; }
-pause(){ read -r -n 1 -p "按任意键继续..." || true; echo ""; }
+say()  { echo -e "  ${C}•${NC} $*"; }
+ok()   { echo -e "  ${G}✓${NC} $*"; }
+warn() { echo -e "  ${Y}!${NC} $*" >&2; }
+err()  { echo -e "  ${R}✗${NC} $*" >&2; }
+ui_error_friendly() {
+  local summary="$1" advice="${2:-}" detail="${3:-}"
+  err "$summary"
+  [ -n "$advice" ] && echo -e "  ${Y}建议：${NC}${advice}" >&2
+  if [ -n "$detail" ]; then
+    echo -e "  ${D}技术详情：${detail}${NC}" >&2
+  fi
+}
+pause(){ read -r -n 1 -p "  按任意键继续..." || true; echo ""; }
 ui_echo(){ printf '%b\n' "$*" >&2; }
 
 ui_hr() {
@@ -87,8 +105,15 @@ ui_hr() {
   printf '%b%s%b\n' "$D" "$line" "$NC"
 }
 
+# 摘要区统一细横线：2 格缩进 + 冷灰等宽细线（用于摘要带上下边界，宽度与内容/顶栏对齐）
+ui_thin_hr() {
+  local width="${1:-50}" line="" i
+  for ((i=0; i<width; i++)); do line+="─"; done
+  printf '  %b%s%b\n' "$D" "$line" "$NC"
+}
+
 ui_section() {
-  printf '\n  %b%s%b\n' "$W" "$1" "$NC"
+  printf '\n  %b%s%b\n' "$B" "$1" "$NC"
 }
 
 # 生成轻量可视化进度条（默认 10 格，如 ████░░░░░░）
@@ -108,7 +133,7 @@ ui_mini_bar() {
 
 ui_step() {
   local cur="$1" total="$2" msg="$3"
-  printf '%b[%s/%s]%b %s\n' "$C" "$cur" "$total" "$NC" "$msg"
+  printf '  %b[%s/%s]%b %s\n' "$C" "$cur" "$total" "$NC" "$msg"
 }
 
 # 为耗时命令提供旋转进度提示 + 已用秒数，避免假死感。
@@ -132,9 +157,9 @@ run_with_spinner() {
     now_ts="$(date +%s)"
     elapsed=$((now_ts - start_ts))
     if [ "$elapsed" -gt 0 ]; then
-      printf '\r%b%s%b %s %b(%ds)%b\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
+      printf '\r  %b%s%b %s %b(%ds)%b\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
     else
-      printf '\r%b%s%b %s\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" >&2
+      printf '\r  %b%s%b %s\033[K' "$C" "${frames[$((tick % 10))]}" "$NC" "$label" >&2
     fi
     tick=$((tick + 1))
     sleep 0.12 2>/dev/null || sleep 1
@@ -151,12 +176,12 @@ run_with_spinner() {
 
   if [ "$rc" -eq 0 ]; then
     if [ "$elapsed" -ge 1 ]; then
-      printf '%b✓%b %s %b(%ds)%b\n' "$G" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
+      printf '  %b✓%b %s %b(%ds)%b\n' "$G" "$NC" "$label" "$D" "$elapsed" "$NC" >&2
     else
-      printf '%b✓%b %s\n' "$G" "$NC" "$label" >&2
+      printf '  %b✓%b %s\n' "$G" "$NC" "$label" >&2
     fi
   else
-    printf '%b✗%b %s\n' "$R" "$NC" "$label" >&2
+    printf '  %b✗%b %s\n' "$R" "$NC" "$label" >&2
     if [ -s "$tmp_out" ]; then
       tail -n 20 "$tmp_out" | sed 's/^/  /' >&2
     fi
@@ -167,7 +192,17 @@ run_with_spinner() {
 
 param_echo() {
   local label="$1" value="$2"
-  printf '  %b%s%b: %b%s%b\n' "$W" "$label" "$NC" "$C" "$value" "$NC" >&2
+  local k_pad
+  k_pad="$(pad_display_text "${D}${label}${NC}" 12)"
+  printf '  %b%b%s%b\n' "$k_pad" "$C" "$value" "$NC" >&2
+}
+
+# 统一信息卡片键值对行：2 格缩进 + 冷灰等宽标签 + 值（默认标签占 10 格，刚好容纳 4 个汉字 + 2 格间距）
+ui_kv_line() {
+  local label="$1" value="$2" width="${3:-10}"
+  local k_pad
+  k_pad="$(pad_display_text "${D}${label}${NC}" "$width")"
+  printf '  %b%b\n' "$k_pad" "$value"
 }
 
 text_display_width() {
@@ -190,7 +225,7 @@ text_display_width() {
           # UTF-8 多字节字符：判断首字节字节数
           b2 = substr($0, i, 2)
           b3 = substr($0, i, 3)
-          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯") {
+          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—" || b3 == "│" || b3 == "╭" || b3 == "╮" || b3 == "╰" || b3 == "╯" || b3 == "▎" || b3 == "›" || b3 == "●" || b3 == "○" || b3 == "·" || b3 == "↑") {
             w += 1
             i += 3
           } else if (c >= "\360") {
@@ -231,37 +266,25 @@ pad_display_text() {
 
 print_rect_title() {
   local title="$1"
-  # 终端宽度自适应：根据当前终端列数动态调整
-  local term_cols inner_width
-  if [ -t 1 ] && [ -t 2 ] && command -v tput >/dev/null 2>&1; then
-    term_cols="$(tput cols 2>/dev/null || echo 52)"
-    inner_width=$(( term_cols - 2 ))
-    # 限制在合理范围：最小 38，最大 58
-    [ "$inner_width" -lt 38 ] && inner_width=38
-    [ "$inner_width" -gt 58 ] && inner_width=58
-  else
-    inner_width=52
+  local width="${2:-50}"
+  local title_width pad left right blank
+  title_width="$(text_display_width "$title")"
+  if [ $((title_width + 8)) -gt "$width" ]; then
+    width=$((title_width + 8))
   fi
+  pad=$((width - title_width))
+  left=$((pad / 2))
+  right=$((pad - left))
+  blank="$(printf '%*s' "$width" "")"
 
-  local title_width pad left right line
-  title_width=$(text_display_width "$title")
-  pad=$(( inner_width - title_width ))
-  (( pad < 0 )) && pad=0
-
-  left=$(( pad / 2 ))
-  right=$(( pad - left ))
-
-  line=""
-  local i
-  for ((i=0; i<inner_width; i++)); do line+="─"; done
-
-  printf "%b╭%s╮%b\n" "$C" "$line" "$NC"
-  printf "%b│%b%*s%b%s%b%*s%b│%b\n" "$C" "$NC" "$left" "" "$W" "$title" "$NC" "$right" "" "$C" "$NC"
-  printf "%b╰%s╯%b\n" "$C" "$line" "$NC"
+  printf '\n'
+  printf '  %b%s%b\n' "$UI_BAR" "$blank" "$NC"
+  printf '  %b%*s%s%*s%b\n' "$UI_BAR" "$left" "" "$title" "$right" "" "$NC"
+  printf '  %b%s%b\n\n' "$UI_BAR" "$blank" "$NC"
 
   # 显示顶部状态条（如果有，展示一次后自动清空）
   if [ -n "${_UI_FLASH_MSG:-}" ]; then
-    printf '  %b\n' "$_UI_FLASH_MSG"
+    printf '  %b\n\n' "$_UI_FLASH_MSG"
     _UI_FLASH_MSG=""
   fi
 }
@@ -307,6 +330,8 @@ table_print_row() {
 # 新增协议：只需在此注册 + 写 builder + 写 exporter
 # ====================================================
 SUPPORTED_PROTOCOLS=(anytls hysteria2 vless-reality shadowsocks tuic trojan socks vmess-ws vless-ws)
+# 安装菜单对外展示的可安装协议（vmess-ws / vless-ws 暂缓，保留在 SUPPORTED_PROTOCOLS 中以兼容已有老节点）
+INSTALLABLE_PROTOCOLS=(anytls hysteria2 vless-reality shadowsocks tuic trojan socks)
 
 declare -A PROTO_PREFIX=(
   [vless-reality]=reality
@@ -517,6 +542,49 @@ random_b64_password() {
   [ -n "$value" ] && echo "$value"
 }
 
+# 生成 URL 安全的随机密码（仅含字母与数字，避免 / + = @ : 截断通用链接或对接串）
+random_url_safe_password() {
+  local length="${1:-16}" value="" chunk
+  while [ "${#value}" -lt "$length" ]; do
+    chunk="$(openssl rand -base64 $((length * 2)) 2>/dev/null | tr -dc 'A-Za-z0-9' || true)"
+    if [ -z "$chunk" ]; then
+      chunk="$(head -c $((length * 4)) /dev/urandom 2>/dev/null | tr -dc 'A-Za-z0-9' || true)"
+    fi
+    [ -n "$chunk" ] || break
+    value="${value}${chunk}"
+  done
+  [ "${#value}" -ge "$length" ] && printf '%s\n' "${value:0:$length}"
+}
+
+# URL 解码（纯 awk 实现，兼容 %XX 编码与未编码的存量字符串）
+url_decode() {
+  printf '%s' "${1:-}" | LC_ALL=C awk '
+    BEGIN {
+      for (i = 0; i < 256; i++) ord[sprintf("%02X", i)] = sprintf("%c", i)
+    }
+    {
+      s = $0
+      out = ""
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "%" && i + 2 <= n) {
+          hex = toupper(substr(s, i + 1, 2))
+          if (hex in ord) {
+            out = out ord[hex]
+            i += 3
+            continue
+          }
+        }
+        out = out c
+        i += 1
+      }
+      printf "%s", out
+    }
+  '
+}
+
 run_with_timeout() {
   local seconds="$1"
   shift
@@ -530,17 +598,17 @@ run_with_timeout() {
 download_file() {
   local url="$1" output="$2" connect_timeout="${3:-20}" retry_count="${4:-3}" label="${5:-正在下载}"
   if [ ! -t 1 ] || [ ! -t 2 ]; then
-    curl -fsSL --connect-timeout "$connect_timeout" --retry "$retry_count" "$url" -o "$output" >/dev/null 2>&1
+    curl -fsSL --connect-timeout "$connect_timeout" --speed-limit 1024 --speed-time 20 --retry "$retry_count" "$url" -o "$output" >/dev/null 2>&1
     return $?
   fi
 
   local total tmp_err curl_pid rc size prev_size=0 speed=0 tick=0
-  printf '\r%b⠋%b %s（连接中...）\033[K' "$C" "$NC" "$label" >&2
+  printf '\r  %b⠋%b %s（连接中...）\033[K' "$C" "$NC" "$label" >&2
   total="$(download_file_total_bytes "$url" "$connect_timeout")"
   tmp_err="$(mktemp /tmp/sb-download-err.XXXXXX)" || return 1
   rm -f "$output" >/dev/null 2>&1 || true
 
-  curl -fsSL --connect-timeout "$connect_timeout" --retry "$retry_count" "$url" -o "$output" 2>"$tmp_err" &
+  curl -fsSL --connect-timeout "$connect_timeout" --speed-limit 1024 --speed-time 20 --retry "$retry_count" "$url" -o "$output" 2>"$tmp_err" &
   curl_pid=$!
   while kill -0 "$curl_pid" 2>/dev/null; do
     size="$(file_size_bytes "$output")"
@@ -564,9 +632,9 @@ download_file() {
   clear_download_progress
   if [ "$rc" -eq 0 ]; then
     size="$(file_size_bytes "$output")"
-    printf '%b✓%b %s完成 %b(%s)%b\n' "$G" "$NC" "$label" "$D" "$(format_download_bytes "$size")" "$NC" >&2
+    printf '  %b✓%b %s 完成 %b(%s)%b\n' "$G" "$NC" "$label" "$D" "$(format_download_bytes "$size")" "$NC" >&2
   else
-    printf '%b✗%b %s失败\n' "$R" "$NC" "$label" >&2
+    printf '  %b✗%b %s 失败（网络中断、超时或传输过慢，请稍后重试）\n' "$R" "$NC" "$label" >&2
     if [ -s "$tmp_err" ]; then
       sed 's/^/  /' "$tmp_err" >&2
     fi
@@ -624,13 +692,15 @@ print_download_progress() {
     empty=$((width - filled))
     for ((i=0; i<filled; i++)); do bar+="█"; done
     for ((i=0; i<empty; i++)); do bar+="░"; done
-    printf '\r%b%s%b [%b%s%b] %3d%%  %s / %s%s%s\033[K' \
+    printf '\r  %b%s%b [%b%s%b] %3d%%  %s / %s%s%s\033[K' \
       "$C" "$label" "$NC" "$G" "$bar" "$NC" "$percent" \
       "$(format_download_bytes "$size")" "$(format_download_bytes "$total")" "$speed_txt" "$eta_txt" >&2
   else
     local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
-    printf '\r%b%s%b %s  %s%s\033[K' \
-      "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$(format_download_bytes "$size")" "$speed_txt" >&2
+    local elapsed_txt=""
+    [ "${tick:-0}" -gt 0 ] && elapsed_txt="  已用 ${tick}s"
+    printf '\r  %b%s%b %s  %s%s%s\033[K' \
+      "$C" "${frames[$((tick % 10))]}" "$NC" "$label" "$(format_download_bytes "$size")" "$speed_txt" "$elapsed_txt" >&2
   fi
 }
 
@@ -829,22 +899,13 @@ format_host_for_uri() {
   fi
 }
 
-# 统一公网 IP 获取：先读内存/meta.json 缓存，未命中则多源并行竞速（各自独立临时文件，无竞态）
-# 参数：$1=force（传 1 强制刷新）
+# 统一公网 IP 获取：同一次会话复用内存缓存；首次获取实时多源并行竞速，失败再回退 meta.json 兜底
+# 参数：$1=force（传 1 忽略内存缓存强制重查）
 get_public_ip() {
   local force="${1:-0}"
   if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
     echo "$_CACHED_PUBLIC_IP"
     return 0
-  fi
-  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
-    local cached_ip
-    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
-    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
-      _CACHED_PUBLIC_IP="$cached_ip"
-      echo "$cached_ip"
-      return 0
-    fi
   fi
 
   local tmp_dir ip=""
@@ -893,6 +954,15 @@ get_public_ip() {
       [ -n "$meta_json" ] && meta_save "$meta_json" >/dev/null 2>&1 || true
     fi
     echo "$ip"
+  elif [ -s "${META_FILE:-}" ] && has_cmd jq; then
+    local cached_ip
+    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
+    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
+      _CACHED_PUBLIC_IP="$cached_ip"
+      echo "$cached_ip"
+    else
+      echo "IP"
+    fi
   else
     echo "IP"
   fi
@@ -903,14 +973,6 @@ ensure_public_ip_cached() {
   local force="${1:-0}"
   if [ "$force" != "1" ] && [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
     return 0
-  fi
-  if [ "$force" != "1" ] && [ -s "${META_FILE:-}" ] && has_cmd jq; then
-    local cached_ip
-    cached_ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
-    if [ -n "$cached_ip" ] && [ "$cached_ip" != "null" ] && [ "$cached_ip" != "IP" ]; then
-      _CACHED_PUBLIC_IP="$cached_ip"
-      return 0
-    fi
   fi
   local ip_out_file
   ip_out_file="$(mktemp /tmp/sb-ip-out.XXXXXX)" || { _CACHED_PUBLIC_IP="$(get_public_ip "$force")"; return 0; }
@@ -931,6 +993,7 @@ ensure_public_ip_cached() {
 
 ask_confirm_yes() {
   local prompt="${1:-输入 yes 确认继续（直接回车取消）: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -939,6 +1002,7 @@ ask_confirm_yes() {
 
 ask_confirm_yn() {
   local prompt="${1:-确认继续吗？[y/N]: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
@@ -947,15 +1011,19 @@ ask_confirm_yn() {
 
 ask_confirm_default_yes() {
   local prompt="${1:-是否继续？[Y/n]: }"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2
   read -r ans || ans=""
   [[ -z "$ans" || "$ans" =~ ^[Yy]$ ]]
 }
 
-is_valid_ymd_date() {
-  local value="${1:-}"
-  [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+# 规范化用户输入日期（支持 YYYY-M-D、YYYY-MM-DD、YYYY/M/D 等，合法时输出补零后的 YYYY-MM-DD）
+normalize_ymd_date() {
+  local value
+  value="$(trim_ws "${1:-}")"
+  value="${value//\//-}"
+  [[ "$value" =~ ^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$ ]] || return 1
   awk -v value="$value" '
     function leap(y) { return (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) }
     function dim(y, m) {
@@ -967,8 +1035,32 @@ is_valid_ymd_date() {
       split(value, a, "-")
       y = a[1] + 0; m = a[2] + 0; d = a[3] + 0
       if (y < 1 || m < 1 || m > 12 || d < 1 || d > dim(y, m)) exit 1
+      printf "%04d-%02d-%02d\n", y, m, d
     }
   '
+}
+
+is_valid_ymd_date() {
+  local value="${1:-}"
+  [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+  normalize_ymd_date "$value" >/dev/null
+}
+
+# 零开销 UUID 生成：优先直接读取 Linux 内核 /proc/sys/kernel/random/uuid，避免反复启动 sing-box 主程序
+generate_uuid_fast() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    local u
+    read -r u < /proc/sys/kernel/random/uuid 2>/dev/null || u=""
+    if [ -n "$u" ]; then
+      printf '%s\n' "$u"
+      return 0
+    fi
+  fi
+  if has_cmd uuidgen; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+    return 0
+  fi
+  sing-box generate uuid
 }
 
 is_valid_port() {
@@ -979,6 +1071,7 @@ is_valid_port() {
 
 ask_port_or_return() {
   local prompt="$1" default="$2" outvar="$3"
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local val
   while true; do
     read -r -p "$prompt" val || return 1
@@ -1007,19 +1100,28 @@ backup_corrupt_json_file() {
   ts="$(date +%Y%m%d_%H%M%S)"
   backup="${path}.corrupt.${ts}"
   if [ ! -e "$backup" ]; then
-    cp -a "$path" "$backup" 2>/dev/null || true
-    warn "检测到文件格式损坏，已自动备份到：${backup}" >&2
+    if cp -a "$path" "$backup" 2>/dev/null; then
+      warn "检测到文件格式损坏，已自动备份到：${backup}" >&2
+      return 0
+    else
+      err "检测到文件格式损坏，但自动备份失败（请检查磁盘空间或权限）：${path}" >&2
+      return 1
+    fi
   fi
 }
 
 atomic_write_json_file() {
   local target="$1" json="$2" label="${3:-数据文件}"
   local dir tmp_file
+  if [ -z "$json" ] || ! printf '%s' "$json" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    err "${label}内容为空或格式无效，已放弃写入以保护现有数据。"
+    return 1
+  fi
   dir="$(dirname "$target")"
   mkdir -p "$dir" || return 1
   chmod 700 "$dir" 2>/dev/null || true
   tmp_file="$(mktemp "${target}.tmp.XXXXXX")" || return 1
-  if printf '%s\n' "$json" | jq . > "$tmp_file"; then
+  if printf '%s\n' "$json" | jq . > "$tmp_file" && [ -s "$tmp_file" ]; then
     chmod 600 "$tmp_file" 2>/dev/null || true
     if ! mv -f "$tmp_file" "$target"; then
       err "${label}写入失败：${target}"
@@ -1243,17 +1345,18 @@ config_load() {
 config_ensure_exists() {
   mkdir -p /etc/sing-box
   chmod 700 /etc/sing-box 2>/dev/null || true
-  if [ ! -e "$CONFIG_FILE" ] || [ ! -s "$CONFIG_FILE" ]; then
-    config_min_template | config_migrate_114 > "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+  if [ ! -e "$CONFIG_FILE" ]; then
+    atomic_write_json_file "$CONFIG_FILE" "$(config_min_template | config_migrate_114)" "节点配置" || return 1
     return 0
   fi
 
-  if ! jq -e 'type == "object"' "$CONFIG_FILE" >/dev/null 2>&1; then
-    backup_corrupt_json_file "$CONFIG_FILE"
-    config_min_template | config_migrate_114 > "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE" 2>/dev/null || true
-    return 0
+  if [ ! -s "$CONFIG_FILE" ] || ! jq -e 'type == "object"' "$CONFIG_FILE" >/dev/null 2>&1; then
+    if [ -s "$CONFIG_FILE" ]; then
+      backup_corrupt_json_file "$CONFIG_FILE" || true
+    fi
+    err "检测到节点配置文件异常（为空或 JSON 损坏）：$CONFIG_FILE"
+    warn "为保护已有节点和运行中的服务，已停止自动重置；请检查该文件或从同目录 .corrupt.* / .bak 备份恢复。"
+    return 1
   fi
 }
 
@@ -1266,7 +1369,12 @@ ensure_manager_file_permissions() {
 }
 
 check_config_or_print() {
-  if ! has_cmd sing-box; then
+  local sb_bin=""
+  if [ -n "${SINGBOX_BIN:-}" ] && [ -x "$SINGBOX_BIN" ]; then
+    sb_bin="$SINGBOX_BIN"
+  elif has_cmd sing-box; then
+    sb_bin="sing-box"
+  else
     err "未找到 sing-box 命令。请先安装。"
     return 1
   fi
@@ -1274,11 +1382,11 @@ check_config_or_print() {
     err "未找到配置文件：$CONFIG_FILE"
     return 1
   fi
-  if sing-box check -c "$CONFIG_FILE" >/dev/null 2>&1; then
+  if "$sb_bin" check -c "$CONFIG_FILE" >/dev/null 2>&1; then
     return 0
   fi
-  err "配置校验失败：sing-box check -c $CONFIG_FILE"
-  sing-box check -c "$CONFIG_FILE" 2>&1 | sed 's/^/  /'
+  err "配置校验失败：${sb_bin} check -c $CONFIG_FILE"
+  "$sb_bin" check -c "$CONFIG_FILE" 2>&1 | sed 's/^/  /'
   return 1
 }
 
@@ -1339,32 +1447,82 @@ singbox_process_token() {
   printf '%s:%s:%s\n' "$boot" "$pid" "$stat"
 }
 
+_sb_short_sleep() {
+  sleep 0.2 2>/dev/null || sleep 1
+}
+
 wait_singbox_ready() {
   local old_token="${1:-}" token="" last_token="" stable=0 attempt api_enabled
   api_enabled="$(jq -r '.experimental.v2ray_api.stats.enabled // false' "$CONFIG_FILE")" || return 1
-  for ((attempt=0; attempt<20; attempt++)); do
+  for ((attempt=0; attempt<60; attempt++)); do
     token="$(singbox_process_token 2>/dev/null)" || token=""
     if singbox_service_active && [ -n "$token" ] && [ "$token" != "$old_token" ]; then
       if [ "$api_enabled" != true ] || query_v2ray_api_uptime >/dev/null 2>&1; then
         if [ "$token" = "$last_token" ]; then stable=$((stable + 1)); else stable=1; fi
         last_token="$token"
-        [ "$stable" -ge 3 ] && return 0
+        [ "$stable" -ge 2 ] && return 0
       else
         stable=0
       fi
     else
       stable=0
     fi
-    sleep 1
+    _sb_short_sleep
   done
   err "sing-box 未在期限内稳定启动或统计 API 不可用。"
   return 1
 }
 
+# 热重载就绪检测：HUP 在原进程内重建实例，PID 不变但统计 API 会短暂重启并归零 uptime
+wait_singbox_reloaded() {
+  local old_uptime="${1:-}" attempt api_enabled new_uptime
+  api_enabled="$(jq -r '.experimental.v2ray_api.stats.enabled // false' "$CONFIG_FILE")" || return 1
+  _sb_short_sleep
+  for ((attempt=0; attempt<30; attempt++)); do
+    if singbox_service_active; then
+      if [ "$api_enabled" != true ]; then
+        return 0
+      fi
+      if new_uptime="$(query_v2ray_api_uptime 2>/dev/null)" && [[ "$new_uptime" =~ ^[0-9]+$ ]]; then
+        if [ -z "$old_uptime" ] || ! [[ "$old_uptime" =~ ^[0-9]+$ ]] || [ "$old_uptime" -lt 2 ] || [ "$new_uptime" -lt "$old_uptime" ] || [ "$attempt" -ge 3 ]; then
+          return 0
+        fi
+      fi
+    fi
+    _sb_short_sleep
+  done
+  return 1
+}
+
 reload_or_restart_singbox_safe() {
   check_config_or_print || return 1
-  local old_token quiet="${_RESTART_SINGBOX_QUIET_OK:-0}"
+  local old_token quiet="${_RESTART_SINGBOX_QUIET_OK:-0}" force_restart="${_CONFIG_FORCE_RESTART:-0}"
   old_token="$(singbox_process_token 2>/dev/null)" || old_token=""
+
+  # 常规配置变更且服务运行中：优先热重载（HUP），提速显著；失败自动兜底重启
+  if [ "$force_restart" != "1" ] && [ -n "$old_token" ] && singbox_service_active; then
+    local old_uptime="" reloaded=0
+    old_uptime="$(query_v2ray_api_uptime 2>/dev/null || true)"
+    case "$INIT_SYSTEM" in
+      systemd)
+        if systemctl reload sing-box >/dev/null 2>&1; then
+          reloaded=1
+        fi
+        ;;
+      openrc)
+        local pid=""
+        pid="$(cat /run/sing-box.pid 2>/dev/null || true)"
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -HUP "$pid" >/dev/null 2>&1; then
+          reloaded=1
+        fi
+        ;;
+    esac
+    if [ "$reloaded" -eq 1 ] && wait_singbox_reloaded "$old_uptime"; then
+      [ "$quiet" = "1" ] || ok "sing-box 已热重载并通过运行检查。"
+      return 0
+    fi
+  fi
+
   case "$INIT_SYSTEM" in
     systemd) systemctl restart sing-box >/dev/null 2>&1 || return 1 ;;
     openrc) rc-service sing-box restart >/dev/null 2>&1 || return 1 ;;
@@ -1422,14 +1580,44 @@ with_manager_lock() {
   # stderr 永久关闭到 /dev/null，后续 err/warn/read -p 提示全丢失）。
   # 必须用命令组 { ... } 2>/dev/null，把重定向锚定在组作用域内。
   if { exec {_lock_fd}>"$SB_LOCK_FILE"; } 2>/dev/null; then
-    if flock "$_lock_fd"; then
+    local _lock_acquired=0 _lock_start _lock_now _lock_elapsed=0 _lock_shown=0 _lock_tick=0
+    local _lock_timeout="${_MANAGER_LOCK_TIMEOUT:-30}"
+    local _lock_frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+    if flock -n "$_lock_fd"; then
+      _lock_acquired=1
+    else
+      _lock_start="$(date +%s)"
+      while true; do
+        if flock -n "$_lock_fd"; then
+          _lock_acquired=1
+          break
+        fi
+        _lock_now="$(date +%s)"
+        _lock_elapsed=$((_lock_now - _lock_start))
+        if [ "$_lock_elapsed" -ge "$_lock_timeout" ]; then
+          break
+        fi
+        if [ "$_lock_elapsed" -ge 2 ] && [ -t 1 ] && [ -t 2 ]; then
+          printf '\r%b%s%b 另一项操作正在保存配置，已等待 %ds…\033[K' \
+            "$C" "${_lock_frames[$((_lock_tick % 10))]}" "$NC" "$_lock_elapsed" >&2
+          _lock_shown=1
+          _lock_tick=$((_lock_tick + 1))
+        fi
+        sleep 0.15 2>/dev/null || sleep 1
+      done
+      if [ "$_lock_shown" -eq 1 ]; then
+        printf '\r\033[K' >&2
+      fi
+    fi
+
+    if [ "$_lock_acquired" -eq 1 ]; then
       _CONFIG_LOCK_HELD=1
       if "$@"; then _rc=0; else _rc=$?; fi
       _CONFIG_LOCK_HELD=0
       { exec {_lock_fd}>&-; } 2>/dev/null || true
     else
       { exec {_lock_fd}>&-; } 2>/dev/null || true
-      err "获取管理锁失败，未执行写入。"
+      err "等待管理锁超时（${_lock_timeout}秒），可能有另一项操作或后台同步正在进行，请稍后重试。"
       _rc=1
     fi
   else
@@ -1489,6 +1677,14 @@ _config_apply_body() {
     return 1
   fi
 
+  # 统一安全收口：任何配置提交路径写盘前，都按锁内最新用户库强制过滤已停用/到期/超额用户
+  if declare -F user_db_exists >/dev/null 2>&1 && user_db_exists && declare -F filter_disabled_auth_users >/dev/null 2>&1; then
+    normalized="$(filter_disabled_auth_users "$normalized" "$(user_db_load)")" || {
+      err "应用用户权限状态失败，已放弃本次配置写入。"
+      return 1
+    }
+  fi
+
   if [ "${_CONFIG_FORCE_RESTART:-0}" != "1" ] && [ -s "$CONFIG_FILE" ] && singbox_service_active; then
     if [ "$(printf '%s' "$normalized" | jq -Sc .)" = "$(jq -Sc . "$CONFIG_FILE")" ]; then
       return 0
@@ -1517,8 +1713,11 @@ _config_apply_body() {
   fi
 
   if ! sing-box check -c "$tmp_file" >/dev/null 2>&1; then
-    err "新配置检查未通过，已保留原配置（原因如下）："
-    sing-box check -c "$tmp_file" 2>&1 | sed 's/^/  /'
+    local _check_err
+    _check_err="$(sing-box check -c "$tmp_file" 2>&1 | head -n 6)"
+    err "新配置未通过 sing-box 校验，已保留原配置，当前服务不受影响。"
+    warn "建议：检查刚输入的端口、域名或规则参数是否正确。"
+    [ -n "$_check_err" ] && printf '%s\n' "$_check_err" | sed "s/^/  /" >&2
     rm -f "$tmp_file" >/dev/null 2>&1 || true
     return 1
   fi
@@ -1619,9 +1818,9 @@ init_manager_env() {
   has_cmd sing-box || { err "未找到 sing-box，请先安装。"; return 1; }
   local core_version
   core_version="$(sing-box version | awk '/^sing-box version / {print $3; exit}')"
-  version_ge "$core_version" "1.14.0" || { err "此脚本需要 sing-box 1.14.0 或更新版本，请先在安装/更新菜单升级内核。"; return 1; }
+  version_ge "$core_version" "1.14.0" || { err "此脚本需要 sing-box 1.14.0 或更新版本，请先在「安装与卸载」中更新 sing-box。"; return 1; }
   [ "$INIT_SYSTEM" = "unknown" ] && { err "未识别的 init 系统（需要 systemd 或 OpenRC）。"; return 1; }
-  config_ensure_exists
+  config_ensure_exists || return 1
   ensure_manager_file_permissions
   _MANAGER_ENV_READY=1
 }
@@ -1821,10 +2020,10 @@ choose_tls_domain() {
   if [ "$mode" = "reality" ]; then
     ui_echo "  ${C}1.${NC} 自动测速选择推荐域名（推荐，真实握手测速）"
     ui_echo "  ${C}2.${NC} 手动输入域名"
-    read -r -p "请选择域名填写方式（回车默认 1）: " choice
+    read -r -p "  请选择域名填写方式（回车默认 1）: " choice
     case "${choice:-1}" in
       2)
-        read -r -p "请输入${proto_label}域名（回车返回）: " manual
+        read -r -p "  请输入${proto_label}域名（回车返回）: " manual
         manual="$(trim_ws "${manual:-}")"
         if [ -z "$manual" ]; then
           warn "输入无效，已返回上一级。"
@@ -1860,7 +2059,7 @@ choose_tls_domain() {
     # 自签证书协议无需真实握手，直接随机挑选一个推荐域名或允许手动输入
     local suggested
     suggested="$(random_pick_tls_domain)"
-    read -r -p "伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
+    read -r -p "  伪装域名 SNI（回车默认 ${suggested}，或手动输入）: " manual
     manual="$(trim_ws "${manual:-}")"
     [ -n "$manual" ] || manual="$suggested"
     param_echo "SNI" "$manual"
@@ -1925,7 +2124,7 @@ build_vless_reality_inbound() {
   local port="$1" sni="$2" priv="$3" sid="$4"
   local entry_key uuid sid_json
   entry_key="$(entry_key_from_parts vless-reality "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   if [ -n "$sid" ]; then
     sid_json="[\"$sid\"]"
   else
@@ -1956,7 +2155,7 @@ build_anytls_inbound() {
   local port="$1" sni="$2" pass="${3:-}"
   local entry_key crt key
   entry_key="$(entry_key_from_parts anytls "$port")"
-  [ -n "$pass" ] || pass="$(random_b64_password 16)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "anytls" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
   jq -n --arg tag "$entry_key" --arg pass "$pass" --arg sni "$sni" --arg crt "$crt" --arg key "$key" --argjson port "$port" '
@@ -1970,8 +2169,7 @@ build_anytls_inbound() {
         "enabled":true,
         "server_name":$sni,
         "certificate_path":$crt,
-        "key_path":$key,
-        "alpn":["h2","http/1.1"]
+        "key_path":$key
       }
     }
   '
@@ -2001,7 +2199,7 @@ build_trojan_inbound() {
   local port="$1" sni="$2" pass="${3:-}"
   local entry_key crt key
   entry_key="$(entry_key_from_parts trojan "$port")"
-  [ -n "$pass" ] || pass="$(random_b64_password 16)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "trojan" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
   jq -n --arg tag "$entry_key" --arg pass "$pass" --arg sni "$sni" --arg crt "$crt" --arg key "$key" --argjson port "$port" '
@@ -2014,7 +2212,6 @@ build_trojan_inbound() {
       "tls":{
         "enabled":true,
         "server_name":$sni,
-        "alpn":["h2","http/1.1"],
         "certificate_path":$crt,
         "key_path":$key
       }
@@ -2026,7 +2223,7 @@ build_vmess_ws_inbound() {
   local port="$1" listen="$2" path="$3"
   local entry_key uuid
   entry_key="$(entry_key_from_parts vmess-ws "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   jq -n --arg tag "$entry_key" --arg uuid "$uuid" --arg listen "$listen" --arg path "$path" --argjson port "$port" '
     {
       "type":"vmess",
@@ -2034,7 +2231,7 @@ build_vmess_ws_inbound() {
       "listen":$listen,
       "listen_port":$port,
       "users":[{"name":$tag,"uuid":$uuid,"alterId":0}],
-      "transport":{"type":"ws","path":$path,"max_early_data":2048,"early_data_header_name":"Sec-WebSocket-Protocol"}
+      "transport":{"type":"ws","path":$path}
     }
   '
 }
@@ -2043,7 +2240,7 @@ build_vless_ws_inbound() {
   local port="$1" listen="$2" path="$3"
   local entry_key uuid
   entry_key="$(entry_key_from_parts vless-ws "$port")"
-  uuid="$(sing-box generate uuid)"
+  uuid="$(generate_uuid_fast)"
   jq -n --arg tag "$entry_key" --arg uuid "$uuid" --arg listen "$listen" --arg path "$path" --argjson port "$port" '
     {
       "type":"vless",
@@ -2051,7 +2248,7 @@ build_vless_ws_inbound() {
       "listen":$listen,
       "listen_port":$port,
       "users":[{"name":$tag,"uuid":$uuid}],
-      "transport":{"type":"ws","path":$path,"max_early_data":2048,"early_data_header_name":"Sec-WebSocket-Protocol"}
+      "transport":{"type":"ws","path":$path}
     }
   '
 }
@@ -2060,8 +2257,8 @@ build_tuic_inbound() {
   local port="$1" sni="$2" pass="${3:-}"
   local entry_key uuid crt key
   entry_key="$(entry_key_from_parts tuic "$port")"
-  uuid="$(sing-box generate uuid)"
-  [ -n "$pass" ] || pass="$(random_b64_password 12)"
+  uuid="$(generate_uuid_fast)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   tls_cert_for_prefix "tuic" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
   jq -n --arg tag "$entry_key" --arg uuid "$uuid" --arg pass "$pass" --arg sni "$sni" --arg crt "$crt" --arg key "$key" --argjson port "$port" '
@@ -2085,9 +2282,9 @@ build_hysteria2_inbound() {
     ""|salamander|gecko) ;;
     *) err "不支持的 Hysteria2 混淆类型：$obfs_type（仅支持 salamander/gecko/不启用）。"; return 1 ;;
   esac
-  [ -n "$pass" ] || pass="$(random_b64_password 16)"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   if [ -n "$obfs_type" ]; then
-    [ -n "$obfs_pass" ] || obfs_pass="$(random_b64_password 16)"
+    [ -n "$obfs_pass" ] || obfs_pass="$(random_url_safe_password 16)"
   fi
   tls_cert_for_prefix "hy2" "$port" "$sni" || return 1
   crt="$_TLS_CRT"; key="$_TLS_KEY"
@@ -2113,7 +2310,7 @@ build_socks_inbound() {
   local port="$1" password="${2:-}"
   local entry_key
   entry_key="$(entry_key_from_parts socks "$port")"
-  [ -n "$password" ] || password="$(random_b64_password 12)"
+  [ -n "$password" ] || password="$(random_url_safe_password 16)"
   jq -n --arg tag "$entry_key" --arg password "$password" --argjson port "$port" '
     {
       "type":"socks",
@@ -2134,22 +2331,25 @@ build_user_object_from_inbound() {
   case "$inbound_type" in
     vless)
       if echo "$inbound" | jq -e '.tls.reality.enabled == true' >/dev/null 2>&1; then
-        jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid,flow:"xtls-rprx-vision"}'
+        jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" '{name:$name,uuid:$uuid,flow:"xtls-rprx-vision"}'
       else
-        jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid}'
+        jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" '{name:$name,uuid:$uuid}'
       fi
       ;;
     vmess)
-      jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" '{name:$name,uuid:$uuid,alterId:0}'
+      jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" '{name:$name,uuid:$uuid,alterId:0}'
       ;;
-    shadowsocks|anytls|trojan|hysteria2)
+    shadowsocks)
       jq -n --arg name "$full_name" --arg pass "$(random_b64_password 16)" '{name:$name,password:$pass}'
       ;;
+    anytls|trojan|hysteria2)
+      jq -n --arg name "$full_name" --arg pass "$(random_url_safe_password 16)" '{name:$name,password:$pass}'
+      ;;
     tuic)
-      jq -n --arg name "$full_name" --arg uuid "$(sing-box generate uuid)" --arg pass "$(random_b64_password 12)" '{name:$name,uuid:$uuid,password:$pass}'
+      jq -n --arg name "$full_name" --arg uuid "$(generate_uuid_fast)" --arg pass "$(random_url_safe_password 16)" '{name:$name,uuid:$uuid,password:$pass}'
       ;;
     socks)
-      jq -n --arg username "$full_name" --arg pass "$(random_b64_password 12)" '{username:$username,password:$pass}'
+      jq -n --arg username "$full_name" --arg pass "$(random_url_safe_password 16)" '{username:$username,password:$pass}'
       ;;
     *)
       return 1
@@ -2627,15 +2827,17 @@ route_rebuild(){
   [ -n "$meta_json" ] || meta_json="$(meta_load)"
 
   if echo "$meta_json" | jq -e . >/dev/null 2>&1; then
-    warp_mode="$(echo "$meta_json" | jq -r 'if (.warp.mode // "off") == "rules" then "rules" else "off" end' 2>/dev/null || echo "off")"
-    warp_tags_json="$(echo "$meta_json" | jq -c '
-      [
-        .warp.rules[]?
-        | (.file // "") as $file
-        | select($file != "")
-        | "relay-" + (($file | sub("\\.srs$"; "")) | gsub("[^A-Za-z0-9_-]"; "-"))
-      ] | unique
-    ' 2>/dev/null || echo '[]')"
+    warp_mode="$(echo "$meta_json" | jq -r 'if (.warp.mode // "off") == "all" then "all" elif (.warp.mode // "off") == "rules" then "rules" else "off" end' 2>/dev/null || echo "off")"
+    if [ "$warp_mode" = "rules" ]; then
+      warp_tags_json="$(echo "$meta_json" | jq -c '
+        [
+          .warp.rules[]?
+          | (.file // "") as $file
+          | select($file != "")
+          | "relay-" + (($file | sub("\\.srs$"; "")) | gsub("[^A-Za-z0-9_-]"; "-"))
+        ] | unique
+      ' 2>/dev/null || echo '[]')"
+    fi
   fi
   if ! echo "$normalized" | jq -e '((.outbounds // []) + (.endpoints // []))[]? | select((.tag // "") == "warp")' >/dev/null 2>&1; then
     warp_mode="off"
@@ -2709,7 +2911,7 @@ route_rebuild(){
 
   preserved_rules_json="$(
     echo "$normalized" | jq -c '
-      [ .route.rules[]? | select(.auth_user? == null and .inbound? == null and . != {action:"reject"}) ]
+      [ .route.rules[]? | select(.auth_user? == null and .inbound? == null and . != {action:"reject"} and . != {action:"sniff"}) ]
     '
   )" || return 1
 
@@ -2718,13 +2920,15 @@ route_rebuild(){
     --argjson relay "$relay_pairs_json" \
     --argjson kept "$preserved_rules_json" \
     --argjson relay_rule_groups "$relay_available_groups_json" \
-    --argjson warp_tags "$warp_available_tags_json" '
+    --argjson warp_tags "$warp_available_tags_json" \
+    --arg warp_mode "$warp_mode" '
     .route.rules = (
-      ($kept // [])
+      [{action:"sniff"}]
+      + ($kept // [])
       + (($relay // []) | group_by(.o) | map({auth_user:(map(.u) | unique | sort), outbound:.[0].o}))
       + (if ($core_auth | length) > 0 then (($relay_rule_groups // []) | map(select((.tags // []) | length > 0) | {auth_user:($core_auth | unique | sort),rule_set:(.tags | unique | sort),outbound:.o})) else [] end)
-      + (if (($core_auth | length) > 0 and ($warp_tags | length) > 0) then [{auth_user:($core_auth | unique | sort),rule_set:$warp_tags,outbound:"warp"}] else [] end)
-      + (if ($core_auth | length) > 0 then [{auth_user:($core_auth | unique | sort),outbound:"direct"}] else [] end)
+      + (if (($core_auth | length) > 0 and $warp_mode == "rules" and ($warp_tags | length) > 0) then [{auth_user:($core_auth | unique | sort),rule_set:$warp_tags,outbound:"warp"}] else [] end)
+      + (if ($core_auth | length) > 0 then [{auth_user:($core_auth | unique | sort),outbound:(if $warp_mode == "all" then "warp" else "direct" end)}] else [] end)
     )
     # 保留规则的完整条件和顺序；生成的用户列表已在上面 unique。
     # 不可用 outbound/auth_user/rule_set 三字段对用户规则做全局去重。
@@ -3036,10 +3240,10 @@ split_rule_overview_lines() {
   ' 2>/dev/null)" || combined='[]'
   count="$(echo "$combined" | jq 'length' 2>/dev/null)" || count=0
   if [ "$count" -eq 0 ]; then
-    echo "分流总览：暂无规则"
+    echo "直连节点分流：暂无规则"
     return 0
   fi
-  echo "分流总览：（共 ${count} 条）"
+  echo "直连节点分流：（共 ${count} 条）"
   sorted="$(echo "$combined" | jq -r '
     def preset_index($file):
       if   $file == "geosite-category-ai-!cn.srs" then 0
@@ -3063,7 +3267,7 @@ split_rule_overview_lines() {
       relay:*) arrow="落地机 ${dest#relay:}" ;;
       *)       arrow="$dest" ;;
     esac
-    padded="$(pad_display_text "$display" 22)"
+    padded="$(pad_display_text "$display" 24)"
     printf '  %s → %s\n' "$padded" "$arrow"
   done <<< "$sorted"
 }
@@ -3145,41 +3349,32 @@ show_managed_relay_lines() {
 }
 
 relay_full_summary_lines() {
-  local json="$1" summary
-  summary="$(
+  local json="$1" pairs node land padded
+  pairs="$(
     relay_list_table "$json" | awk -F '\x01' '
       function node_part(s) { sub(/@.*/, "", s); return s }
       function land_part(s) { sub(/^.*-to-/, "", s); return s }
       NF >= 2 {
         node = node_part($2)
         if (node !~ /-to-/) next
-        entry = node
-        sub(/-to-.*/, "", entry)
         land = land_part(node)
-        key = entry SUBSEP land
-        if (!(key in seen)) {
-          seen[key] = 1
-          if (!(entry in entry_seen)) {
-            entry_seen[entry] = 1
-            entries[++entry_count] = entry
-          }
-          lands[entry] = lands[entry] (lands[entry] == "" ? "" : "、") land
-        }
-      }
-      END {
-        if (entry_count == 0) {
-          print "全部流量转发：未启用"
-        } else {
-          print "全部流量转发："
-          for (i = 1; i <= entry_count; i++) {
-            entry = entries[i]
-            printf "  - %-18s → 落地机：%s\n", entry, lands[entry]
-          }
+        if (!(node in seen)) {
+          seen[node] = 1
+          printf "%s\x01%s\n", node, land
         }
       }
     '
   )"
-  printf '%s\n' "$summary"
+  if [ -z "$pairs" ]; then
+    echo "中转节点（全部流量转发）：未启用"
+    return 0
+  fi
+  echo "中转节点（全部流量转发）："
+  while IFS=$'\x01' read -r node land; do
+    [ -n "$node" ] || continue
+    padded="$(pad_display_text "$node" 24)"
+    printf '  %s → 落地机：%s\n' "$padded" "$land"
+  done <<< "$pairs"
 }
 
 # ---------- SOCKS 落地 ----------
@@ -3192,12 +3387,24 @@ relay_socks_outbound_json() {
   '
 }
 
+is_valid_landing_id() {
+  local v="${1:-}"
+  [ -n "$v" ] || return 1
+  # 支持中文、字母、数字、点、下划线、短横线；禁止空白、控制字符、分隔/引号保留字符以及 -to- 子串
+  [[ "$v" =~ [[:space:][:cntrl:]] ]] && return 1
+  case "$v" in
+    *@*|*/*|*:*|*\"*|*\'*|*\\*|*-to-*) return 1 ;;
+  esac
+  return 0
+}
+
 relay_prompt_landing_id() {
   local land_var="$1" _land
-  read -r -p "落地标识（回车返回，如 sg01）: " _land
-  [ -z "${_land:-}" ] && { warn "已取消，返回上一级。"; return 1; }
-  if ! [[ "$_land" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-    warn "落地标识仅允许字母、数字、点、下划线、短横线。"
+  read -r -p "  落地标识（回车返回，支持中文，如 阿里香港1 或 sg01）: " _land
+  _land="$(trim_ws "${_land:-}")"
+  [ -z "${_land:-}" ] && { warn "已取消，返回。"; return 1; }
+  if ! is_valid_landing_id "$_land"; then
+    warn "落地标识不能包含空格、@ / : 引号或 -to-。"
     return 1
   fi
   printf -v "$land_var" '%s' "$_land"
@@ -3208,15 +3415,15 @@ relay_prompt_landing_details() {
   local _ip _relay_port _username _password input
 
   echo ""
-  echo -e "${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
-  echo -e "${D}或直接回车手动输入各项参数${NC}"
-  read -r -p "> " input
+  echo -e "  ${C}请粘贴落地机对接串（格式：socks5://user:pass@ip:port）${NC}"
+  echo -e "  ${D}或直接回车手动输入各项参数${NC}"
+  read -r -p "  > " input
   input="$(trim_ws "${input:-}")"
 
-  # 尝试解析 SOCKS5 URI（支持有密码、无密码、以及无认证 socks5://host:port，兼容 IPv6 [::1]:port）
+  # 尝试解析 SOCKS5 URI（支持有密码、无密码、URL 编码与含 / 的存量密码、无认证，兼容 IPv6 [::1]:port）
   if [[ "$input" =~ ^socks5:// ]]; then
     local rest="${input#socks5://}"
-    rest="${rest%%/*}"
+    rest="${rest%%#*}"
     local auth_part="" hostport=""
     if [[ "$rest" == *"@"* ]]; then
       auth_part="${rest%@*}"
@@ -3224,6 +3431,7 @@ relay_prompt_landing_details() {
     else
       hostport="$rest"
     fi
+    hostport="${hostport%%/*}"
     if [[ "$hostport" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
       _ip="${BASH_REMATCH[1]}"
       _relay_port="${BASH_REMATCH[2]}"
@@ -3237,10 +3445,10 @@ relay_prompt_landing_details() {
     if [ -n "$_ip" ] && is_valid_port "$_relay_port"; then
       if [ -n "$auth_part" ]; then
         if [[ "$auth_part" == *:* ]]; then
-          _username="${auth_part%%:*}"
-          _password="${auth_part#*:}"
+          _username="$(url_decode "${auth_part%%:*}")"
+          _password="$(url_decode "${auth_part#*:}")"
         else
-          _username="$auth_part"
+          _username="$(url_decode "$auth_part")"
           _password=""
         fi
       else
@@ -3249,23 +3457,6 @@ relay_prompt_landing_details() {
       fi
 
       param_echo "解析成功" "IP=${_ip}，端口=${_relay_port}，用户=${_username:-无}"
-
-      # 连通性测试（使用参数数组，防止特殊密码字符拆词；套 spinner，4 秒超时）
-      if has_cmd curl; then
-        local _test_host
-        _test_host="$(format_host_for_uri "$_ip")"
-        _relay_test_socks() {
-          local -a args=(curl -fsS --max-time 4 --connect-timeout 3 --socks5 "${_test_host}:${_relay_port}")
-          if [ -n "$_username" ]; then
-            args+=(--proxy-user "${_username}:${_password}")
-          fi
-          args+=(https://www.cloudflare.com/cdn-cgi/trace)
-          "${args[@]}" >/dev/null 2>&1
-        }
-        if ! run_with_spinner "正在测试落地机 SOCKS5 连通性..." _relay_test_socks; then
-          warn "连通性测试未通过（仍可保存，请检查落地机防火墙是否放行 TCP ${_relay_port}）。"
-        fi
-      fi
 
       printf -v "$ip_var" '%s' "$_ip"
       printf -v "$port_var" '%s' "$_relay_port"
@@ -3281,19 +3472,19 @@ relay_prompt_landing_details() {
     echo ""
   fi
 
-  read -r -p "落地 IP 地址（回车返回）: " _ip
-  [ -z "${_ip:-}" ] && { warn "已取消，返回上一级。"; return 1; }
+  read -r -p "  落地 IP 地址（回车返回）: " _ip
+  [ -z "${_ip:-}" ] && { warn "已取消，返回。"; return 1; }
 
-  read -r -p "落地 SOCKS 端口（默认: 1080）: " _relay_port
+  read -r -p "  落地 SOCKS 端口（默认: 1080）: " _relay_port
   _relay_port="${_relay_port:-1080}"
   if ! is_valid_port "$_relay_port"; then
-    warn "落地 SOCKS 端口无效，已返回上一级。"
+    warn "落地 SOCKS 端口无效，已返回。"
     return 1
   fi
 
-  read -r -p "落地 SOCKS Username（无认证可留空）: " _username
+  read -r -p "  落地 SOCKS Username（无认证可留空）: " _username
   if [ -n "${_username:-}" ]; then
-    read -r -p "落地 SOCKS Password: " _password
+    read -r -p "  落地 SOCKS Password: " _password
   else
     _password=""
   fi
@@ -3371,13 +3562,14 @@ relay_choose_landing_by_id_or_return() {
   existing="$(relay_known_landing_json "$json" "$selected_land")"
 
   if echo "$existing" | jq -e 'type == "object" and (.server // "") != ""' >/dev/null 2>&1; then
-    echo
-    echo "当前落地机：$(relay_landing_display "$existing")"
-    echo
-    echo -e "  ${C}1.${NC} 使用已有落地机"
-    echo -e "  ${C}2.${NC} 更新落地机信息"
-    echo -e "  ${R}0.${NC} 返回上一级"
-    read -r -p "请选择操作: " choice
+    echo ""
+    echo -e "  ${D}当前落地机：${NC}${UI_TXT}$(relay_landing_display "$existing")${NC}"
+    echo ""
+    echo -e "  ${C}1.${NC} ${UI_TXT}使用已有落地机${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}更新落地机信息${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
+    read -r -p "  请选择操作: " choice
     case "${choice:-}" in
       1) printf -v "$outvar" '%s' "$existing"; return 0 ;;
       2)
@@ -3386,7 +3578,7 @@ relay_choose_landing_by_id_or_return() {
         printf -v "$outvar" '%s' "$candidate"
         return 0
         ;;
-      *) warn "已取消，返回上一级。"; return 1 ;;
+      *) warn "已取消，返回。"; return 1 ;;
     esac
   fi
 
@@ -3405,26 +3597,27 @@ relay_add() {
 
   mapfile -t lines < <(protocol_entry_inventory "$json" | sort_tsv_by_protocol 1 | head -100)
   if [ ${#lines[@]} -eq 0 ]; then
-    err "当前没有任何入站协议，请先在协议管理里安装协议。"
+    err "当前没有任何入站节点，请先在「节点管理」里安装节点。"
     pause
     return 1
   fi
 
   clear
-  echo -e "${C}--- 添加/覆盖全部流量中转 ---${NC}"
-  echo -e "${C}请选择入站协议：${NC}"
+  print_rect_title "本机作为中转机" 48
+  echo -e "  ${D}请选择要转发的入站节点：${NC}"
   local i=1 tag proto port
   for line in "${lines[@]}"; do
     IFS=$'\x01' read -r tag proto port <<< "$line"
-    echo -e "  [$i] ${G}${tag}${NC}"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${tag}${NC}"
     i=$((i+1))
   done
   echo ""
-  echo -e "${C}当前已配置全部流量中转：${NC}"
+  echo -e "  ${D}当前已配置全部流量中转：${NC}"
   if ! show_managed_relay_lines "$json"; then
-    echo -e "  ${Y}当前没有全部流量中转。${NC}"
+    echo -e "    ${D}暂无全部流量中转${NC}"
   fi
-  read -r -p "请选择编号（回车返回上一级）: " choice
+  echo ""
+  read -r -p "  请选择编号（回车返回）: " choice
   if [ -z "${choice:-}" ]; then
     return 0
   fi
@@ -3445,11 +3638,18 @@ relay_add() {
   out_tag="$(relay_outbound_tag "$entry_key" "$land")"
 
   local new_user new_out updated_json meta_json relay_json
-  new_user="$(build_user_object_from_inbound "$inbound" "$relay_user")" || {
-    err "不支持的入站协议，无法生成中转用户。"
-    pause
-    return 1
-  }
+  # 若该入口+落地组合已有中转凭据，优先复用原凭据，避免更新落地地址后老客户端链接失效
+  new_user="$(find_user_obj_in_inbound "$inbound" "$relay_user")"
+  if [ -z "$new_user" ] && user_db_exists; then
+    new_user="$(user_db_load | jq -c --arg ru "$relay_user" '.users.admin.credentials[$ru] // empty' 2>/dev/null || true)"
+  fi
+  if [ -z "$new_user" ]; then
+    new_user="$(build_user_object_from_inbound "$inbound" "$relay_user")" || {
+      err "不支持的入站协议，无法生成中转用户。"
+      pause
+      return 1
+    }
+  fi
   new_out="$(relay_socks_outbound_json "$out_tag" "$ip" "$relay_port" "$username" "$password")"
 
   updated_json="$(echo "$json" | jq "${JQ_AUTH_USERS}"'
@@ -3486,18 +3686,20 @@ relay_add() {
     sync_user_usage_counters || true
     db_json="$(user_db_load)"
     db_json="$(user_db_on_node_added "$db_json" "$relay_user")"
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$updated_json" "$meta_json"; then
+    _relay_apply_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2" "$3"; }
+    if run_with_spinner "正在应用中转配置..." _relay_apply_with_db "$db_json" "$updated_json" "$meta_json"; then
       _relay_ok=1
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$updated_json" "$meta_json"; then
+    _relay_apply_plain() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+    if run_with_spinner "正在应用中转配置..." _relay_apply_plain "$updated_json" "$meta_json"; then
       _relay_ok=1
     fi
   fi
   if [ "$_relay_ok" -eq 1 ]; then
     ok "全部流量中转已添加：${relay_user}（落地 SOCKS: ${ip}:${relay_port}）"
   else
-    warn "全部流量中转添加失败，已返回上一级。"
+    warn "全部流量中转添加失败，已返回。"
   fi
   pause
   return 0
@@ -3783,7 +3985,7 @@ relay_apply_meta_json_state() {
   meta_json="$(relay_meta_replace_in_meta_json "$meta_json" "$normalized_relay")" || return 1
   json="$(config_load)"
   projected="$(relay_project_partial_state_with_meta "$json" "$meta_json")" || return 1
-  _CONFIG_APPLY_QUIET_OK=1 _CONFIG_SKIP_USAGE_SYNC=1 config_and_meta_apply "$projected" "$meta_json"
+  _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$projected" "$meta_json"
 }
 
 relay_apply_partial_state() {
@@ -3840,12 +4042,11 @@ relay_custom_rule_menu() {
   init_manager_env || return 1
   json="$(config_load)"
   clear
-  print_rect_title "自定义网站规则"
-  echo "请先在以下页面查找规则名："
-  echo "$RELAY_RULE_LOOKUP_URL"
-  echo
-  echo "例如：openai 或 geosite-openai 或 geosite-openai.srs"
-  read -r -p "请输入规则名（回车返回）：" raw
+  print_rect_title "自定义网站规则" 50
+  echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将转发至所选落地机。${NC}"
+  echo -e "  ${D}规则列表：${RELAY_RULE_LOOKUP_URL}${NC}"
+  echo ""
+  read -r -p "  请输入规则名（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   file="$(relay_normalize_rule_file "$raw")" || { pause; return 1; }
   if ! relay_validate_rule_file "$file"; then
@@ -3905,33 +4106,32 @@ relay_delete() {
   fi
 
   clear
-  print_rect_title "删除中转规则"
-  relay_hr
+  print_rect_title "删除中转规则" 50
   local i=1
   if [ ${#node_lines[@]} -gt 0 ]; then
-    echo "全部流量转发至落地机："
+    echo -e "  ${D}全部流量转发至落地机：${NC}"
     for line in "${node_lines[@]}"; do
       IFS=$'\x01' read -r entry relay_user out_tag <<< "$line"
       display="全部流量：${relay_user}"
       item_lines+=("full"$'\x01'"$relay_user"$'\x01'"$display")
-      echo -e "  ${C}${i}.${NC} ${display}"
+      echo -e "  ${C}${i}.${NC} ${UI_TXT}${display}${NC}"
       i=$((i+1))
     done
   fi
   if [ "$partial_count" -gt 0 ]; then
-    echo "部分流量转发至落地机："
+    echo -e "  ${D}部分流量转发至落地机：${NC}"
     while IFS=$'\x01' read -r tag display; do
       item_lines+=("partial"$'\x01'"$tag"$'\x01'"部分流量：${display}")
-      echo -e "  ${C}${i}.${NC} 部分流量：${display}"
+      echo -e "  ${C}${i}.${NC} ${UI_TXT}部分流量：${display}${NC}"
       i=$((i+1))
     done < <(echo "$partial_json" | jq -r '.[] | [(.tag // ""), ((.landing_id // "未设置") + "：" + (.name // "") + "：" + (.file // ""))] | join("\u0001")')
   fi
-  relay_hr
-  echo -e "  ${C}99.${NC} 删除全部中转规则"
-  echo -e "  ${R}0.${NC} 返回上一级"
-  echo
-  echo "多个编号用+连接，例如：1+3"
-  read -r -p "请输入要删除的编号：" choice
+  echo ""
+  echo -e "  ${R}99.${NC} ${UI_TXT}删除全部中转规则${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
+  read -r -p "  请输入要删除的编号（回车返回）：" choice
   [ -n "${choice:-}" ] || return 0
   [ "$choice" = "0" ] && return 0
 
@@ -4018,11 +4218,13 @@ relay_delete() {
     sync_user_usage_counters || true
     db_json="$(user_db_load)"
     db_json="$(user_db_cleanup_missing_nodes "$db_json" "$final_json")"
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$final_json" "$meta_json"; then
+    _relay_del_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2" "$3"; }
+    if run_with_spinner "正在删除中转规则并应用配置..." _relay_del_with_db "$db_json" "$final_json" "$meta_json"; then
       _delete_ok=1
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$final_json" "$meta_json"; then
+    _relay_del_plain() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+    if run_with_spinner "正在删除中转规则并应用配置..." _relay_del_plain "$final_json" "$meta_json"; then
       _delete_ok=1
     fi
   fi
@@ -4036,7 +4238,7 @@ relay_delete() {
       ok "部分流量中转已删除。"
     fi
   else
-    warn "中转规则删除失败，已返回上一级。"
+    warn "中转规则删除失败，已返回。"
   fi
   pause
   return 0
@@ -4050,37 +4252,37 @@ manage_relay_nodes() {
     clear
     local json act count
     json="$(config_load)"
-    print_rect_title "中转管理"
-    echo -e "${C}提示：${NC}请先在落地机用本脚本安装 socks 节点，再回来填写对接信息。"
+    print_rect_title "中转管理" 54
+    echo -e "  ${D}说明：先在落地机安装 SOCKS5 并复制对接串，再到这里粘贴即可对接。${NC}"
     echo ""
-    echo "当前中转规则："
+    ui_thin_hr 54
+    echo -e "  ${D}当前中转规则：${NC}"
     while IFS= read -r line; do
       echo "  $line"
     done < <(relay_full_summary_lines "$json")
-    echo
+    echo ""
     while IFS= read -r line; do
       echo "  $line"
     done < <(split_rule_overview_lines)
-    relay_hr
-    echo "----- 全部流量转发至落地机 -----"
-    echo -e "  ${C}1.${NC} 本机作为中转机"
-    echo
-    echo "----- 部分流量转发至落地机 -----"
-    echo -e "  ${C}2.${NC} AI 服务"
-    echo -e "  ${C}3.${NC} Google"
-    echo -e "  ${C}4.${NC} Netflix"
-    echo -e "  ${C}5.${NC} Disney+"
-    echo -e "  ${C}6.${NC} YouTube"
-    echo -e "  ${C}7.${NC} TikTok"
-    echo -e "  ${C}8.${NC} 自定义网站规则"
+    ui_thin_hr 54
+    ui_section "全部流量转发至落地机"
+    echo -e "    ${C}1.${NC} ${UI_TXT}本机作为中转机${NC}"
+    ui_section "部分流量转发至落地机"
+    echo -e "    ${C}2.${NC} ${UI_TXT}AI 服务${NC}"
+    echo -e "    ${C}3.${NC} ${UI_TXT}Google${NC}"
+    echo -e "    ${C}4.${NC} ${UI_TXT}Netflix${NC}"
+    echo -e "    ${C}5.${NC} ${UI_TXT}Disney+${NC}"
+    echo -e "    ${C}6.${NC} ${UI_TXT}YouTube${NC}"
+    echo -e "    ${C}7.${NC} ${UI_TXT}TikTok${NC}"
+    echo -e "    ${C}8.${NC} ${UI_TXT}自定义网站规则${NC}"
     count="$(relay_rules_count)"
     if [ "$count" -gt 0 ] || relay_list_table "$json" | awk 'NF {found=1} END {exit !found}'; then
-      echo -e "  ${C}9.${NC} 删除中转规则"
+      echo -e "    ${R}9.${NC} ${UI_TXT}删除中转规则${NC}"
     fi
-    echo -e "  ${R}0.${NC} 返回主菜单"
-    echo
-    echo "2-7支持用+连接，例如：2+4+7"
-    read -r -p "请选择操作: " act
+    echo -e "    ${D}0. 返回${NC}"
+    echo ""
+    echo -e "  ${D}提示：2-7 支持多选（如 2+4+7）${NC}"
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1) relay_add || true ;;
       8) relay_custom_rule_menu || true ;;
@@ -4132,24 +4334,18 @@ ensure_grpcurl() {
   if [ -x "$GRPCURL_BIN" ]; then
     return 0
   fi
-  local asset_pattern tag api api_json tmp_dir download_url
+  local ver="${GRPCURL_PINNED_VERSION:-1.9.3}" asset_name download_url tmp_dir
   case "$(uname -m)" in
-    x86_64) asset_pattern='linux_x86_64.tar.gz' ;;
-    aarch64|arm64) asset_pattern='linux_arm64.tar.gz' ;;
+    x86_64) asset_name="grpcurl_${ver}_linux_x86_64.tar.gz" ;;
+    aarch64|arm64) asset_name="grpcurl_${ver}_linux_arm64.tar.gz" ;;
     *)
       warn "当前架构暂不支持自动下载 grpcurl：$(uname -m)"
       return 1
       ;;
   esac
-  api="https://api.github.com/repos/fullstorydev/grpcurl/releases/latest"
-  api_json="$(curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 "$api" 2>/dev/null || true)"
-  [ -n "$api_json" ] || { warn "未获取到 grpcurl 最新版本。"; return 1; }
-  tag="$(echo "$api_json" | jq -r '.tag_name // empty' 2>/dev/null)" || true
-  [ -n "$tag" ] || { warn "未获取到 grpcurl 最新版本。"; return 1; }
-  download_url="$(echo "$api_json" | jq -r --arg p "$asset_pattern" '.assets[]?.browser_download_url | select(contains($p))' 2>/dev/null | head -n1)" || true
-  [ -n "$download_url" ] || { warn "未找到 grpcurl 适配当前架构的安装包。"; return 1; }
+  download_url="https://github.com/fullstorydev/grpcurl/releases/download/v${ver}/${asset_name}"
   tmp_dir="$(make_disk_tmp_dir sb-install)" || { warn "创建临时目录失败。"; return 1; }
-  if ! download_file "$download_url" "$tmp_dir/grpcurl.tar.gz" 20 3 "下载流量统计组件"; then
+  if ! download_file "$download_url" "$tmp_dir/grpcurl.tar.gz" 20 3 "下载流量统计组件 (v${ver})"; then
     rm -rf "$tmp_dir"
     warn "下载流量统计组件失败。"
     return 1
@@ -4221,14 +4417,13 @@ query_v2ray_api_uptime() {
 }
 
 query_usage_snapshot() {
-  local before after first last stats monotonic
+  local before after last stats monotonic
   before="$(singbox_process_token)" || return 1
-  first="$(query_v2ray_api_uptime)" || return 1
   stats="$(query_v2ray_api_stats_json)" || return 1
   last="$(query_v2ray_api_uptime)" || return 1
   monotonic="$(awk '{print int($1)}' /proc/uptime)" || return 1
   after="$(singbox_process_token)" || return 1
-  [ "$before" = "$after" ] && [ "$last" -ge "$first" ] || return 1
+  [ "$before" = "$after" ] || return 1
   jq -nc --arg process "$after" --argjson start "$((monotonic - last))" --argjson stats "$stats" \
     '{process:$process, start:$start, stats:$stats}'
 }
@@ -4244,7 +4439,7 @@ account_usage_snapshot() {
     | (($prev.process // "") != $snap.process or (($prev.start // 0) - $snap.start | fabs) > 2) as $new_epoch
     | (reduce ($snap.stats[]? | select((.name // "")|test("^user>>>.+>>>traffic>>>(uplink|downlink)$"))) as $s
         ({}; ($s.name|capture("^user>>>(?<user>.+)>>>traffic>>>(?<dir>uplink|downlink)$")) as $m
-          | .[$m.user][$m.dir] = ($s.value|tonumber))) as $live
+          | .[$m.user][$m.dir] = (($s.value // 0)|tonumber))) as $live
     | (reduce ($live|to_entries[]) as $item ({};
         business($item.key) as $u
         | ($item.value.uplink // 0) as $up | ($item.value.downlink // 0) as $down
@@ -4271,7 +4466,19 @@ account_usage_snapshot() {
 }
 
 sync_user_usage_counters() {
-  with_manager_lock _sync_user_usage_counters_body
+  with_manager_lock _sync_user_usage_counters_body || return $?
+  _LAST_USAGE_SYNC_TS="$(date +%s)"
+  return 0
+}
+
+# 交互展示专用短缓存采样：默认 10 秒内复用上次采样结果，避免翻页/切子菜单反复启动 grpcurl 卡顿
+sync_user_usage_counters_cached() {
+  local max_age="${1:-10}" now
+  now="$(date +%s)"
+  if [ -n "${_LAST_USAGE_SYNC_TS:-}" ] && [ $((now - _LAST_USAGE_SYNC_TS)) -ge 0 ] && [ $((now - _LAST_USAGE_SYNC_TS)) -lt "$max_age" ]; then
+    return 0
+  fi
+  sync_user_usage_counters
 }
 
 _sync_user_usage_counters_body() {
@@ -4380,8 +4587,53 @@ _user_db_touch_data_updated_at_body() {
   db_json="$(printf '%s\n' "$db_json" | jq --arg now "$now_text" '
     .meta = (.meta // {})
     | .meta.data_updated_at_text = $now
+    | .meta.last_sync_ok_at = $now
+    | .meta.last_sync_error = ""
   ')" || return 1
   user_db_save "$db_json"
+}
+
+user_db_record_sync_status() {
+  with_manager_lock _user_db_record_sync_status_body "$@"
+}
+
+_user_db_record_sync_status_body() {
+  user_db_exists || return 0
+  local status="${1:-ok}" reason="${2:-}" db_json now_text
+  db_json="$(user_db_load)"
+  now_text="$(date '+%Y-%m-%d %H:%M:%S')"
+  if [ "$status" = "ok" ]; then
+    db_json="$(printf '%s\n' "$db_json" | jq --arg now "$now_text" '
+      .meta = (.meta // {})
+      | .meta.data_updated_at_text = $now
+      | .meta.last_sync_ok_at = $now
+      | .meta.last_sync_error = ""
+    ')" || return 1
+  else
+    db_json="$(printf '%s\n' "$db_json" | jq --arg now "$now_text" --arg err "$reason" '
+      .meta = (.meta // {})
+      | .meta.last_sync_error = $err
+      | .meta.last_sync_error_at = $now
+    ')" || return 1
+  fi
+  user_db_save "$db_json"
+}
+
+# 把当前运行配置中的用户凭据缓存到 user_db（仅补充/更新，不删除已停用或暂撤权用户的旧凭据）
+user_db_capture_credentials_from_config() {
+  local db_json="$1" config_json="$2"
+  printf '%s\n' "$db_json" | jq --argjson cfg "$config_json" '
+    reduce ($cfg.inbounds[]? | .users[]?) as $u (. ;
+      ($u.name // $u.username // "") as $full
+      | if $full == "" then .
+        else
+          (if ($full | contains("@")) then ($full | split("@")[1]) else "admin" end) as $biz
+          | if .users[$biz] != null then
+              .users[$biz].credentials = ((.users[$biz].credentials // {}) + {($full): $u})
+            else . end
+        end
+    )
+  '
 }
 
 _user_db_save_body() {
@@ -4449,13 +4701,19 @@ user_db_cleanup_missing_nodes() {
   available_json="$(
     list_all_node_keys "$json" | jq -R . | jq -s '.'
   )"
-  echo "$db_json" | jq --argjson available "$available_json" '
+  echo "$db_json" | jq --argjson available "$available_json" "${JQ_NODE_PART}"'
     .users |= with_entries(
       .value.nodes = (
         (.value.nodes // [])
         | [.[] | . as $n | select(($available | index($n)) != null)]
         | unique
       )
+      | if (.value.credentials // null | type) == "object" then
+          .value.credentials |= with_entries(
+            node_part(.key) as $np
+            | select(($available | index($np)) != null)
+          )
+        else . end
     )
   '
 }
@@ -4511,10 +4769,16 @@ user_manager_apply_to_json() {
        allowed($entry), ($relays[] | . as $node | $node, allowed($node))] as $desired
       | (reduce ($ib.users // [])[] as $u ({}; .[$u.name // $u.username] //= $u)) as $existing
       | [$desired[] | . as $name
-          | ($existing[$name] // (if $proto == "socks" and node_part($name) == $entry then
-              [$ib.users[]? | select((.username // "") != "")
-               | select((node_part(.username)|contains("-to-")|not) and business(.username) == business($name))
-               | .username=$name][0] else null end)) as $object
+          | ($db.users[business($name)].credentials[$name] // null) as $cached
+          | ($existing[$name]
+             // (if $cached != null then
+                   (if $proto == "socks" then ($cached | del(.name) | .username = $name)
+                    else ($cached | del(.username) | .name = $name) end)
+                 else null end)
+             // (if $proto == "socks" and node_part($name) == $entry then
+                  [$ib.users[]? | select((.username // "") != "")
+                   | select((node_part(.username)|contains("-to-")|not) and business(.username) == business($name))
+                   | .username=$name][0] else null end)) as $object
           | {name:$name,object:$object}]
     ')" || return 1
     users_json="$(echo "$plan" | jq -c '[.[].object | select(. != null)]')" || return 1
@@ -4568,7 +4832,7 @@ filter_disabled_auth_users() {
 merge_user_edit() {
   local current="$1" before="$2" after="$3" mode="${4:-edit}" target="${5:-}"
   printf '%s' "$current" | jq --argjson before "$before" --argjson after "$after" --arg mode "$mode" --arg target "$target" '
-    def policy: del(.used_up_bytes,.used_down_bytes,.last_live_up_bytes,.last_live_down_bytes,.manual_added_bytes);
+    def policy: del(.used_up_bytes,.used_down_bytes,.last_live_up_bytes,.last_live_down_bytes,.manual_added_bytes,.credentials);
     reduce ((($before.users|keys) + ($after.users|keys)) | unique[]) as $u (. ;
       ($before.users[$u]) as $old | ($after.users[$u]) as $new
       | if $old == null then
@@ -4578,7 +4842,7 @@ merge_user_edit() {
           elif ((.users[$u]|policy) != ($old|policy)) then error("用户状态已变化，请重新确认删除: " + $u)
           else del(.users[$u]) end
         else
-          ([$new|keys[] | select(. != "used_up_bytes" and . != "used_down_bytes" and . != "last_live_up_bytes" and . != "last_live_down_bytes")
+          ([$new|keys[] | select(. != "used_up_bytes" and . != "used_down_bytes" and . != "last_live_up_bytes" and . != "last_live_down_bytes" and . != "credentials")
             | . as $f | select($new[$f] != $old[$f])]) as $fields
           | if ($fields|length) == 0 and ($u != $target or $mode != "reset") then .
             elif .users[$u] == null then error("用户已被删除: " + $u)
@@ -4598,17 +4862,76 @@ merge_user_edit() {
   '
 }
 
+# 单个用户状态实时重算（清零 / 补正 / 改套餐 / 续期共用同一套优先级）
+# 优先级：1. 手动停用 > 2. 已过期 > 3. 超流量 > 4. 正常启用
+user_db_reconcile_user_status() {
+  local db_json="$1" username="$2" today="${3:-$(user_today_date 2>/dev/null || date +%F)}"
+  printf '%s' "$db_json" | jq --arg u "$username" --arg today "$today" '
+    if .users[$u] == null then .
+    else
+      .users[$u] |= (
+        (.disabled_reason // null) as $reason
+        | (.expire_at // "0") as $exp
+        | (.quota_gb // 0) as $quota
+        | ((.used_up_bytes // 0) + (.used_down_bytes // 0) + (.manual_added_bytes // 0)) as $used
+        | if ($reason == "manual" and (.enabled != true)) then
+            .enabled = false | .disabled_reason = "manual"
+          elif ($exp != "0" and $today >= $exp) then
+            .enabled = false | .disabled_reason = "expired"
+          elif ($quota > 0 and $used >= ($quota * 1073741824)) then
+            .enabled = false | .disabled_reason = "quota_exceeded"
+          else
+            .enabled = true | .disabled_reason = null
+          end
+      )
+    end
+  '
+}
+
+# 判断两次 user_db 变更是否会影响 sing-box 运行配置（节点凭据或路由规则）
+# 返回 0 表示纯资料改动（如仅调整未触发状态变化的套餐/到期日/修正流量，或增删无节点用户），可直接落盘无需重载
+user_db_runtime_projection_unchanged() {
+  local old_db="$1" new_db="$2"
+  jq -ne --argjson a "$old_db" --argjson b "$new_db" '
+    def runtime_view:
+      (.users // {})
+      | with_entries(
+          select(.key == "admin" or (.value.allow_all_nodes == true) or ((.value.nodes // []) | length > 0))
+          | .value = {
+              enabled: (.value.enabled == true),
+              allow_all_nodes: (.value.allow_all_nodes == true),
+              nodes: ((.value.nodes // []) | sort)
+            }
+        );
+    ($a | runtime_view) == ($b | runtime_view)
+  ' >/dev/null 2>&1
+}
+
 user_manager_commit_edit() {
   with_manager_lock _user_manager_commit_edit_body "$@"
 }
 
 _user_manager_commit_edit_body() {
-  local before="$1" after="$2" mode="${3:-edit}" target="${4:-}" merged
+  local before="$1" after="$2" mode="${3:-edit}" target="${4:-}" current_db merged
   sync_user_usage_counters || return 1
-  merged="$(merge_user_edit "$(user_db_load)" "$before" "$after" "$mode" "$target")" || {
+  current_db="$(user_db_load)"
+  merged="$(merge_user_edit "$current_db" "$before" "$after" "$mode" "$target")" || {
     err "数据已变化或输入无效，请重新打开菜单后操作。"
     return 1
   }
+  if [ -n "$target" ]; then
+    merged="$(user_db_reconcile_user_status "$merged" "$target")" || return 1
+  fi
+  # 纯资料变更快速通道：不影响运行中节点权限/启停状态时，直接保存用户库，毫秒级完成
+  if [ -s "$CONFIG_FILE" ] && singbox_service_active 2>/dev/null \
+     && user_db_runtime_projection_unchanged "$current_db" "$merged"; then
+    user_db_save "$merged" || {
+      err "用户数据库保存失败。"
+      return 1
+    }
+    [ "${_USER_MANAGER_APPLY_QUIET_OK:-0}" = "1" ] || ok "用户变更已保存。"
+    return 0
+  fi
   _user_manager_apply_changes_body "$merged"
 }
 
@@ -4631,6 +4954,7 @@ _user_manager_apply_changes_body() {
     err "生成用户节点关系失败。"
     return 1
   }
+  db_json="$(user_db_capture_credentials_from_config "$db_json" "$applied_json")" || return 1
 
   local old_db_json="" had_db=0
   if user_db_exists; then
@@ -4676,10 +5000,13 @@ _user_manager_apply_changes_body() {
 }
 
 user_manager_runtime_sync() {
-  local db_json current_json desired_json current_norm desired_norm
+  local db_json current_json desired_json current_norm desired_norm updated_db
   db_json="$(user_db_load)"
-  if [ ! -s "$USER_DB_FILE" ]; then
+  if [ ! -e "$USER_DB_FILE" ]; then
     user_db_save "$db_json" || return 1
+  elif ! user_db_exists; then
+    err "用户数据库异常，已跳过自动同步以保护现有数据：$USER_DB_FILE"
+    return 1
   fi
 
   current_json="$(config_load)"
@@ -4687,6 +5014,11 @@ user_manager_runtime_sync() {
     err "生成用户流量统计配置失败。"
     return 1
   }
+
+  updated_db="$(user_db_capture_credentials_from_config "$db_json" "$desired_json")" || return 1
+  if [ "$(printf '%s' "$db_json" | jq -Sc .)" != "$(printf '%s' "$updated_db" | jq -Sc .)" ]; then
+    user_db_save "$updated_db" || return 1
+  fi
 
   current_norm="$(echo "$current_json" | jq -S .)"
   desired_norm="$(echo "$desired_json" | jq -S .)"
@@ -4719,7 +5051,14 @@ user_manager_reconcile_user_state() {
 _user_manager_reconcile_user_state_body() {
   init_manager_env || return 1
   user_db_exists || return 0
-  sync_user_usage_counters || return 1
+  local usage_sync_rc=0
+  if ! sync_user_usage_counters; then
+    if [ "${_USER_WATCH_ALLOW_STALE_SYNC:-0}" = "1" ]; then
+      usage_sync_rc=1
+    else
+      return 1
+    fi
+  fi
 
   local db_json json today period today_day last_day result changed
   db_json="$(user_db_load)"
@@ -4794,7 +5133,7 @@ _user_manager_reconcile_user_state_body() {
   if [ "$changed" = "1" ]; then
     user_manager_apply_changes "$result" "$json" >/dev/null 2>&1 || return 1
   fi
-  return 0
+  return "$usage_sync_rc"
 }
 
 apply_automatic_user_controls() {
@@ -4803,7 +5142,7 @@ apply_automatic_user_controls() {
 
 user_watch_run() {
   # cron 场景下用 flock 排他锁，避免与交互式操作并发修改文件
-  local lock_fd
+  local lock_fd sync_ok=1 ctrl_ok=1 err_msg="" sync_err="" ctrl_err=""
   user_db_exists || return 0
   mkdir -p "$(dirname "$SB_LOCK_FILE")" 2>/dev/null || true
   if ! has_cmd flock || ! { exec {lock_fd}>"$SB_LOCK_FILE"; } 2>/dev/null; then
@@ -4813,23 +5152,45 @@ user_watch_run() {
   flock -n "$lock_fd" || { exec {lock_fd}>&-; return 0; }
   # 设置哨兵告知嵌套的 config_apply 已持锁，避免重入死锁
   _CONFIG_LOCK_HELD=1
-  if user_manager_background_sync >/dev/null 2>&1; then
-    apply_automatic_user_controls >/dev/null 2>&1 || true
-    user_db_touch_data_updated_at >/dev/null 2>&1 || true
+  if ! sync_err="$(user_manager_background_sync 2>&1 >/dev/null)"; then
+    sync_ok=0
+    sync_err="$(printf '%s' "$sync_err" | tr '\r\n' ' ' | sed 's/  */ /g' | cut -c1-120)"
+    err_msg="配置同步失败${sync_err:+：${sync_err}}"
+  fi
+  if ! ctrl_err="$(_USER_WATCH_ALLOW_STALE_SYNC=1 apply_automatic_user_controls 2>&1 >/dev/null)"; then
+    ctrl_ok=0
+    ctrl_err="$(printf '%s' "$ctrl_err" | tr '\r\n' ' ' | sed 's/  */ /g' | cut -c1-120)"
+    err_msg="${err_msg:+${err_msg}；}自动控制失败${ctrl_err:+：${ctrl_err}}"
+  fi
+  if [ "$sync_ok" -eq 1 ] && [ "$ctrl_ok" -eq 1 ]; then
+    user_db_record_sync_status ok >/dev/null 2>&1 || true
+  else
+    user_db_record_sync_status err "${err_msg:-后台同步失败}" >/dev/null 2>&1 || true
   fi
   _CONFIG_LOCK_HELD=0
   exec {lock_fd}>&-
+  [ "$sync_ok" -eq 1 ] && [ "$ctrl_ok" -eq 1 ]
 }
 
 ensure_user_manager_ready() {
   init_manager_env || return 1
-  if ! user_db_exists; then
-    user_db_save "$(user_db_min_template)" || {
-      err "用户数据库初始化失败：$USER_DB_FILE"
-      return 1
-    }
-    ok "已初始化用户数据库，默认启用 admin 用户。"
+  if user_db_exists; then
+    return 0
   fi
+  if [ -e "$USER_DB_FILE" ]; then
+    if [ -s "$USER_DB_FILE" ]; then
+      backup_corrupt_json_file "$USER_DB_FILE" || true
+    fi
+    err "检测到用户数据库异常（为空、格式损坏或缺少 admin 记录）：$USER_DB_FILE"
+    warn "为防止丢失已有用户和流量数据，已停止自动重置；当前服务保持原状。"
+    warn "建议：检查该文件内容，或从同目录 .corrupt.* 备份文件恢复。"
+    return 1
+  fi
+  user_db_save "$(user_db_min_template)" || {
+    err "用户数据库初始化失败：$USER_DB_FILE"
+    return 1
+  }
+  ok "已初始化用户数据库，默认启用 admin 用户。"
   return 0
 }
 
@@ -4851,158 +5212,301 @@ user_manager_background_sync() {
 # ============================================================
 
 user_package_invalid_return() {
-  ui_echo "${Y}[WARN]${NC} 输入无效，未作修改，已返回上一级。"
+  ui_echo "  ${Y}!${NC} 输入无效，未作修改，已返回。"
 }
 
 show_user_status_table() {
-  local db_json="$1"
-  local sep=$'\t'
-  local header widths_line row_line
-  local -a rows=()
-  local -a cols=()
+  local db_json="$1" page="${2:-1}" page_size="${3:-0}"
+  local term_cols=80 narrow=0
+  if [ -n "${COLUMNS:-}" ] && [[ "${COLUMNS}" =~ ^[0-9]+$ ]]; then
+    term_cols="$COLUMNS"
+  elif [ -t 1 ] && command -v tput >/dev/null 2>&1; then
+    term_cols="$(tput cols 2>/dev/null || echo 80)"
+  fi
+  [ "$term_cols" -lt 70 ] && narrow=1
 
-  header="用户名${sep}状态${sep}已用 / 套餐${sep}进度${sep}重置日${sep}到期"
-  rows+=("$header")
+  # 单次 jq + 单次 awk 完成整张表的格式化、宽度计算与分页（零逐行子进程）
+  printf '%s\n' "$db_json" | jq -r '
+    .users
+    | to_entries
+    | .[]
+    | (.value.enabled == true) as $en
+    | (.value.disabled_reason // "") as $reason
+    | (if $en then "正常"
+       elif $reason == "quota_exceeded" or $reason == "quota" then "超流量"
+       elif $reason == "expired" then "已过期"
+       else "已停用" end) as $st
+    | ((.value.used_up_bytes // 0) + (.value.used_down_bytes // 0) + (.value.manual_added_bytes // 0)) as $used
+    | (.value.quota_gb // 0) as $qgb
+    | [
+        .key,
+        $st,
+        ($used | tostring),
+        ($qgb | tostring),
+        (if (.value.reset_day // 0) == 0 then "不重置" elif (.value.reset_day // 0) == 32 then "月底" else ((.value.reset_day|tostring) + "号") end),
+        (if (.value.expire_at // "0") == "0" then "永久" else (.value.expire_at // "0") end)
+      ] | join("\u0001")
+  ' | LC_ALL=C awk -F $'\x01' \
+    -v narrow="$narrow" \
+    -v page="$page" \
+    -v page_size="$page_size" \
+    -v c_w="$W" -v c_g="$G" -v c_y="$Y" -v c_r="$R" -v c_d="$D" -v c_nc="$NC" '
+    function dwidth(s,    t, n, i, c, b3, w) {
+      t = s
+      gsub(/\033\[[0-9;]*[A-Za-z]/, "", t)
+      gsub(/\\033\[[0-9;]*[A-Za-z]/, "", t)
+      n = length(t); i = 1; w = 0
+      while (i <= n) {
+        c = substr(t, i, 1)
+        if (c >= " " && c <= "~") { w += 1; i += 1 }
+        else {
+          b3 = substr(t, i, 3)
+          if (b3 == "─" || b3 == "█" || b3 == "░" || b3 == "▸" || b3 == "•" || b3 == "✓" || b3 == "✗" || b3 == "—") {
+            w += 1; i += 3
+          } else if (c >= "\360") { w += 2; i += 4 }
+          else if (c >= "\340") { w += 2; i += 3 }
+          else if (c >= "\300") { w += 1; i += 2 }
+          else { i += 1 }
+        }
+      }
+      return w
+    }
+    function fmt_bytes(b) {
+      if (b < 1073741824) return sprintf("%.1f MB", b / 1048576.0)
+      if (b < 1099511627776) return sprintf("%.1f GB", b / 1073741824.0)
+      return sprintf("%.1f TB", b / 1099511627776.0)
+    }
+    function mini_bar(pct, width,    filled, i, out) {
+      if (pct < 0) pct = 0
+      if (pct > 100) pct = 100
+      filled = int((pct * width + 50) / 100)
+      if (filled > width) filled = width
+      out = ""
+      for (i = 0; i < filled; i++) out = out "█"
+      for (i = filled; i < width; i++) out = out "░"
+      return out
+    }
+    function pad_cell(text, target,    cur, p, sp, i) {
+      cur = dwidth(text)
+      if (cur >= target) return text
+      p = target - cur
+      sp = ""
+      for (i = 0; i < p; i++) sp = sp " "
+      return text sp
+    }
+    BEGIN {
+      if (narrow) {
+        ncols = 3
+        h[1] = "用户名"; h[2] = "状态"; h[3] = "已用/额度"
+      } else {
+        ncols = 6
+        h[1] = "用户名"; h[2] = "状态"; h[3] = "已用 / 套餐"; h[4] = "进度"; h[5] = "重置日"; h[6] = "到期日"
+      }
+      for (k = 1; k <= ncols; k++) maxw[k] = dwidth(h[k])
+      total = 0
+    }
+    NF >= 6 {
+      total++
+      raw_name[total] = $1
+      raw_st[total] = $2
+      raw_used[total] = $3 + 0
+      raw_qgb[total] = $4 + 0
+      raw_reset[total] = $5
+      raw_expire[total] = $6
+    }
+    END {
+      if (page_size > 0 && total > page_size) {
+        total_pages = int((total + page_size - 1) / page_size)
+        if (page < 1) page = 1
+        if (page > total_pages) page = total_pages
+        start_i = (page - 1) * page_size + 1
+        end_i = start_i + page_size - 1
+        if (end_i > total) end_i = total
+      } else {
+        total_pages = 1
+        page = 1
+        start_i = 1
+        end_i = total
+      }
 
-  while IFS= read -r row_line; do
-    [ -n "$row_line" ] && rows+=("$row_line")
-  done < <(
-    printf '%s\n' "$db_json" | jq -r '
-      .users
-      | to_entries
-      | .[]
-      | (.value.enabled == true) as $en
-      | (.value.disabled_reason // "") as $reason
-      | (if $en then "正常"
-         elif $reason == "quota_exceeded" or $reason == "quota" then "超流量"
-         elif $reason == "expired" then "已过期"
-         else "已停用" end) as $st
-      | ((.value.used_up_bytes // 0) + (.value.used_down_bytes // 0) + (.value.manual_added_bytes // 0)) as $used
-      | (.value.quota_gb // 0) as $qgb
-      | [
-          .key,
-          $st,
-          ($used | tostring),
-          ($qgb | tostring),
-          (if (.value.reset_day // 0) == 0 then "不重置" elif (.value.reset_day // 0) == 32 then "月底" else ((.value.reset_day|tostring) + "号") end),
-          (if (.value.expire_at // "0") == "0" then "永久" else (.value.expire_at // "0") end)
-        ] | join("\u0001")
-    ' | while IFS=$'\x01' read -r c_name c_status c_used c_qgb c_reset c_expire; do
-          local used_txt usage_col bar_col pct status_colored
-          used_txt="$(format_bytes_human "$c_used")"
+      shown = 0
+      for (idx = start_i; idx <= end_i; idx++) {
+        shown++
+        name = raw_name[idx]
+        st = raw_st[idx]
+        used = raw_used[idx]
+        qgb = raw_qgb[idx]
 
-          # 状态列语义配色
-          if [ "$c_status" = "正常" ]; then
-            status_colored="${G}正常${NC}"
-          elif [ "$c_status" = "超流量" ]; then
-            status_colored="${R}超流量${NC}"
-          elif [ "$c_status" = "已过期" ]; then
-            status_colored="${R}已过期${NC}"
-          else
-            status_colored="${D}${c_status}${NC}"
-          fi
+        if (st == "正常") st_col = c_g st c_nc
+        else if (st == "超流量" || st == "已过期") st_col = c_r st c_nc
+        else st_col = c_d st c_nc
 
-          if [ "${c_qgb:-0}" -gt 0 ] 2>/dev/null; then
-            usage_col="${used_txt} / ${c_qgb}GB"
-            pct="$(awk -v u="$c_used" -v q="$c_qgb" 'BEGIN {
-              p = (u * 100.0) / (q * 1073741824.0);
-              if (p < 0) p = 0;
-              if (p > 100) p = 100;
-              printf "%d", p + 0.5;
-            }')"
-            # 进度条语义配色：<80% 绿，80-99% 黄，≥100% 红
-            if [ "$pct" -ge 100 ]; then
-              bar_col="${R}$(ui_mini_bar "$pct" 8) ${pct}%${NC}"
-            elif [ "$pct" -ge 80 ]; then
-              bar_col="${Y}$(ui_mini_bar "$pct" 8) ${pct}%${NC}"
-            else
-              bar_col="${G}$(ui_mini_bar "$pct" 8) ${pct}%${NC}"
-            fi
-          else
-            usage_col="${used_txt} / 不限"
-            bar_col="—"
-          fi
-          printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$c_name" "$status_colored" "$usage_col" "$bar_col" "$c_reset" "$c_expire"
-      done
-  )
+        used_txt = fmt_bytes(used)
+        if (qgb > 0) {
+          usage_col = narrow ? (used_txt "/" qgb "G") : (used_txt " / " qgb "GB")
+          pct = int((used * 100.0) / (qgb * 1073741824.0) + 0.5)
+          if (pct < 0) pct = 0
+          if (pct > 100) pct = 100
+          b = mini_bar(pct, 8) " " pct "%"
+          if (pct >= 100) bar_col = c_r b c_nc
+          else if (pct >= 80) bar_col = c_y b c_nc
+          else bar_col = c_g b c_nc
+        } else {
+          usage_col = narrow ? (used_txt "/不限") : (used_txt " / 不限")
+          bar_col = "—"
+        }
 
-  widths_line="$(table_compute_widths "$sep" "${rows[@]}")"
+        cell[shown, 1] = name
+        cell[shown, 2] = st_col
+        cell[shown, 3] = usage_col
+        if (!narrow) {
+          cell[shown, 4] = bar_col
+          cell[shown, 5] = raw_reset[idx]
+          cell[shown, 6] = raw_expire[idx]
+        }
+        for (k = 1; k <= ncols; k++) {
+          cw = dwidth(cell[shown, k])
+          if (cw > maxw[k]) maxw[k] = cw
+        }
+      }
 
-  IFS="$sep" read -r -a cols <<< "$header"
-  local header_line divider_line divider_width
-  header_line="$(table_print_row "$widths_line" "${cols[@]}")"
-  divider_width="$(text_display_width "$header_line")"
-  divider_line=""
-  local i
-  for ((i=0; i<divider_width; i++)); do divider_line+="─"; done
+      gap = narrow ? 1 : 2
+      total_w = 0
+      for (k = 1; k <= ncols; k++) {
+        colw[k] = maxw[k] + (k < ncols ? gap : 0)
+        total_w += colw[k]
+      }
+      if (!narrow && total_w < 56) total_w = 56
+      div = ""
+      for (i = 0; i < total_w; i++) div = div "─"
 
-  ui_echo "${W}${header_line}${NC}"
-  ui_echo "${D}${divider_line}${NC}"
+      hdr = ""
+      for (k = 1; k <= ncols; k++) hdr = hdr pad_cell(h[k], colw[k])
+      printf "  %s%s%s\n", c_d, hdr, c_nc
+      printf "  %s%s%s\n", c_d, div, c_nc
 
-  for row_line in "${rows[@]:1}"; do
-    IFS="$sep" read -r -a cols <<< "$row_line"
-    table_print_row "$widths_line" "${cols[@]}"
-  done
-
-  ui_echo "${D}${divider_line}${NC}"
+      for (r = 1; r <= shown; r++) {
+        line = ""
+        for (k = 1; k <= ncols; k++) line = line pad_cell(cell[r, k], colw[k])
+        printf "  %s\n", line
+      }
+      printf "  %s%s%s\n\n", c_d, div, c_nc
+      if (total_pages > 1) {
+        printf "  %s第 %d / %d 页（共 %d 位用户，输入 n 下一页 / p 上一页）%s\n\n", c_d, page, total_pages, total, c_nc
+      }
+    }
+  '
 }
 
 show_user_detail_card() {
   local db_json="$1" username="$2"
-  local up down manual total
-  IFS=$'\x01' read -r up down manual total < <(
+  local up down manual total qgb reset_day expire_at enabled reason
+  IFS=$'\x01' read -r up down manual total qgb reset_day expire_at enabled reason < <(
     printf '%s\n' "$db_json" | jq -r --arg u "$username" '
       .users[$u] as $v
       | [
           (($v.used_up_bytes // 0) | tostring),
           (($v.used_down_bytes // 0) | tostring),
           (($v.manual_added_bytes // 0) | tostring),
-          ((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0)) | tostring)
+          ((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0)) | tostring),
+          (($v.quota_gb // 0) | tostring),
+          (($v.reset_day // 0) | tostring),
+          ($v.expire_at // "0"),
+          (($v.enabled == true) | tostring),
+          ($v.disabled_reason // "")
         ] | join("\u0001")
     '
   )
-  printf '  %b流量明细：%b上传 %b%s%b · 下载 %b%s%b · 补正 %b%s%b · 合计 %b%s%b\n' \
-    "$D" "$NC" "$C" "$(format_bytes_human "$up")" "$NC" \
-    "$C" "$(format_bytes_human "$down")" "$NC" \
-    "$C" "$(format_bytes_human "$manual")" "$NC" \
-    "$W" "$(format_bytes_human "$total")" "$NC"
+  local st_txt quota_txt
+  if [ "$enabled" = "true" ]; then
+    st_txt="${G}正常${NC}"
+  elif [ "$reason" = "quota_exceeded" ] || [ "$reason" = "quota" ]; then
+    st_txt="${R}超流量停用${NC}"
+  elif [ "$reason" = "expired" ]; then
+    st_txt="${R}已过期停用${NC}"
+  else
+    st_txt="${D}已手动停用${NC}"
+  fi
+  if [ "${qgb:-0}" -gt 0 ] 2>/dev/null; then
+    quota_txt="$(format_bytes_human "$total") / ${qgb} GB"
+  else
+    quota_txt="$(format_bytes_human "$total") / 不限"
+  fi
+
+  local col_reset col_expire col_up col_down col_manual col_total
+  col_reset="$(pad_display_text "${D}重置日${NC} ${C}$(reset_day_text "$reset_day")${NC}" 20)"
+  col_expire="${D}到期日${NC} ${C}$(expire_text "$expire_at")${NC}"
+  col_up="$(pad_display_text "${D}上传${NC} ${C}$(format_bytes_human "$up")${NC}" 20)"
+  col_down="$(pad_display_text "${D}下载${NC} ${C}$(format_bytes_human "$down")${NC}" 18)"
+  col_manual="$(pad_display_text "${D}修正${NC} ${C}$(format_bytes_human "$manual")${NC}" 18)"
+  col_total="${D}合计${NC} ${W}$(format_bytes_human "$total")${NC}"
+
+  ui_kv_line "用户状态" "${W}${username}${NC}  ${st_txt}"
+  ui_kv_line "流量上限" "${W}${quota_txt}${NC}"
+  ui_kv_line "账期设置" "${col_reset}${col_expire}"
+  ui_kv_line "流量明细" "${col_up}${col_down}${col_manual}${col_total}"
+}
+
+# 单用户摘要带（两条等宽冷灰细横线包住当前用户卡片，自动按内容最宽处算满横线）
+show_user_summary_box() {
+  local db_json="$1" username="$2" with_nodes="${3:-0}"
+  local content line w max_w=56
+  content="$(show_user_detail_card "$db_json" "$username")"
+  if [ "$with_nodes" = "1" ]; then
+    content="${content}"$'\n'"$(show_user_allowed_nodes "$db_json" "$username")"
+  fi
+  while IFS= read -r line; do
+    w="$(text_display_width "$line")"
+    w=$((w - 2))
+    [ "$w" -gt "$max_w" ] && max_w="$w"
+  done <<< "$content"
+  ui_thin_hr "$max_w"
+  printf '%s\n' "$content"
+  ui_thin_hr "$max_w"
 }
 
 prompt_reset_day() {
   local outvar="$1" val
   while true; do
-    ui_echo "0  不重置"
-    ui_echo "1-29 指定日期"
-    ui_echo "32 月底"
-    read -r -p "请输入重置日: " val
+    ui_echo "  ${D}0 不重置 · 1-29 指定日期 · 32 月底${NC}"
+    read -r -p "  请输入重置日: " val
     case "$val" in
       0|32) printf -v "$outvar" '%s' "$val"; return 0 ;;
-      '') ui_echo "${Y}[WARN]${NC} 请输入 0、1-29 或 32。" ;;
+      '') ui_echo "  ${Y}!${NC} 请输入 0、1-29 或 32。" ;;
       *)
         if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ] && [ "$val" -le 29 ]; then
           printf -v "$outvar" '%s' "$val"
           return 0
         fi
-        ui_echo "${Y}[WARN]${NC} 请输入 0、1-29 或 32。"
+        ui_echo "  ${Y}!${NC} 请输入 0、1-29 或 32。"
         ;;
     esac
   done
 }
 
 prompt_expire_date() {
-  local outvar="$1" val
-  read -r -p "请输入到期日期（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val
-  if [ "$val" = "0" ]; then
-    printf -v "$outvar" '%s' '0'
-    return 0
-  fi
-  if is_valid_ymd_date "$val"; then
-    printf -v "$outvar" '%s' "$val"
-    return 0
-  fi
-  ui_echo "${Y}[WARN]${NC} 日期不合法，未作修改，已返回上一级。"
-  return 1
+  local outvar="$1" val norm today
+  today="$(user_today_date 2>/dev/null || date +%F)"
+  while true; do
+    read -r -p "  请输入到期日（格式：YYYY-MM-DD，输入 0 表示永久，回车返回）: " val || return 1
+    val="$(trim_ws "${val:-}")"
+    if [ -z "$val" ]; then
+      return 1
+    fi
+    if [ "$val" = "0" ]; then
+      printf -v "$outvar" '%s' '0'
+      return 0
+    fi
+    if norm="$(normalize_ymd_date "$val")"; then
+      if [[ ! "$norm" > "$today" ]]; then
+        ui_echo "  ${Y}!${NC} 到期日必须晚于今天（今天为 ${today}），输入 0 表示永久，请重新输入。"
+        continue
+      fi
+      printf -v "$outvar" '%s' "$norm"
+      return 0
+    fi
+    ui_echo "  ${Y}!${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车返回），请重新输入。"
+  done
 }
 
 select_nodes_multi() {
@@ -5014,14 +5518,14 @@ select_nodes_multi() {
     printf -v "$outvar" '%s' '[]'
     return 0
   fi
-  ui_echo "请选择可用节点（多个用 + 连接，0 清除全部，回车跳过）："
+  ui_echo "  ${D}请选择可用节点（多个用 + 连接，0 清除全部，回车跳过）：${NC}"
   local i=1 node
   for node in "${nodes[@]}"; do
-    ui_echo " [$i] $node"
+    ui_echo "  ${C}${i}.${NC} ${UI_TXT}${node}${NC}"
     i=$((i+1))
   done
   local ans part selected=()
-  read -r -p "请输入编号: " ans
+  read -r -p "  请输入编号: " ans
   [ -z "${ans:-}" ] && { printf -v "$outvar" '%s' '__SKIP__'; return 0; }
   mapfile -t picks < <(parse_plus_selections "$ans")
   if [ ${#picks[@]} -eq 1 ] && [ "${picks[0]}" = "0" ]; then
@@ -5044,23 +5548,22 @@ select_nodes_multi() {
 
 show_user_allowed_nodes() {
   local db_json="$1" username="$2"
-  ui_echo "允许节点："
   if echo "$db_json" | jq -e --arg u "$username" '.users[$u].allow_all_nodes == true' >/dev/null 2>&1; then
-    if [ "$username" = "admin" ]; then
-      ui_echo "  - 全部节点（admin）"
-    else
-      ui_echo "  - 全部节点"
-    fi
+    ui_kv_line "允许节点" "${UI_TXT}全部节点${NC}"
     return 0
   fi
 
   local has_node=0 node
   while IFS= read -r node; do
     [ -n "$node" ] || continue
-    ui_echo "  - $node"
+    if [ "$has_node" -eq 0 ]; then
+      ui_kv_line "允许节点" "${UI_TXT}${node}${NC}"
+    else
+      printf '            %b%s%b\n' "$UI_TXT" "$node" "$NC"
+    fi
     has_node=1
   done < <(echo "$db_json" | jq -r --arg u "$username" '.users[$u].nodes[]? // empty' | sort_node_keys_by_protocol)
-  [ "$has_node" -eq 1 ] || ui_echo "  - （无）"
+  [ "$has_node" -eq 1 ] || ui_kv_line "允许节点" "${D}无${NC}"
 }
 
 user_add_menu() {
@@ -5069,9 +5572,9 @@ user_add_menu() {
   before_db="$db_json"
   json="$(config_load)"
   clear
-  print_rect_title "新增用户"
+  print_rect_title "新增用户" 56
   show_user_status_table "$db_json"
-  read -r -p "请输入用户名（回车返回）: " username
+  read -r -p "  请输入用户名（回车返回）: " username
   if ! is_valid_user_name "$username"; then
     warn "用户名仅允许字母、数字、点、下划线、短横线。"
     pause
@@ -5083,20 +5586,20 @@ user_add_menu() {
     pause
     return 1
   fi
-  ui_echo "${Y}折算成单向流量填入。示例：双向800G流量就填写400，单向500G流量就填写500${NC}"
-  read -r -p "请输入流量限制（GB，输入 0 表示不限，回车返回）: " quota
-  [[ "$quota" =~ ^[0-9]+$ ]] || { warn "输入无效，未作修改，已返回上一级。"; pause; return 0; }
+  ui_echo "  ${Y}折算成单向流量填入：双向 800G 填 400，单向 500G 填 500${NC}"
+  read -r -p "  请输入流量上限（GB，输入 0 表示不限，回车返回）: " quota
+  [[ "$quota" =~ ^[0-9]+$ ]] || { warn "输入无效，未作修改，已返回。"; pause; return 0; }
   prompt_reset_day reset_day
   if ! prompt_expire_date expire_at; then pause; return 0; fi
 
-  # 节点权限设置（按协议顺序展示）
+  # 分配节点（按协议顺序展示）
   allow_all_json='false'
   nodes_json='[]'
-  ui_echo "${C}--- 节点权限 ---${NC}"
+  ui_section "分配节点" >&2
   select_nodes_multi "$json" nodes_json
   if [ "$nodes_json" = "__SKIP__" ]; then
     nodes_json='[]'
-    ui_echo "已跳过节点权限设置，默认不分配节点。"
+    ui_echo "  已跳过分配节点，默认不分配节点。"
   fi
 
   db_json="$(echo "$db_json" | jq --arg u "$username" --argjson quota "$quota" --argjson reset "$reset_day" --arg expire "$expire_at" --argjson allow "$allow_all_json" --argjson nodes "$nodes_json" '
@@ -5116,11 +5619,21 @@ user_add_menu() {
       nodes: $nodes
     }
   ')"
-  user_manager_commit_edit "$before_db" "$db_json" || { pause; return 1; }
+  if run_with_spinner "正在保存用户并应用配置..." _user_commit_quiet "$before_db" "$db_json"; then
+    _LAST_USAGE_SYNC_TS="$(date +%s)"
+    ok "用户 ${username} 已添加。"
+  else
+    pause
+    return 1
+  fi
   echo ""
   if ask_confirm_default_yes "是否立即导出用户 ${username} 的节点配置？[Y/n]: "; then
     export_configs "$username" || true
   fi
+}
+
+_user_commit_quiet() {
+  _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_commit_edit "$@"
 }
 
 user_manage_permission_menu() {
@@ -5132,29 +5645,23 @@ user_manage_permission_menu() {
   local nodes=() node i raw picks=() invalid=0 sel idx selected_json new_db
 
   clear >&2
-  print_rect_title "节点权限" >&2
-  show_user_status_table "$db_json" >&2
-  current_nodes_json="$(echo "$db_json" | jq -c --arg u "$username" '(.users[$u].nodes // [])')"
-
-  ui_echo "当前已分配节点："
-  while IFS= read -r node; do
-    [ -n "$node" ] && ui_echo "- $node"
-  done < <(echo "$current_nodes_json" | jq -r '.[]?')
-  if ! echo "$current_nodes_json" | jq -e 'length > 0' >/dev/null 2>&1; then
-    ui_echo "- （无）"
-  fi
-  ui_echo "${B}--------------------------------------------------------${NC}"
+  print_rect_title "分配节点" 56 >&2
+  show_user_summary_box "$db_json" "$username" 1 >&2
+  ui_echo ""
+  ui_echo "  ${D}说明：选择该用户可使用的节点，支持多选（用 + 连接，如 1+2）。${NC}"
+  ui_echo ""
 
   # 节点列表按协议顺序排序
   mapfile -t nodes < <(list_all_node_keys "$json")
-  ui_echo "可选节点："
-  ui_echo "  0. 清除全部节点权限"
+  ui_echo "  ${D}可选节点${NC}"
+  ui_echo "  ${R}0.${NC} ${UI_TXT}清除全部节点${NC}"
   i=1
   for node in "${nodes[@]}"; do
-    ui_echo "  ${i}. ${node}"
+    ui_echo "  ${C}${i}.${NC} ${UI_TXT}${node}${NC}"
     i=$((i+1))
   done
-  read -r -p "请输入编号（多个用 + 连接，回车返回上一级）: " raw
+  ui_echo ""
+  read -r -p "  请输入编号（多个用 + 连接，回车返回）: " raw
   [ -z "${raw:-}" ] && return 1
   mapfile -t picks < <(parse_plus_selections "$raw")
   [ ${#picks[@]} -eq 0 ] && return 1
@@ -5172,7 +5679,7 @@ user_manage_permission_menu() {
   done
 
   if [ $invalid -eq 1 ]; then
-    ui_echo "${Y}[WARN]${NC} 输入编号无效，未做任何修改。"
+    ui_echo "  ${Y}!${NC} 输入编号无效，未做任何修改。"
     pause >&2
     return 1
   fi
@@ -5194,8 +5701,11 @@ user_manage_package_menu() {
   local db_json="$1" username="$2"
   local current_quota current_reset current_expire quota_in reset_in expire_in quota_val reset_val expire_val
   clear >&2
-  print_rect_title "套餐设置" >&2
-  show_user_status_table "$db_json" >&2
+  print_rect_title "套餐设置" 56 >&2
+  show_user_summary_box "$db_json" "$username" 0 >&2
+  ui_echo ""
+  ui_echo "  ${D}说明：依次调整流量上限、重置日和到期日，直接回车保留原值。${NC}"
+  ui_echo ""
 
   IFS=$'\x01' read -r current_quota current_reset current_expire < <(
     echo "$db_json" | jq -r --arg u "$username" '
@@ -5205,11 +5715,10 @@ user_manage_package_menu() {
     '
   )
 
-  ui_echo "当前流量限制：${current_quota} GB"
-  ui_echo "${D}统计口径：上传 + 下载总和（双向累计）${NC}"
-  ui_echo "单位为 GB，输入 0 表示不限"
-  ui_echo "回车：保持当前值"
-  read -r -p "请输入: " quota_in
+  ui_echo "  当前流量上限：${C}${current_quota} GB${NC}"
+  ui_echo "  ${Y}折算成单向流量填入：双向 800G 填 400，单向 500G 填 500${NC}"
+  ui_echo "  ${D}单位为 GB，输入 0 表示不限，回车保持当前值${NC}"
+  read -r -p "  请输入流量上限: " quota_in
   if [ -z "$quota_in" ]; then
     quota_val="$current_quota"
   elif [[ "$quota_in" =~ ^[0-9]+$ ]]; then
@@ -5218,12 +5727,10 @@ user_manage_package_menu() {
     user_package_invalid_return; pause >&2; return 1
   fi
 
-  ui_echo "当前重置日期：$(reset_day_text "$current_reset")"
-  ui_echo "0. 不重置"
-  ui_echo "1-29. 指定日期"
-  ui_echo "32. 月底"
-  ui_echo "回车：保持当前值"
-  read -r -p "请输入: " reset_in
+  ui_echo ""
+  ui_echo "  当前重置日：${C}$(reset_day_text "$current_reset")${NC}"
+  ui_echo "  ${D}0 不重置 · 1-29 指定日期 · 32 月底 · 回车保持当前值${NC}"
+  read -r -p "  请输入重置日: " reset_in
   if [ -z "$reset_in" ]; then
     reset_val="$current_reset"
   elif [ "$reset_in" = "0" ] || [ "$reset_in" = "32" ]; then
@@ -5234,84 +5741,85 @@ user_manage_package_menu() {
     user_package_invalid_return; pause >&2; return 1
   fi
 
-  ui_echo "当前到期时间：$(expire_text "$current_expire")"
-  ui_echo "请输入到期日期（格式：YYYY-MM-DD，输入 0 表示永久）:"
-  ui_echo "回车：保持当前值"
-  read -r -p "请输入: " expire_in
-  if [ -z "$expire_in" ]; then
-    expire_val="$current_expire"
-  elif [ "$expire_in" = "0" ]; then
-    expire_val="0"
-  elif is_valid_ymd_date "$expire_in"; then
-    expire_val="$expire_in"
-  else
-    user_package_invalid_return; pause >&2; return 1
-  fi
+  ui_echo ""
+  ui_echo "  当前到期日：${C}$(expire_text "$current_expire")${NC}"
+  ui_echo "  ${D}格式 YYYY-MM-DD，输入 0 表示永久，回车保持当前值${NC}"
+  local expire_norm
+  while true; do
+    read -r -p "  请输入到期日: " expire_in || return 1
+    expire_in="$(trim_ws "${expire_in:-}")"
+    if [ -z "$expire_in" ]; then
+      expire_val="$current_expire"
+      break
+    elif [ "$expire_in" = "0" ]; then
+      expire_val="0"
+      break
+    elif expire_norm="$(normalize_ymd_date "$expire_in")"; then
+      expire_val="$expire_norm"
+      break
+    else
+      ui_echo "  ${Y}!${NC} 日期不合法（示例：2026-12-05，输入 0 表示永久，回车保持当前值），请重新输入。"
+    fi
+  done
 
   if [ "$quota_val" = "$current_quota" ] && [ "$reset_val" = "$current_reset" ] && [ "$expire_val" = "$current_expire" ]; then
-    ui_echo "${C}[INFO]${NC} 未检测到改动，按任意键返回。"
+    ui_echo "  ${C}•${NC} 未检测到改动，按任意键返回。"
     pause >&2
     return 1
   fi
 
-  echo "$db_json" | jq --arg u "$username" --argjson quota "$quota_val" --argjson reset "$reset_val" --arg exp "$expire_val" --arg today "$(user_today_date 2>/dev/null || date +%F)" '
+  local next_db
+  next_db="$(echo "$db_json" | jq --arg u "$username" --argjson quota "$quota_val" --argjson reset "$reset_val" --arg exp "$expire_val" '
     (.users[$u].reset_day // 0) as $old_reset
-    | (.users[$u].disabled_reason // "") as $reason
-    | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + (.users[$u].manual_added_bytes // 0)) as $current_used
     | .users[$u].quota_gb = $quota
     | .users[$u].reset_day = $reset
     | .users[$u].expire_at = $exp
     | if ($old_reset != $reset) then .users[$u].last_reset_period = "" else . end
-    # 自动解封逻辑：改大套餐或续期后，如果停用原因已解决则自动恢复启用
-    | if ($reason == "quota_exceeded") then
-        if ($quota == 0 or $current_used < ($quota * 1073741824)) then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      elif ($reason == "expired") then
-        if ($exp == "0" or $exp > $today) then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      else . end
-  '
+  ')" || return 1
+  user_db_reconcile_user_status "$next_db" "$username"
 }
 
 user_add_usage_menu() {
-  local db_json="$1" username="$2" raw bytes
+  local db_json="$1" username="$2" raw bytes next_db
   clear >&2
-  print_rect_title "手动添加流量" >&2
-  show_user_status_table "$db_json" >&2
-  ui_echo "此操作会增加该用户的手动补正流量，用于对齐总量。"
-  ui_echo "支持负值输入（如 -100MB）减少补正流量。"
-  read -r -p "请输入要增添的流量（精确到小数点后一位，需带单位 MB、GB、TB，回车返回）: " raw
+  print_rect_title "修正流量" 56 >&2
+  show_user_summary_box "$db_json" "$username" 0 >&2
+  ui_echo ""
+  ui_echo "  ${D}说明：流量统计有偏差时可手动增减，支持正负数（如 +5GB 或 -100MB）。${NC}"
+  ui_echo ""
+  read -r -p "  请输入修正流量（带单位 MB/GB/TB，回车返回）: " raw
   bytes="$(parse_traffic_to_bytes "$raw")" || {
-    warn "输入无效，未作修改，已返回上一级。"
+    warn "输入无效，未作修改，已返回。"
     pause >&2
     return 1
   }
-  echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
+  next_db="$(echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
     .users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)
     # 防止总用量变成负数：确保 used_up + used_down + manual_added >= 0
     | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + .users[$u].manual_added_bytes) as $total
     | if $total < 0 then
         .users[$u].manual_added_bytes = (.users[$u].manual_added_bytes - $total)
       else . end
-  '
+  ')" || return 1
+  user_db_reconcile_user_status "$next_db" "$username"
 }
 
 user_reset_usage_menu() {
-  local db_json="$1" username="$2"
+  local db_json="$1" username="$2" next_db
   clear >&2
-  print_rect_title "手动重置流量" >&2
-  show_user_status_table "$db_json" >&2
-  ui_echo "将清零该用户的上传流量、下载流量和手动补正流量。"
-  ui_echo "此操作不会修改用户的启用状态、套餐设置、到期时间或重置日。"
+  print_rect_title "清零流量" 56 >&2
+  show_user_summary_box "$db_json" "$username" 0 >&2
+  ui_echo ""
+  ui_echo "  ${D}说明：将已用流量归零，不影响流量上限与到期日。${NC}"
+  ui_echo ""
   local ans
-  ask_confirm_yes "输入 yes 确认清零该用户流量（回车取消）: " || return 1
-  echo "$db_json" | jq --arg u "$username" '
+  ask_confirm_yes "  输入 yes 确认清零该用户流量（回车取消）: " || return 1
+  next_db="$(echo "$db_json" | jq --arg u "$username" '
     .users[$u].used_up_bytes = 0
     | .users[$u].used_down_bytes = 0
     | .users[$u].manual_added_bytes = 0
-  '
+  ')" || return 1
+  user_db_reconcile_user_status "$next_db" "$username"
 }
 
 user_date_add_months() {
@@ -5348,8 +5856,11 @@ user_renew_menu() {
   local current_expire today base_date expired=0 choice months custom_months new_expire
 
   clear >&2
-  print_rect_title "一键续期" >&2
-  show_user_status_table "$db_json" >&2
+  print_rect_title "一键续期" 56 >&2
+  show_user_summary_box "$db_json" "$username" 0 >&2
+  ui_echo ""
+  ui_echo "  ${D}说明：未过期按原到期日顺延；已过期按今天起算并自动清零流量。${NC}"
+  ui_echo ""
 
   current_expire="$(echo "$db_json" | jq -r --arg u "$username" '.users[$u].expire_at // "0"')"
   if [ "$current_expire" = "0" ]; then
@@ -5362,22 +5873,24 @@ user_renew_menu() {
   if user_expire_is_past "$today" "$current_expire"; then
     expired=1
     base_date="$today"
-    warn "用户已过期：按今天续期，并重置流量。"
+    warn "用户已过期：按今天起算续期，并自动清零流量。"
   else
     base_date="$current_expire"
   fi
 
-  ui_echo "当前到期时间：$(expire_text "$current_expire")"
-  ui_echo "续期起点：$base_date"
-  ui_echo "1. 续期一个月"
-  ui_echo "2. 续期一个季度"
-  ui_echo "3. 自定义续期月数"
-  read -r -p "请选择操作（回车返回上一级）: " choice
+  ui_echo "  当前到期日：${C}$(expire_text "$current_expire")${NC}    续期起点：${W}${base_date}${NC}"
+  ui_echo ""
+  ui_echo "  ${C}1.${NC} ${UI_TXT}续期一个月${NC}"
+  ui_echo "  ${C}2.${NC} ${UI_TXT}续期一个季度${NC}"
+  ui_echo "  ${C}3.${NC} ${UI_TXT}自定义续期月数${NC}"
+  ui_echo "  ${D}0. 返回${NC}"
+  ui_echo ""
+  read -r -p "  请选择操作（回车返回）: " choice
   case "${choice:-}" in
     1) months=1 ;;
     2) months=3 ;;
     3)
-      read -r -p "填写需要续期的月数（回车返回）: " custom_months
+      read -r -p "  填写需要续期的月数（回车返回）: " custom_months
       if ! [[ "$custom_months" =~ ^[0-9]+$ ]] || [ "$custom_months" -lt 1 ]; then
         user_package_invalid_return
         pause >&2
@@ -5385,7 +5898,7 @@ user_renew_menu() {
       fi
       months="$custom_months"
       ;;
-    "") return 1 ;;
+    0|q|Q|"") return 1 ;;
     *)
       user_package_invalid_return
       pause >&2
@@ -5398,29 +5911,30 @@ user_renew_menu() {
     pause >&2
     return 1
   }
-  param_echo "续期后到期时间" "$new_expire"
+  param_echo "续期后到期日" "$new_expire"
   ask_confirm_yn "确认续期吗？(y/N): " || {
     warn "已取消续期。"
     pause >&2
     return 1
   }
 
-  echo "$db_json" | jq --arg u "$username" --arg exp "$new_expire" --argjson expired "$expired" '
+  local next_db was_manual=0
+  if echo "$db_json" | jq -e --arg u "$username" '(.users[$u].enabled != true) and ((.users[$u].disabled_reason // "") == "manual")' >/dev/null 2>&1; then
+    was_manual=1
+  fi
+  next_db="$(echo "$db_json" | jq --arg u "$username" --arg exp "$new_expire" --argjson expired "$expired" '
     .users[$u].expire_at = $exp
     | if $expired == 1 then
         .users[$u].used_up_bytes = 0
         | .users[$u].used_down_bytes = 0
         | .users[$u].manual_added_bytes = 0
         | .users[$u].last_reset_period = ""
-        | if (.users[$u].disabled_reason // null) == "manual" then .
-          else .users[$u].enabled = true | .users[$u].disabled_reason = null
-          end
-      else
-        if (.users[$u].disabled_reason // null) == "expired" then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      end
-  '
+      else . end
+  ')" || return 1
+  if [ "$was_manual" -eq 1 ]; then
+    ui_flash_warn "续期已完成；该用户此前为手动停用，如需恢复请手动启用。"
+  fi
+  user_db_reconcile_user_status "$next_db" "$username" "$today"
 }
 
 user_manage_single() {
@@ -5428,67 +5942,111 @@ user_manage_single() {
   local db_json json act new_db mode is_admin=0
   [ "$username" = "admin" ] && is_admin=1
   while true; do
-    sync_user_usage_counters || return 1
+    sync_user_usage_counters_cached 10 >/dev/null 2>&1 || true
     db_json="$(user_db_load)"
-    json="$(config_load)"
     clear
-    print_rect_title "管理用户 · ${username}"
-    show_user_status_table "$db_json"
-    show_user_detail_card "$db_json" "$username"
-    [ $is_admin -eq 1 ] && echo -e "  ${D}admin 为系统默认管理员，不可删除，拥有全部节点权限。${NC}"
-    show_user_allowed_nodes "$db_json" "$username"
-    ui_hr
+    print_rect_title "管理用户" 56
+    show_user_summary_box "$db_json" "$username" 1
+    echo ""
     local toggle_txt
     if user_db_user_is_enabled "$db_json" "$username"; then
-      toggle_txt="停用该用户"
+      toggle_txt="停用用户"
     else
-      toggle_txt="启用该用户"
+      toggle_txt="启用用户"
     fi
-    echo -e "  ${C}1.${NC} ${toggle_txt}"
-    [ $is_admin -eq 0 ] && echo -e "  ${C}2.${NC} 节点权限"
-    echo -e "  ${C}3.${NC} 套餐与到期设置"
-    echo -e "  ${C}4.${NC} 清零已用流量"
-    echo -e "  ${C}5.${NC} 补正 / 调整流量"
-    echo -e "  ${C}6.${NC} 一键续期"
-    echo -e "  ${C}7.${NC} 导出该用户配置"
-    echo -e "  ${D}0. 返回上一级${NC}"
-    ui_hr
-    read -r -p "请选择操作（回车返回）: " act
+    echo -e "  ${C}1.${NC} ${UI_TXT}${toggle_txt}${NC}"
+    [ $is_admin -eq 0 ] && echo -e "  ${C}2.${NC} ${UI_TXT}分配节点${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}套餐设置${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}清零流量${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}修正流量${NC}"
+    echo -e "  ${C}6.${NC} ${UI_TXT}一键续期${NC}"
+    echo -e "  ${C}7.${NC} ${UI_TXT}导出配置${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1)
         if user_db_user_is_enabled "$db_json" "$username"; then
+          ask_confirm_yn "  确认停用用户 ${username} 吗？[y/N]: " || continue
           new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = false | .users[$u].disabled_reason = "manual"')"
+          if run_with_spinner "正在停用用户并应用配置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "已停用用户 ${username}。"
+          else
+            pause
+          fi
         else
-          new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')"
+          local _chk_today _chk_exp _chk_qgb _chk_used
+          _chk_today="$(user_today_date)"
+          IFS=$'\x01' read -r _chk_exp _chk_qgb _chk_used < <(
+            printf '%s\n' "$db_json" | jq -r --arg u "$username" '
+              .users[$u] as $v
+              | [($v.expire_at // "0"), (($v.quota_gb // 0) | tostring), (((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0))) | tostring)] | join("\u0001")
+            '
+          )
+          if [ "$_chk_exp" != "0" ] && [[ ! "$_chk_exp" > "$_chk_today" ]]; then
+            ui_flash_warn "无法启用：该用户已过期（${_chk_exp}），请先续期或修改到期日。"
+          elif [ "${_chk_qgb:-0}" -gt 0 ] && [ "${_chk_used:-0}" -ge $((_chk_qgb * 1073741824)) ]; then
+            ui_flash_warn "无法启用：该用户已超流量，请先清零流量或调大套餐。"
+          else
+            ask_confirm_yn "  确认启用用户 ${username} 吗？[y/N]: " || continue
+            new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')"
+            if run_with_spinner "正在启用用户并应用配置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+              _LAST_USAGE_SYNC_TS="$(date +%s)"
+              ui_flash_ok "已启用用户 ${username}。"
+            else
+              pause
+            fi
+          fi
         fi
-        user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
         ;;
       2)
         if [ $is_admin -eq 1 ]; then
           warn "无效输入：$act"; sleep 1
         else
+          json="$(config_load)"
           new_db="$(user_manage_permission_menu "$db_json" "$username" "$json")" || new_db=""
           if json_is_object "$new_db"; then
-            user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+            if run_with_spinner "正在应用节点分配..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+              _LAST_USAGE_SYNC_TS="$(date +%s)"
+              ui_flash_ok "节点分配已更新。"
+            else
+              pause
+            fi
           fi
         fi
         ;;
       3)
         new_db="$(user_manage_package_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" edit "$username" || true
+          if run_with_spinner "正在保存套餐设置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "套餐设置已保存。"
+          else
+            pause
+          fi
         fi
         ;;
       4)
         new_db="$(user_reset_usage_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" reset "$username" || true
+          if run_with_spinner "正在清零流量..." _user_commit_quiet "$db_json" "$new_db" reset "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "已清零流量。"
+          else
+            pause
+          fi
         fi
         ;;
       5)
         new_db="$(user_add_usage_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" add "$username" || true
+          if run_with_spinner "正在保存流量修正..." _user_commit_quiet "$db_json" "$new_db" add "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            ui_flash_ok "流量修正已保存。"
+          else
+            pause
+          fi
         fi
         ;;
       6)
@@ -5496,7 +6054,12 @@ user_manage_single() {
         if user_expire_is_past "$(user_today_date)" "$(printf '%s\n' "$db_json" | jq -r --arg u "$username" '.users[$u].expire_at // "0"')"; then mode=reset; fi
         new_db="$(user_renew_menu "$db_json" "$username")" || new_db=""
         if json_is_object "$new_db"; then
-          user_manager_commit_edit "$db_json" "$new_db" "$mode" "$username" || true
+          if run_with_spinner "正在应用续期..." _user_commit_quiet "$db_json" "$new_db" "$mode" "$username"; then
+            _LAST_USAGE_SYNC_TS="$(date +%s)"
+            [ -n "${_UI_FLASH_MSG:-}" ] || ui_flash_ok "续期已完成。"
+          else
+            pause
+          fi
         fi
         ;;
       7)
@@ -5512,15 +6075,16 @@ user_select_and_manage_menu() {
   local db_json usernames=() ans idx username
   db_json="$(user_db_load)"
   clear
-  print_rect_title "管理用户"
+  print_rect_title "管理用户" 56
   show_user_status_table "$db_json"
   mapfile -t usernames < <(user_db_all_users "$db_json")
   local i=1
   for username in "${usernames[@]}"; do
-    echo " [$i] $username"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${username}${NC}"
     i=$((i+1))
   done
-  read -r -p "请选择用户（回车返回上一级）: " ans
+  echo ""
+  read -r -p "  请选择用户（回车返回）: " ans
   [ -z "${ans:-}" ] && return 0
   if ! [[ "$ans" =~ ^[0-9]+$ ]] || [ "$ans" -lt 1 ] || [ "$ans" -gt "${#usernames[@]}" ]; then
     warn "无效输入：$ans"
@@ -5532,11 +6096,10 @@ user_select_and_manage_menu() {
 }
 
 user_delete_menu() {
-  local db_json json usernames=() ans new_db picks=() part idx username
+  local db_json usernames=() ans new_db picks=() part idx username
   db_json="$(user_db_load)"
-  json="$(config_load)"
   clear
-  print_rect_title "删除用户"
+  print_rect_title "删除用户" 56
   show_user_status_table "$db_json"
   mapfile -t usernames < <(echo "$db_json" | jq -r '.users | keys[] | select(. != "admin")')
   if [ ${#usernames[@]} -eq 0 ]; then
@@ -5546,10 +6109,11 @@ user_delete_menu() {
   fi
   local i=1
   for username in "${usernames[@]}"; do
-    echo " [$i] $username"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${username}${NC}"
     i=$((i+1))
   done
-  read -r -p "请选择要删除的用户（支持 1+2+3，回车返回上一级）: " ans
+  echo ""
+  read -r -p "  请选择要删除的用户（支持 1+2+3，回车返回）: " ans
   [ -z "${ans:-}" ] && return 0
   mapfile -t picks < <(parse_plus_selections "$ans")
   [ ${#picks[@]} -eq 0 ] && { warn "未选择任何用户。"; pause; return 1; }
@@ -5564,48 +6128,67 @@ user_delete_menu() {
     names_to_delete+=("${usernames[$((part-1))]}")
   done
 
-  echo "即将删除以下用户："
+  echo ""
+  echo -e "  ${Y}即将删除以下用户：${NC}"
   for username in "${names_to_delete[@]}"; do
-    echo "  - $username"
+    echo -e "    - ${W}${username}${NC}"
   done
+  echo ""
   ask_confirm_yes "输入 yes 确认彻底删除（回车取消）: " || return 0
 
   new_db="$db_json"
   for username in "${names_to_delete[@]}"; do
     new_db="$(echo "$new_db" | jq --arg u "$username" 'del(.users[$u])')" || return 1
   done
-  user_manager_commit_edit "$db_json" "$new_db" || true
-  pause
+  if run_with_spinner "正在删除用户并应用配置..." _user_commit_quiet "$db_json" "$new_db"; then
+    _LAST_USAGE_SYNC_TS="$(date +%s)"
+    ui_flash_ok "已删除用户：${names_to_delete[*]}"
+  else
+    pause
+  fi
 }
 
 user_manager_menu() {
   if ! user_db_exists; then
     init_manager_env || { pause; return 0; }
-    # 自愈：6.1.5 安装事务把 ensure_user_manager_ready 失败改成 warn，
-    # 这里给用户管理菜单一个"进入时重试创建"的机会，避免用户卡在死循环。
     ensure_user_manager_ready || {
-      err "用户数据库初始化失败，请检查 $USER_DB_FILE 所在磁盘和权限后再试。"
       pause
       return 0
     }
   fi
+  local page=1 page_size=20 total_users=0 total_pages=1
   while true; do
-    sync_user_usage_counters >/dev/null 2>&1 || true
+    sync_user_usage_counters_cached 10 >/dev/null 2>&1 || true
     local db_json
     db_json="$(user_db_load)"
+    total_users="$(printf '%s\n' "$db_json" | jq -r '.users | length' 2>/dev/null || echo 0)"
+    total_pages=$(( (total_users + page_size - 1) / page_size ))
+    [ "$total_pages" -lt 1 ] && total_pages=1
+    [ "$page" -gt "$total_pages" ] && page="$total_pages"
+    [ "$page" -lt 1 ] && page=1
     clear
-    print_rect_title "用户与流量管理"
-    show_user_status_table "$db_json"
-    echo -e "  ${C}1.${NC} 新增用户"
-    echo -e "  ${C}2.${NC} 管理用户 ${D}(启停 / 套餐 / 续期 / 权限 / 导链接)${NC}"
-    echo -e "  ${R}3.${NC} 删除用户"
-    echo -e "  ${D}0. 返回主菜单${NC}"
-    ui_hr
-    read -r -p "请选择操作（回车返回）: " act
+    print_rect_title "用户管理" 56
+    show_user_status_table "$db_json" "$page" "$page_size"
+    echo -e "  ${C}1.${NC} ${UI_TXT}新增用户${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}管理用户${NC}"
+    echo -e "  ${R}3.${NC} ${UI_TXT}删除用户${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1) user_add_menu || true ;;
       2) user_select_and_manage_menu || true ;;
       3) user_delete_menu || true ;;
+      n|N)
+        if [ "$total_pages" -gt 1 ] && [ "$page" -lt "$total_pages" ]; then
+          page=$((page + 1))
+        fi
+        ;;
+      p|P)
+        if [ "$total_pages" -gt 1 ] && [ "$page" -gt 1 ]; then
+          page=$((page - 1))
+        fi
+        ;;
       0|q|Q|"") return 0 ;;
       *) warn "无效输入：$act"; sleep 1 ;;
     esac
@@ -5924,6 +6507,39 @@ CONFIG_PATH = sys.argv[1] if len(sys.argv) > 1 else "/etc/sing-box-manager/teleg
 LOCK_PATH = os.environ.get("SB_LOCK_FILE") or "/var/lock/singbox-manager.lock"
 REPORT_ONLINE_SECONDS = 900
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB ceiling against malformed/oversized POST payloads
+TASK_EVENTS_LOCK = threading.Lock()
+TASK_EVENTS = {}
+
+
+def get_vps_event(vps_id):
+    with TASK_EVENTS_LOCK:
+        ev = TASK_EVENTS.get(vps_id)
+        if ev is None:
+            ev = threading.Event()
+            TASK_EVENTS[vps_id] = ev
+        return ev
+
+
+def notify_vps_task(vps_id):
+    if not vps_id:
+        return
+    get_vps_event(vps_id).set()
+
+
+def vps_offline_notify_enabled(cfg, vps_id):
+    vcfg = (cfg.get("vps_settings") or {}).get(vps_id) or {}
+    return bool(vcfg.get("offline_notify", True))
+
+
+def admin_notify_enabled(cfg, admin_id):
+    settings = (cfg.get("user_settings") or {}).get(str(admin_id)) or {}
+    return bool(settings.get("notify", True))
+
+
+def send_admin_alert(cfg, text):
+    for admin_id in cfg.get("admin_chat_ids") or []:
+        if admin_notify_enabled(cfg, admin_id):
+            send_message(admin_id, text)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -6165,7 +6781,7 @@ def user_home_keyboard(bindings=None):
 def render_unbound_user_state(chat_id, message_id=None, text=None):
     render_page(
         chat_id,
-        text or "当前没有绑定。\n请联系管理员生成绑定链接。",
+        text or "当前没有绑定。\n请联系管理员生成绑定链接。\n生成绑定链接后发送到此",
         None,
         message_id,
     )
@@ -6375,7 +6991,7 @@ def traffic_detail_lines(user):
     return [
         f"上传：{fmt_bytes(user.get('used_up_bytes') or 0)}",
         f"下载：{fmt_bytes(user.get('used_down_bytes') or 0)}",
-        f"补正：{fmt_bytes(user.get('manual_added_bytes') or 0)}",
+        f"修正：{fmt_bytes(user.get('manual_added_bytes') or 0)}",
     ]
 
 
@@ -6406,8 +7022,8 @@ def user_detail_lines(title, report, user):
         f"状态：{status_text(user)}",
         f"已用：{used_detail_text(user)}",
         *traffic_detail_lines(user),
-        f"重置日期：{reset_day_text(user.get('reset_day') or 0)}",
-        f"到期：{expire_detail_text(user)}",
+        f"重置日：{reset_day_text(user.get('reset_day') or 0)}",
+        f"到期日：{expire_detail_text(user)}",
         f"更新时间：{report.get('updated_at_text') or '未知'}",
     ]
 
@@ -6521,6 +7137,12 @@ def admin_overview(chat_id, message_id=None):
     render_page(chat_id, "\n".join(lines), admin_machine_keyboard(reports), message_id)
 
 
+def is_report_offline(report, now=None):
+    now = int(time.time()) if now is None else int(now)
+    received_at = int((report or {}).get("received_at") or 0)
+    return received_at > 0 and (now - received_at > REPORT_ONLINE_SECONDS)
+
+
 def admin_vps(chat_id, vps_id, message_id=None):
     cfg = load_config()
     report = (cfg.get("reports") or {}).get(vps_id)
@@ -6528,15 +7150,29 @@ def admin_vps(chat_id, vps_id, message_id=None):
         admin_overview(chat_id, message_id)
         return
     users = report.get("users") or []
+    offline = is_report_offline(report)
+    offline_on = vps_offline_notify_enabled(cfg, vps_id)
+    offline_btn = {
+        "text": "关闭本机失联提醒" if offline_on else "开启本机失联提醒",
+        "callback_data": f"a:toggle_vps_offline:{vps_id}",
+    }
+    action_row = [offline_btn]
+    if offline:
+        action_row.append({"text": "移除本机", "callback_data": f"a:ask_remove_vps:{vps_id}"})
     if len(users) == 1:
-        render_page(
-            chat_id,
-            "\n".join(user_detail_lines(report_user_title(report, vps_id, users[0]), report, users[0])),
-            admin_user_keyboard(vps_id, 0, users[0], "a:home"),
-            message_id,
-        )
+        lines = user_detail_lines(report_user_title(report, vps_id, users[0]), report, users[0])
+        if offline:
+            lines.append("机器状态：已离线")
+        lines.append(f"失联提醒：{'已开启' if offline_on else '已关闭'}")
+        kb = admin_user_keyboard(vps_id, 0, users[0], "a:home")
+        kb.insert(-1, action_row)
+        render_page(chat_id, "\n".join(lines), kb, message_id)
         return
-    lines = [report.get("vps_name") or vps_id]
+    lines = [
+        f"{report.get('vps_name') or vps_id}{'（已离线）' if offline else ''}",
+        f"失联提醒：{'已开启' if offline_on else '已关闭'}",
+        "",
+    ]
     keyboard = []
     row = []
     for idx, user in enumerate(users):
@@ -6547,8 +7183,45 @@ def admin_vps(chat_id, vps_id, message_id=None):
             row = []
     if row:
         keyboard.append(row)
+    keyboard.append(action_row)
     keyboard.append([{"text": "返回", "callback_data": "a:home"}])
     render_page(chat_id, "\n".join(lines), keyboard, message_id)
+
+
+def ask_remove_vps(chat_id, vps_id, message_id=None):
+    cfg = load_config()
+    report = (cfg.get("reports") or {}).get(vps_id)
+    if not report:
+        admin_overview(chat_id, message_id)
+        return
+    vps_name = report.get("vps_name") or vps_id
+    text = f"确认移除离线机器「{vps_name}」？\n移除后将从列表清除；若该机器仍在线，下次上报会自动重新显示。"
+    keyboard = [[
+        {"text": "确认移除", "callback_data": f"a:do_remove_vps:{vps_id}"},
+        {"text": "取消", "callback_data": f"a:vps:{vps_id}"},
+    ]]
+    render_page(chat_id, text, keyboard, message_id)
+
+
+def do_remove_vps(chat_id, vps_id, message_id=None):
+    with cfg_lock():
+        cfg = load_config()
+        (cfg.get("reports") or {}).pop(vps_id, None)
+        (cfg.get("vps_settings") or {}).pop(vps_id, None)
+        notify_state = cfg.get("notify_state") or {}
+        notify_state.pop(f"admin:offline:{vps_id}", None)
+        save_config_unlocked(cfg)
+    admin_overview(chat_id, message_id)
+
+
+def toggle_vps_offline_notify(chat_id, vps_id, message_id=None):
+    with cfg_lock():
+        cfg = load_config()
+        vsettings = cfg.setdefault("vps_settings", {})
+        item = vsettings.setdefault(vps_id, {})
+        item["offline_notify"] = not bool(item.get("offline_notify", True))
+        save_config_unlocked(cfg)
+    admin_vps(chat_id, vps_id, message_id)
 
 
 def find_report_user_by_index(cfg, vps_id, idx):
@@ -6625,8 +7298,8 @@ def admin_more_menu(chat_id, vps_id, idx, message_id=None):
         return
     text = f"更多操作\n\n{report.get('vps_name') or vps_id} / {user.get('username')}"
     keyboard = [
-        [{"text": "重置流量", "callback_data": f"a:reset:{vps_id}:{idx}"}, {"text": "补正流量", "callback_data": f"a:add_usage:{vps_id}:{idx}"}],
-        [{"text": "到期设置", "callback_data": f"a:expire_set:{vps_id}:{idx}"}, {"text": "重置日期", "callback_data": f"a:reset_day_set:{vps_id}:{idx}"}],
+        [{"text": "清零流量", "callback_data": f"a:reset:{vps_id}:{idx}"}, {"text": "修正流量", "callback_data": f"a:add_usage:{vps_id}:{idx}"}],
+        [{"text": "到期日", "callback_data": f"a:expire_set:{vps_id}:{idx}"}, {"text": "重置日", "callback_data": f"a:reset_day_set:{vps_id}:{idx}"}],
         [{"text": "返回", "callback_data": f"a:user:{vps_id}:{idx}"}],
     ]
     render_page(chat_id, text, keyboard, message_id)
@@ -6657,11 +7330,14 @@ def parse_traffic_input(text):
 
 
 def parse_expire_input(text):
-    raw = (text or "").strip()
+    raw = (text or "").strip().replace("/", "-")
     if raw == "0":
         return "0"
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", raw)
+    if not m:
+        return None
     try:
-        return datetime.date.fromisoformat(raw).isoformat()
+        return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
     except ValueError:
         return None
 
@@ -6724,7 +7400,8 @@ def create_task_from_confirmation(chat_id, tg_id, token, message_id=None):
             "attempts": 0,
         }
         save_config_unlocked(cfg)
-    render_page(chat_id, "任务已提交，等待节点执行，通常 10 秒内完成。", None, message_id)
+    notify_vps_task(action.get("vps_id"))
+    render_page(chat_id, "指令已下发，正在执行…", None, message_id)
 
 
 def start_waiting_input(chat_id, tg_id, action, vps_id, idx, username, prompt, message_id=None):
@@ -6796,10 +7473,10 @@ def handle_waiting_input(chat_id, tg_id, text):
         if user:
             lines += usage_summary(user) + [""]
         lines += [
-            f"补正变化：{signed_gb_text(bytes_value)}",
+            f"修正变化：{signed_gb_text(bytes_value)}",
             "",
             f"确认给 {title}",
-            "补正流量？",
+            "修正流量？",
         ]
         create_admin_confirmation(chat_id, tg_id, "\n".join(lines), "add_usage", vps_id, username, {"bytes": bytes_value}, back_data)
         return True
@@ -6812,11 +7489,11 @@ def handle_waiting_input(chat_id, tg_id, text):
         current = expire_display(user.get("expire_at") if user else "")
         new_value = expire_display(expire_at)
         create_admin_confirmation(chat_id, tg_id, "\n".join([
-            f"当前到期：{current}",
+            f"当前到期日：{current}",
             f"修改后：{new_value}",
             "",
             f"确认修改 {title}",
-            "的到期时间？",
+            "的到期日？",
         ]), "set_expire", vps_id, username, {"expire_at": expire_at}, back_data)
         return True
     if action == "set_reset_day":
@@ -6828,15 +7505,28 @@ def handle_waiting_input(chat_id, tg_id, text):
         current = reset_day_text(user.get("reset_day") if user else 0)
         new_value = reset_day_text(reset_day)
         create_admin_confirmation(chat_id, tg_id, "\n".join([
-            f"当前重置日期：{current}",
+            f"当前重置日：{current}",
             f"修改后：{new_value}",
             "",
             f"确认修改 {title}",
-            "的重置日期？",
+            "的重置日？",
         ]), "set_reset_day", vps_id, username, {"reset_day": reset_day}, back_data)
         return True
     clear_waiting_input(tg_id)
     return False
+
+
+def extract_bind_token_from_text(text):
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("/start"):
+        parts = raw.split(maxsplit=1)
+        if len(parts) == 2 and parts[1].startswith("bind_"):
+            return parts[1][5:].strip()
+        return None
+    m = re.search(r"(?:[?&]start=|^)bind_([A-Za-z0-9_-]+)", raw)
+    return m.group(1) if m else None
 
 
 def handle_message(msg):
@@ -6849,12 +7539,9 @@ def handle_message(msg):
         return
     if handle_waiting_input(chat_id, tg_id, text):
         return
-    if text.startswith("/start"):
-        parts = text.split(maxsplit=1)
-        if len(parts) == 2 and parts[1].startswith("bind_"):
-            bind_token(chat_id, tg_id, parts[1][5:])
-        else:
-            send_home(chat_id, tg_id)
+    token = extract_bind_token_from_text(text)
+    if token:
+        bind_token(chat_id, tg_id, token)
     else:
         send_home(chat_id, tg_id)
 
@@ -6902,6 +7589,15 @@ def handle_callback(cb):
     elif admin and data == "a:toggle_notify":
         clear_waiting_input(tg_id)
         toggle_notify(chat_id, tg_id, admin=True, message_id=message_id)
+    elif admin and data.startswith("a:toggle_vps_offline:"):
+        clear_waiting_input(tg_id)
+        toggle_vps_offline_notify(chat_id, data.split(":", 2)[2], message_id)
+    elif admin and data.startswith("a:ask_remove_vps:"):
+        clear_waiting_input(tg_id)
+        ask_remove_vps(chat_id, data.split(":", 2)[2], message_id)
+    elif admin and data.startswith("a:do_remove_vps:"):
+        clear_waiting_input(tg_id)
+        do_remove_vps(chat_id, data.split(":", 2)[2], message_id)
     elif admin and data.startswith("a:vps:"):
         clear_waiting_input(tg_id)
         admin_vps(chat_id, data.split(":", 2)[2], message_id)
@@ -6917,6 +7613,15 @@ def handle_callback(cb):
         report, user = find_report_user_by_index(cfg, vps_id, idx)
         if user:
             target = not bool(user.get("enabled") is True)
+            if target:
+                exp = parse_date(user.get("expire_at") or "0")
+                quota = int(user.get("quota_gb") or 0)
+                if exp is not None and today() >= exp:
+                    render_page(chat_id, f"无法启用：该用户已过期（{exp.isoformat()}），请先续期或修改到期日。", back_keyboard(f"a:user:{vps_id}:{idx}"), message_id)
+                    return
+                if quota > 0 and user_total(user) >= quota * (1024 ** 3):
+                    render_page(chat_id, "无法启用：该用户已超流量，请先清零流量或调大套餐。", back_keyboard(f"a:user:{vps_id}:{idx}"), message_id)
+                    return
             word = "启用" if target else "停用"
             create_admin_confirmation(chat_id, tg_id, f"确认{word}用户 {report.get('vps_name') or vps_id} / {user.get('username')}？", "set_enabled", vps_id, user.get("username"), {"enabled": target}, f"a:user:{vps_id}:{idx}", message_id)
     elif admin and data.startswith("a:renew_menu:"):
@@ -6985,8 +7690,8 @@ def handle_callback(cb):
             create_admin_confirmation(chat_id, tg_id, "\n".join(
                 usage_summary(user) + [
                     "",
-                    f"确认重置 {report_user_title(report, vps_id, user)}",
-                    "的流量？",
+                    f"确认清零 {report_user_title(report, vps_id, user)}",
+                    "的已用流量？",
                 ]
             ), "reset_usage", vps_id, user.get("username"), {}, f"a:user:{vps_id}:{idx}", message_id)
     elif admin and data.startswith("a:add_usage:"):
@@ -6998,10 +7703,10 @@ def handle_callback(cb):
             start_waiting_input(chat_id, tg_id, "add_usage", vps_id, idx, user.get("username"), "\n".join(
                 usage_summary(user) + [
                     "",
-                    "单位G，精确到小数点后1位",
+                    "单位 G，精确到小数点后 1 位",
                     "例如 +10.1 或 -5.5",
                     "",
-                    "请输入补正流量：",
+                    "请输入修正流量：",
                 ]
             ), message_id)
     elif admin and data.startswith("a:expire_set:"):
@@ -7011,10 +7716,10 @@ def handle_callback(cb):
         report, user = find_report_user_by_index(cfg, vps_id, idx)
         if user:
             start_waiting_input(chat_id, tg_id, "set_expire", vps_id, idx, user.get("username"), "\n".join([
-                f"当前到期：{expire_display(user.get('expire_at') or '0')}",
+                f"当前到期日：{expire_display(user.get('expire_at') or '0')}",
                 "",
-                "请输入新的到期日期：",
-                "YYYY-MM-DD，输入 0 表示永久。",
+                "请输入新的到期日：",
+                "YYYY-MM-DD（支持自动补零），输入 0 表示永久。",
             ]), message_id)
     elif admin and data.startswith("a:reset_day_set:"):
         _, _, vps_id, idx = data.split(":", 3)
@@ -7023,11 +7728,11 @@ def handle_callback(cb):
         report, user = find_report_user_by_index(cfg, vps_id, idx)
         if user:
             start_waiting_input(chat_id, tg_id, "set_reset_day", vps_id, idx, user.get("username"), "\n".join([
-                f"当前重置日期：{reset_day_text(user.get('reset_day') or 0)}",
+                f"当前重置日：{reset_day_text(user.get('reset_day') or 0)}",
                 "0. 不重置",
                 "1-29. 指定日期",
                 "32. 月底",
-                "请输入重置日期：",
+                "请输入重置日：",
             ]), message_id)
     elif admin and data.startswith("a:confirm:"):
         clear_waiting_input(tg_id)
@@ -7094,9 +7799,21 @@ def evaluate_reminders(cfg, report):
     notify_state = cfg.setdefault("notify_state", {})
     settings = cfg.setdefault("user_settings", {})
     changed = False
+    vps_id = report.get("vps_id") or ""
+    vps_name = report.get("vps_name") or vps_id or "节点"
     users_by_name = {u.get("username"): u for u in report.get("users") or []}
+
+    # 1. 机器从失联恢复上线提醒（受全局开关与单机失联开关双重控制）
+    offline_key = f"admin:offline:{vps_id}"
+    if vps_id and notify_state.get(offline_key):
+        notify_state.pop(offline_key, None)
+        changed = True
+        if vps_offline_notify_enabled(cfg, vps_id):
+            send_admin_alert(cfg, f"✅ 机器恢复在线：{vps_name}")
+
+    # 2. 绑定普通用户的提醒（90% 流量 / 3 天临期 / 到期）
     for b in cfg.get("bindings") or []:
-        if b.get("active") is False or b.get("vps_id") != report.get("vps_id"):
+        if b.get("active") is False or b.get("vps_id") != vps_id:
             continue
         tg_id = str(b.get("tg_user_id"))
         if not settings.get(tg_id, {"notify": True}).get("notify", True):
@@ -7106,14 +7823,14 @@ def evaluate_reminders(cfg, report):
             continue
         if user.get("disabled_reason") == "manual":
             continue
-        title = f"{report.get('vps_name')} / {b.get('username')}"
+        title = f"{vps_name} / {b.get('username')}"
         total = user_total(user)
         quota = int(user.get("quota_gb") or 0)
         if quota > 0:
             ratio = int(total * 100 / (quota * 1024 ** 3))
             if ratio >= threshold:
                 period = user.get("last_reset_period") or today().strftime("%Y-%m")
-                key = f"{tg_id}:{report.get('vps_id')}:{b.get('username')}:traffic:{threshold}:{period}"
+                key = f"{tg_id}:{vps_id}:{b.get('username')}:traffic:{threshold}:{period}"
                 if not notify_state.get(key):
                     send_message(b.get("chat_id"), f"{title}\n流量已使用 {ratio}%，请留意。")
                     notify_state[key] = int(time.time())
@@ -7122,18 +7839,85 @@ def evaluate_reminders(cfg, report):
         if exp is not None:
             days = (exp - today()).days
             if 1 <= days <= expire_days:
-                key = f"{tg_id}:{report.get('vps_id')}:{b.get('username')}:expire:{exp.isoformat()}:{days}"
+                key = f"{tg_id}:{vps_id}:{b.get('username')}:expire:{exp.isoformat()}:{days}"
                 if not notify_state.get(key):
                     send_message(b.get("chat_id"), f"{title}\n距离到期还有 {days} 天。")
                     notify_state[key] = int(time.time())
                     changed = True
             elif days <= 0 and user.get("disabled_reason") == "expired":
-                key = f"{tg_id}:{report.get('vps_id')}:{b.get('username')}:expired:{exp.isoformat()}"
+                key = f"{tg_id}:{vps_id}:{b.get('username')}:expired:{exp.isoformat()}"
                 if not notify_state.get(key):
                     send_message(b.get("chat_id"), f"{title}\n用户已到期。")
                     notify_state[key] = int(time.time())
                     changed = True
+
+    # 3. 管理员预警：用户超流量停用 / 临期（前3天、前1天）/ 已到期停用
+    for uname, user in users_by_name.items():
+        if not uname or uname == "admin":
+            continue
+        reason = user.get("disabled_reason") or ""
+        if reason == "manual":
+            continue
+        title = f"{vps_name} / {uname}"
+        if user.get("enabled") is not True and reason in {"quota_exceeded", "quota"}:
+            period = user.get("last_reset_period") or today().strftime("%Y-%m")
+            akey = f"admin:{vps_id}:{uname}:quota_stopped:{period}"
+            if not notify_state.get(akey):
+                send_admin_alert(cfg, f"⚠️ 超流量停用：{title}\n已用流量达到套餐上限，系统已自动停用。")
+                notify_state[akey] = int(time.time())
+                changed = True
+        exp = parse_date(user.get("expire_at") or "0")
+        if exp is not None:
+            days = (exp - today()).days
+            if days in {3, 1}:
+                akey = f"admin:{vps_id}:{uname}:expire_warn:{exp.isoformat()}:{days}"
+                if not notify_state.get(akey):
+                    send_admin_alert(cfg, f"⏰ 即将到期：{title}\n距离到期还有 {days} 天（到期日 {exp.isoformat()}）。")
+                    notify_state[akey] = int(time.time())
+                    changed = True
+            elif days <= 0 and reason == "expired":
+                akey = f"admin:{vps_id}:{uname}:expired:{exp.isoformat()}"
+                if not notify_state.get(akey):
+                    send_admin_alert(cfg, f"🔴 已到期停用：{title}\n到期日 {exp.isoformat()}，系统已自动停用。")
+                    notify_state[akey] = int(time.time())
+                    changed = True
     return changed
+
+
+def check_offline_nodes_once(now=None):
+    now = int(time.time()) if now is None else int(now)
+    alerts = []
+    with cfg_lock():
+        cfg = load_config()
+        reports = cfg.get("reports") or {}
+        notify_state = cfg.setdefault("notify_state", {})
+        changed = False
+        for vps_id, report in reports.items():
+            received_at = int(report.get("received_at") or 0)
+            if received_at <= 0:
+                continue
+            if now - received_at > REPORT_ONLINE_SECONDS:
+                offline_key = f"admin:offline:{vps_id}"
+                if not notify_state.get(offline_key):
+                    notify_state[offline_key] = now
+                    changed = True
+                    if vps_offline_notify_enabled(cfg, vps_id):
+                        vps_name = report.get("vps_name") or vps_id
+                        alerts.append((cfg, f"🔴 机器失联：{vps_name}\n已超过 15 分钟未上报数据，请检查服务器或网络。"))
+        if changed:
+            save_config_unlocked(cfg)
+    for cfg_snap, msg in alerts:
+        send_admin_alert(cfg_snap, msg)
+    return len(alerts)
+
+
+def monitor_offline_nodes():
+    while True:
+        try:
+            check_offline_nodes_once()
+        except Exception as exc:
+            logger.warning("Offline monitor check failed: %s", exc)
+        time.sleep(60)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -7172,46 +7956,65 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not vps_id:
                 write_json(self, 400, {"ok": False, "error": "vps_id_missing"})
                 return
-            now = int(time.time())
-            available = []
-            expired_notifications = []
-            with cfg_lock():
-                cfg = load_config()
-                tasks = cfg.setdefault("tasks", {})
-                for task_id in list(tasks.keys()):
-                    task = tasks[task_id]
-                    if task.get("status") in {"success", "failed"} and now - int(task.get("completed_at") or now) > 86400:
-                        tasks.pop(task_id, None)
-                for task_id, task in tasks.items():
-                    if task.get("vps_id") != vps_id:
-                        continue
-                    status = task.get("status")
-                    picked_at = int(task.get("picked_at") or 0)
-                    attempts = int(task.get("attempts") or 0)
-                    if status == "running" and picked_at and now - picked_at > 120 and attempts >= 3:
-                        message = "节点超过重试次数仍未回传结果，任务已停止重试。"
-                        task["status"] = "failed"
-                        task["message"] = message
-                        task["completed_at"] = now
-                        expired_notifications.append((
-                            task.get("created_chat_id"),
-                            f"{vps_id} / {task.get('username') or ''}".strip(" /"),
-                            message,
-                        ))
-                        continue
-                    runnable = status == "pending" or (status == "running" and now - picked_at > 120 and attempts < 3)
-                    if not runnable:
-                        continue
-                    task["status"] = "running"
-                    task["picked_at"] = now
-                    task["attempts"] = attempts + 1
-                    available.append({
-                        "id": task_id,
-                        "action": task.get("action"),
-                        "username": task.get("username"),
-                        "params": task.get("params") or {},
-                    })
-                save_config_unlocked(cfg)
+            wait_seconds = 0
+            try:
+                wait_seconds = max(0, min(25, int(payload.get("wait_seconds") or 0)))
+            except (TypeError, ValueError):
+                wait_seconds = 0
+
+            def _claim_tasks():
+                now = int(time.time())
+                available = []
+                expired_notifications = []
+                with cfg_lock():
+                    cfg = load_config()
+                    tasks = cfg.setdefault("tasks", {})
+                    for task_id in list(tasks.keys()):
+                        task = tasks[task_id]
+                        if task.get("status") in {"success", "failed"} and now - int(task.get("completed_at") or now) > 86400:
+                            tasks.pop(task_id, None)
+                    for task_id, task in tasks.items():
+                        if task.get("vps_id") != vps_id:
+                            continue
+                        status = task.get("status")
+                        picked_at = int(task.get("picked_at") or 0)
+                        attempts = int(task.get("attempts") or 0)
+                        if status == "running" and picked_at and now - picked_at > 120 and attempts >= 3:
+                            message = "节点超过重试次数仍未回传结果，任务已停止重试。"
+                            task["status"] = "failed"
+                            task["message"] = message
+                            task["completed_at"] = now
+                            expired_notifications.append((
+                                task.get("created_chat_id"),
+                                f"{vps_id} / {task.get('username') or ''}".strip(" /"),
+                                message,
+                            ))
+                            continue
+                        runnable = status == "pending" or (status == "running" and now - picked_at > 120 and attempts < 3)
+                        if not runnable:
+                            continue
+                        task["status"] = "running"
+                        task["picked_at"] = now
+                        task["attempts"] = attempts + 1
+                        available.append({
+                            "id": task_id,
+                            "action": task.get("action"),
+                            "username": task.get("username"),
+                            "params": task.get("params") or {},
+                        })
+                    save_config_unlocked(cfg)
+                return available, expired_notifications
+
+            ev = get_vps_event(vps_id)
+            ev.clear()
+            available, expired_notifications = _claim_tasks()
+            if not available and wait_seconds > 0:
+                ev.wait(timeout=wait_seconds)
+                ev.clear()
+                more_avail, more_expired = _claim_tasks()
+                available.extend(more_avail)
+                expired_notifications.extend(more_expired)
+
             for chat_id, title, message in expired_notifications:
                 if chat_id:
                     send_message(chat_id, f"执行失败：{title}\n{message}")
@@ -7271,7 +8074,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not admin_ids:
                 errors.append("管理员 TG ID 未配置")
             for chat_id in admin_ids:
-                resp = send_message(chat_id, f"通知测试成功：{payload.get('vps_name') or payload.get('vps_id') or '主控节点'}")
+                resp = send_message(chat_id, f"通知测试成功：{payload.get('vps_name') or payload.get('vps_id') or '主控机'}")
                 if not resp.get("ok"):
                     errors.append(resp.get("description") or "sendMessage failed")
             write_json(self, 200, {"ok": len(errors) == 0, "errors": errors})
@@ -7290,6 +8093,7 @@ def run_http():
 
 if __name__ == "__main__":
     threading.Thread(target=process_updates, daemon=True).start()
+    threading.Thread(target=monitor_offline_nodes, daemon=True).start()
     run_http()
 PY
   fi
@@ -7399,8 +8203,8 @@ tg_collect_report_json() {
 }
 
 tg_center_api_post() {
-  local url="$1" secret="$2" path="$3" payload="$4"
-  curl -sS --connect-timeout 10 --max-time 20 \
+  local url="$1" secret="$2" path="$3" payload="$4" max_time="${5:-20}"
+  curl -sS --connect-timeout 10 --max-time "$max_time" \
     -H "Content-Type: application/json" \
     -H "X-SB-TG-Secret: ${secret}" \
     -d "$payload" \
@@ -7426,9 +8230,11 @@ tg_post_task_result() {
 }
 
 tg_poll_tasks() {
-  local center_url="$1" secret="$2" vps_id="$3" payload resp
-  payload="$(jq -n --arg vps_id "$vps_id" '{vps_id:$vps_id}')"
-  resp="$(tg_center_api_post "$center_url" "$secret" "/api/tasks/poll" "$payload" 2>/dev/null)" || return 1
+  local center_url="$1" secret="$2" vps_id="$3" wait_seconds="${4:-0}" payload resp max_time=15
+  [[ "$wait_seconds" =~ ^[0-9]+$ ]] || wait_seconds=0
+  [ "$wait_seconds" -gt 0 ] && max_time=$((wait_seconds + 10))
+  payload="$(jq -n --arg vps_id "$vps_id" --argjson wait "$wait_seconds" '{vps_id:$vps_id,wait_seconds:$wait}')"
+  resp="$(tg_center_api_post "$center_url" "$secret" "/api/tasks/poll" "$payload" "$max_time" 2>/dev/null)" || return 1
   echo "$resp" | jq -c '.tasks // []'
 }
 
@@ -7441,6 +8247,22 @@ tg_task_apply_db() {
 tg_task_exec_set_enabled() {
   local db_json="$1" username="$2" enabled="$3" new_db
   if [ "$enabled" = "true" ]; then
+    local today exp qgb used
+    today="$(user_today_date)"
+    IFS=$'\x01' read -r exp qgb used < <(
+      printf '%s\n' "$db_json" | jq -r --arg u "$username" '
+        .users[$u] as $v
+        | [($v.expire_at // "0"), (($v.quota_gb // 0) | tostring), (((($v.used_up_bytes // 0) + ($v.used_down_bytes // 0) + ($v.manual_added_bytes // 0))) | tostring)] | join("\u0001")
+      '
+    )
+    if [ "$exp" != "0" ] && [[ ! "$exp" > "$today" ]]; then
+      echo "无法启用：该用户已过期（${exp}），请先续期或修改到期日。"
+      return 1
+    fi
+    if [ "${qgb:-0}" -gt 0 ] && [ "${used:-0}" -ge $((qgb * 1073741824)) ]; then
+      echo "无法启用：该用户已超流量，请先清零流量或调大套餐。"
+      return 1
+    fi
     new_db="$(echo "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')" || return 1
     tg_task_apply_db "$new_db" && echo "用户已启用。"
   else
@@ -7453,8 +8275,9 @@ tg_task_exec_set_quota() {
   local db_json="$1" username="$2" quota="$3" new_db text
   [[ "$quota" =~ ^[0-9]+$ ]] || return 1
   new_db="$(echo "$db_json" | jq --arg u "$username" --argjson quota "$quota" '.users[$u].quota_gb = $quota')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
   if [ "$quota" = "0" ]; then text="不限"; else text="${quota}GB"; fi
-  tg_task_apply_db "$new_db" && echo "套餐已修改为 ${text}。"
+  tg_task_apply_db "$new_db" && echo "流量上限已修改为 ${text}。"
 }
 
 tg_task_exec_renew() {
@@ -7477,15 +8300,9 @@ tg_task_exec_renew() {
         | .users[$u].used_down_bytes = 0
         | .users[$u].manual_added_bytes = 0
         | .users[$u].last_reset_period = ""
-        | if (.users[$u].disabled_reason // null) == "manual" then .
-          else .users[$u].enabled = true | .users[$u].disabled_reason = null
-          end
-      else
-        if (.users[$u].disabled_reason // null) == "expired" then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      end
+      else . end
   ')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username" "$today")" || return 1
   tg_task_apply_db "$new_db" && echo "已续期至 ${new_expire}。"
 }
 
@@ -7496,39 +8313,33 @@ tg_task_exec_reset_usage() {
     | .users[$u].used_down_bytes = 0
     | .users[$u].manual_added_bytes = 0
   ')" || return 1
-  tg_task_apply_db "$new_db" && echo "流量已重置。"
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
+  tg_task_apply_db "$new_db" && echo "已用流量已清零。"
 }
 
 tg_task_exec_add_usage() {
   local db_json="$1" username="$2" bytes="$3" new_db
   [[ "$bytes" =~ ^-?[0-9]+$ ]] || return 1
-  new_db="$(echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '.users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)')" || return 1
-  tg_task_apply_db "$new_db" && echo "补正流量已更新：$(format_bytes_human "$bytes")。"
+  new_db="$(echo "$db_json" | jq --arg u "$username" --argjson add "$bytes" '
+    .users[$u].manual_added_bytes = ((.users[$u].manual_added_bytes // 0) + $add)
+    | ((.users[$u].used_up_bytes // 0) + (.users[$u].used_down_bytes // 0) + .users[$u].manual_added_bytes) as $total
+    | if $total < 0 then
+        .users[$u].manual_added_bytes = (.users[$u].manual_added_bytes - $total)
+      else . end
+  ')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
+  tg_task_apply_db "$new_db" && echo "修正流量已更新：$(format_bytes_human "$bytes")。"
 }
 
 tg_task_exec_set_expire() {
-  local db_json="$1" username="$2" expire_at="$3" today active new_db
-  if [ "$expire_at" != "0" ] && ! is_valid_ymd_date "$expire_at"; then
-    return 1
+  local db_json="$1" username="$2" expire_at="$3" norm_exp new_db
+  if [ "$expire_at" != "0" ]; then
+    norm_exp="$(normalize_ymd_date "$expire_at")" || return 1
+    expire_at="$norm_exp"
   fi
-  today="$(user_today_date)"
-  active=false
-  if [ "$expire_at" = "0" ] || [[ "$today" < "$expire_at" ]]; then
-    active=true
-  fi
-  new_db="$(echo "$db_json" | jq --arg u "$username" --arg exp "$expire_at" --argjson active "$active" '
-    .users[$u].expire_at = $exp
-    | if $active == true then
-        if (.users[$u].disabled_reason // null) == "expired" then
-          .users[$u].enabled = true | .users[$u].disabled_reason = null
-        else . end
-      else
-        if (.users[$u].disabled_reason // null) == "manual" then .
-        else .users[$u].enabled = false | .users[$u].disabled_reason = "expired"
-        end
-      end
-  ')" || return 1
-  tg_task_apply_db "$new_db" && echo "到期时间已修改为 $(expire_text "$expire_at")。"
+  new_db="$(echo "$db_json" | jq --arg u "$username" --arg exp "$expire_at" '.users[$u].expire_at = $exp')" || return 1
+  new_db="$(user_db_reconcile_user_status "$new_db" "$username")" || return 1
+  tg_task_apply_db "$new_db" && echo "到期日已修改为 $(expire_text "$expire_at")。"
 }
 
 tg_task_exec_set_reset_day() {
@@ -7542,7 +8353,7 @@ tg_task_exec_set_reset_day() {
     | .users[$u].reset_day = $reset
     | if ($old_reset != $reset) then .users[$u].last_reset_period = "" else . end
   ')" || return 1
-  tg_task_apply_db "$new_db" && echo "重置日期已修改为 $(reset_day_text "$reset_day")。"
+  tg_task_apply_db "$new_db" && echo "重置日已修改为 $(reset_day_text "$reset_day")。"
 }
 
 tg_execute_task() {
@@ -7583,9 +8394,9 @@ _tg_execute_task_body() {
 }
 
 tg_process_tasks() {
-  local cfg="$1" center_url="$2" secret="$3" vps_id="$4" tasks task task_id msg ok_value receipt receipt_status
+  local cfg="$1" center_url="$2" secret="$3" vps_id="$4" wait_seconds="${5:-0}" tasks task task_id msg ok_value receipt receipt_status
   TG_TASKS_REPORTED_STATE=0
-  tasks="$(tg_poll_tasks "$center_url" "$secret" "$vps_id")" || return 0
+  tasks="$(tg_poll_tasks "$center_url" "$secret" "$vps_id" "$wait_seconds")" || return 0
   echo "$tasks" | jq -e 'length > 0' >/dev/null 2>&1 || return 0
   while IFS= read -r task; do
     [ -n "$task" ] || continue
@@ -7665,6 +8476,7 @@ tg_agent_sync_once() {
 }
 
 tg_agent_poll_tasks_once() {
+  local wait_seconds="${1:-0}"
   local cfg enabled role center_url secret vps_id
   cfg="$(tg_config_load)"
   enabled="$(tg_config_enabled_value "$cfg")"
@@ -7680,44 +8492,116 @@ tg_agent_poll_tasks_once() {
   secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
   vps_id="$(echo "$cfg" | jq -r '.vps_id // empty')"
   [ -n "$center_url" ] && [ -n "$secret" ] && [ -n "$vps_id" ] || return 1
-  tg_process_tasks "$cfg" "$center_url" "$secret" "$vps_id" || true
+  tg_process_tasks "$cfg" "$center_url" "$secret" "$vps_id" "$wait_seconds" || true
+}
+
+# 直接做一次状态上报（带 HTTP 状态码诊断），不与后台长轮询抢同一把锁
+tg_report_once_with_reason() {
+  local cfg enabled role center_url secret vps_id payload tmp_body http_code curl_rc=0
+  _TG_LAST_REPORT_ERR=""
+  cfg="$(tg_config_load)"
+  enabled="$(tg_config_enabled_value "$cfg")"
+  [ "$enabled" = "true" ] || { _TG_LAST_REPORT_ERR="TG Bot 当前未处于启用状态"; return 1; }
+  role="$(echo "$cfg" | jq -r '.role // empty')"
+  [ "$role" = "center" ] || [ "$role" = "agent" ] || { _TG_LAST_REPORT_ERR="未配置角色"; return 1; }
+  if ! user_db_exists; then
+    _TG_LAST_REPORT_ERR="尚未初始化用户数据库（请先安装 sing-box）"
+    return 1
+  fi
+  if [ "$role" = "center" ]; then
+    center_url="http://127.0.0.1:$(echo "$cfg" | jq -r '.listen_port // 25888')"
+  else
+    center_url="$(echo "$cfg" | jq -r '.center_url // empty')"
+  fi
+  secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
+  vps_id="$(echo "$cfg" | jq -r '.vps_id // empty')"
+  [ -n "$center_url" ] && [ -n "$secret" ] && [ -n "$vps_id" ] || { _TG_LAST_REPORT_ERR="主控地址或接入密钥为空"; return 1; }
+
+  tg_prepare_report_state
+  payload="$(tg_collect_report_json "$cfg")" || { _TG_LAST_REPORT_ERR="采集本机用户数据失败"; return 1; }
+  tmp_body="$(mktemp /tmp/sb-tg-rep.XXXXXX)" || return 1
+  http_code="$(curl -sS --connect-timeout 6 --max-time 10 \
+    -o "$tmp_body" -w '%{http_code}' \
+    -H "Content-Type: application/json" \
+    -H "X-SB-TG-Secret: ${secret}" \
+    -d "$payload" \
+    "${center_url%/}/api/report" 2>/dev/null)" || curl_rc=$?
+  if [ "$curl_rc" -eq 0 ] && [ "$http_code" = "200" ] && jq -e '.ok == true' "$tmp_body" >/dev/null 2>&1; then
+    rm -f "$tmp_body" >/dev/null 2>&1 || true
+    return 0
+  fi
+  rm -f "$tmp_body" >/dev/null 2>&1 || true
+  case "$http_code" in
+    403) _TG_LAST_REPORT_ERR="接入密钥不匹配（HTTP 403），请重新核对接入串" ;;
+    404) _TG_LAST_REPORT_ERR="主控机接口版本不匹配（HTTP 404），请先更新主控机脚本" ;;
+    000|"") _TG_LAST_REPORT_ERR="无法连接主控机 ${center_url}（超时或被拒绝），请检查主控服务与防火墙端口" ;;
+    *) _TG_LAST_REPORT_ERR="主控机返回异常状态（HTTP ${http_code}）" ;;
+  esac
+  return 1
 }
 
 tg_agent_sync_now() {
-  local cfg lock_fd lock_dir i rc=1
-  cfg="$(tg_config_load)"
-  tg_config_is_enabled "$cfg" || return 1
-  mkdir -p "$(dirname "$TG_AGENT_LOCK_FILE")" 2>/dev/null || true
-  if has_cmd flock && { exec {lock_fd}>"$TG_AGENT_LOCK_FILE"; } 2>/dev/null; then
-    if ! flock -w 5 "$lock_fd"; then
-      { exec {lock_fd}>&-; } 2>/dev/null || true
-      return 1
-    fi
-  else
-    lock_fd=""
-    lock_dir="${TG_AGENT_LOCK_FILE}.d"
-    if ! mkdir "$lock_dir" 2>/dev/null; then
-      sleep 1
-      mkdir "$lock_dir" 2>/dev/null || return 1
-    fi
-  fi
+  local i
   for i in 1 2 3; do
-    if tg_agent_sync_once; then
-      rc=0
-      break
+    if tg_report_once_with_reason; then
+      return 0
+    fi
+    # 密钥错误或未装 sing-box 无需重试，立刻返回
+    if [[ "${_TG_LAST_REPORT_ERR:-}" == *"403"* ]] || [[ "${_TG_LAST_REPORT_ERR:-}" == *"用户数据库"* ]]; then
+      return 1
     fi
     sleep 1
   done
-  if [ -n "$lock_fd" ]; then
-    { exec {lock_fd}>&-; } 2>/dev/null || true
+  return 1
+}
+
+tg_ensure_unified_sync_cron() {
+  install_periodic_sync_cron >/dev/null 2>&1 || return 1
+  remove_tg_agent_cron >/dev/null 2>&1 || true
+  return 0
+}
+
+# 生成探针式一键接入串（sb-tg://<secret>@<host>:<port>）
+tg_build_join_uri() {
+  local center_url="$1" secret="$2" scheme="sb-tg" rest
+  [ -n "$center_url" ] && [ -n "$secret" ] || return 1
+  if [[ "$center_url" == https://* ]]; then
+    scheme="sb-tgs"
+    rest="${center_url#https://}"
   else
-    rmdir "${TG_AGENT_LOCK_FILE}.d" 2>/dev/null || true
+    rest="${center_url#http://}"
   fi
-  return $rc
+  rest="${rest%/}"
+  printf '%s://%s@%s' "$scheme" "$secret" "$rest"
+}
+
+# 解析一键接入串，写入 _TG_PARSED_URL 与 _TG_PARSED_SECRET
+tg_parse_join_uri() {
+  local raw
+  raw="$(trim_ws "${1:-}")"
+  _TG_PARSED_URL=""
+  _TG_PARSED_SECRET=""
+  local proto="http" rest
+  if [[ "$raw" == sb-tgs://* ]]; then
+    proto="https"
+    rest="${raw#sb-tgs://}"
+  elif [[ "$raw" == sb-tg://* ]]; then
+    proto="http"
+    rest="${raw#sb-tg://}"
+  else
+    return 1
+  fi
+  [[ "$rest" == *"@"* ]] || return 1
+  _TG_PARSED_SECRET="${rest%%@*}"
+  local hostport="${rest#*@}"
+  hostport="${hostport%/}"
+  [ -n "$_TG_PARSED_SECRET" ] && [ -n "$hostport" ] || return 1
+  _TG_PARSED_URL="${proto}://${hostport}"
+  return 0
 }
 
 tg_agent_sync() {
-  local cfg lock_fd lock_dir i
+  local cfg lock_fd lock_dir start_ts now_ts elapsed wait_s
   cfg="$(tg_config_load)"
   tg_config_is_enabled "$cfg" || return 0
   mkdir -p "$(dirname "$TG_AGENT_LOCK_FILE")" 2>/dev/null || true
@@ -7728,14 +8612,25 @@ tg_agent_sync() {
     lock_dir="${TG_AGENT_LOCK_FILE}.d"
     mkdir "$lock_dir" 2>/dev/null || return 0
   fi
-  for i in 1 2 3 4 5 6; do
-    if [ "$i" = "1" ]; then
-      tg_agent_sync_once >/dev/null 2>&1 || true
-    else
-      tg_agent_poll_tasks_once >/dev/null 2>&1 || true
+
+  start_ts="$(date +%s)"
+  tg_agent_sync_once >/dev/null 2>&1 || true
+
+  # 在 3 分钟后台周期内持续用长轮询等待主控唤醒（1~2 秒实时生效、空闲零空转）
+  while true; do
+    cfg="$(tg_config_load)"
+    tg_config_is_enabled "$cfg" || break
+    now_ts="$(date +%s)"
+    elapsed=$((now_ts - start_ts))
+    [ "$elapsed" -ge 165 ] && break
+    wait_s=$((165 - elapsed))
+    [ "$wait_s" -gt 25 ] && wait_s=25
+    [ "$wait_s" -lt 1 ] && break
+    if ! tg_agent_poll_tasks_once "$wait_s"; then
+      sleep 5
     fi
-    [ "$i" -lt 6 ] && sleep 10
   done
+
   [ -n "${lock_fd:-}" ] && exec {lock_fd}>&-
   [ -n "${lock_dir:-}" ] && rmdir "$lock_dir" 2>/dev/null || true
 }
@@ -7750,15 +8645,15 @@ tg_refresh_after_singbox_install() {
 
   if [ "$role" = "center" ]; then
     if ! tg_install_center_service; then
-      warn "TG Bot 服务刷新失败，请稍后进入 TG Bot 管理检查。"
+      warn "TG Bot 主控服务刷新失败，请稍后进入 Telegram Bot 检查。"
       return 0
     fi
   fi
-  install_tg_agent_cron >/dev/null 2>&1 || warn "TG Bot 上报任务刷新失败。"
+  tg_ensure_unified_sync_cron || warn "后台同步任务刷新失败。"
   if tg_agent_sync_now; then
     ok "TG Bot 已刷新，本机数据已立即上报。"
   else
-    warn "TG Bot 已刷新，但本机立即上报失败，定时任务会继续自动上报。"
+    warn "TG Bot 已刷新，但本机立即上报失败，后台任务会继续自动上报。"
   fi
 }
 
@@ -7768,20 +8663,43 @@ tg_start_existing_config() {
   role="$(echo "$cfg" | jq -r '.role // empty')"
   [ "$role" = "center" ] || [ "$role" = "agent" ] || { warn "未找到可启动的 TG Bot 配置。"; return 1; }
   if [ "$role" = "center" ]; then
-    tg_install_center_service || { err "主控服务启动失败。"; return 1; }
+    run_with_spinner "正在启动主控机服务..." tg_install_center_service || { err "主控机服务启动失败。"; return 1; }
   fi
-  install_tg_agent_cron || { err "TG 节点上报定时任务安装失败。"; return 1; }
+  tg_ensure_unified_sync_cron || { err "后台同步任务写入失败。"; return 1; }
   tg_config_merge_jq '.enabled = true' || { err "TG Bot 配置保存失败。"; return 1; }
-  if tg_agent_sync_now; then
-    ok "TG Bot 已启动，本机数据已立即上报。"
+  local _err_file
+  _err_file="$(mktemp /tmp/sb-tg-err.XXXXXX)" || _err_file=""
+  _do_tg_report_now() {
+    if tg_agent_sync_now; then
+      return 0
+    fi
+    [ -n "$1" ] && printf '%s' "${_TG_LAST_REPORT_ERR:-}" > "$1"
+    return 1
+  }
+  if run_with_spinner "正在向主控机上报本机状态..." _do_tg_report_now "$_err_file"; then
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    ok "TG Bot 已启动并完成首次上报，在 Telegram 机器人中点击「刷新」即可查看。"
   else
-    warn "TG Bot 已启动，但首次上报失败，请检查服务状态或稍后再试。"
+    local _reason=""
+    [ -n "$_err_file" ] && [ -s "$_err_file" ] && _reason="$(cat "$_err_file" 2>/dev/null || true)"
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    warn "TG Bot 已启动，但首次上报失败${_reason:+（${_reason}）}。"
   fi
 }
 
 tg_setup_center() {
-  local cfg token admin_id port public_url secret vps_id vps_name username
+  local cfg token admin_id port public_url secret vps_id vps_name username join_uri
   local cur_token cur_admin cur_port cur_vps_name cur_username
+  clear
+  print_rect_title "把本机设为主控机" 56
+  echo -e "  ${B}配置前请准备以下 2 项信息（仅主控机需要填一次）：${NC}"
+  echo -e "    ${D}1. Bot Token ：在 Telegram 搜索 @BotFather，发送 /newbot 创建机器人即可获得${NC}"
+  echo -e "    ${D}2. 管理员 ID ：在 Telegram 搜索 @userinfobot，发送任意消息即可看到纯数字 ID${NC}"
+  echo ""
+  echo -e "  ${B}注意事项：${NC}"
+  echo -e "    ${D}• 请先打开你创建的机器人并点击「开始 / Start」，否则机器人无法主动给你发消息${NC}"
+  echo -e "    ${D}• 若有其他 VPS 要接入，请确保本机防火墙放行下方设置的监听端口（默认 25888）${NC}"
+  echo ""
   cfg="$(tg_config_load)"
   cur_token="$(echo "$cfg" | jq -r '.bot_token // empty')"
   cur_admin="$(echo "$cfg" | jq -r '.admin_chat_ids[0] // empty')"
@@ -7789,49 +8707,55 @@ tg_setup_center() {
   cur_vps_name="$(echo "$cfg" | jq -r '.vps_name // empty')"
   cur_username="$(echo "$cfg" | jq -r '.bot_username // empty')"
 
-  # Bot Token（敏感字段不显示当前值）
   if [ -n "$cur_token" ]; then
-    read -r -p "Bot Token（回车保持当前值）: " token
+    read -r -p "  Bot Token（回车保持当前值）: " token
     [ -n "$token" ] || token="$cur_token"
   else
-    read -r -p "Bot Token（回车返回）: " token
-    [ -n "$token" ] || { warn "Bot Token 不能为空。"; pause; return 1; }
+    read -r -p "  Bot Token（回车返回）: " token
+    [ -n "$token" ] || { warn "已返回。"; pause; return 1; }
   fi
 
-  # 管理员 TG ID（敏感字段不显示当前值）
   if [ -n "$cur_admin" ]; then
-    read -r -p "管理员 TG ID（回车保持当前值）: " admin_id
+    read -r -p "  管理员 TG ID（回车保持当前值）: " admin_id
     [ -n "$admin_id" ] || admin_id="$cur_admin"
   else
-    read -r -p "管理员 TG ID（回车返回）: " admin_id
+    read -r -p "  管理员 TG ID（回车返回）: " admin_id
+    [ -n "$admin_id" ] || { warn "已返回。"; pause; return 1; }
   fi
   [[ "$admin_id" =~ ^[0-9]+$ ]] || { warn "管理员 TG ID 必须是数字。"; pause; return 1; }
 
-  # 主控监听端口（非敏感，显示当前值/默认值）
   if [ -n "$cur_port" ]; then
-    read -r -p "主控监听端口（回车保持当前值: ${cur_port}）: " port
+    read -r -p "  主控监听端口（回车保持当前值: ${cur_port}）: " port
     port="${port:-$cur_port}"
   else
-    read -r -p "主控监听端口（默认: 25888）: " port
+    read -r -p "  主控监听端口（默认: 25888）: " port
     port="${port:-25888}"
   fi
   is_valid_port "$port" || { warn "端口无效。"; pause; return 1; }
 
-  # 本机名称（非敏感，显示当前值）
   if [ -n "$cur_vps_name" ]; then
-    read -r -p "本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
+    read -r -p "  本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
     [ -n "$vps_name" ] || vps_name="$cur_vps_name"
   else
-    read -r -p "本机名称（支持中文，回车返回）: " vps_name
+    read -r -p "  本机名称（支持中文，如 香港CN2，回车返回）: " vps_name
     [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
   fi
 
-  public_url="$(tg_normalize_url "http://$(get_public_ip):${port}")"
-  # Token 没变时复用已存的 bot_username，跳过在线校验 API
+  echo ""
+  ensure_public_ip_cached 0
+  local pub_ip="${_CACHED_PUBLIC_IP:-}" pub_host
+  [ -n "$pub_ip" ] && [ "$pub_ip" != "IP" ] || pub_ip="$(get_public_ip)"
+  pub_host="$(format_host_for_uri "$pub_ip")"
+  public_url="$(tg_normalize_url "http://${pub_host}:${port}")"
   if [ "$token" = "$cur_token" ] && [ -n "$cur_username" ]; then
     username="$cur_username"
   else
-    username="$(tg_bot_username_from_token "$token")" || username=""
+    local _u_tmp
+    _u_tmp="$(mktemp /tmp/sb-tg-botu.XXXXXX)" || _u_tmp=""
+    _fetch_tg_botu() { tg_bot_username_from_token "$1" > "$2"; }
+    run_with_spinner "正在校验 Bot Token..." _fetch_tg_botu "$token" "$_u_tmp" || true
+    username="$(cat "$_u_tmp" 2>/dev/null || true)"
+    rm -f "$_u_tmp" >/dev/null 2>&1 || true
     [ -n "$username" ] || { warn "Bot Token 校验失败，无法获取 Bot 用户名。"; pause; return 1; }
   fi
   secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
@@ -7843,56 +8767,90 @@ tg_setup_center() {
     pause
     return 1
   fi
-  tg_install_center_service || { err "主控服务安装失败。"; pause; return 1; }
-  install_tg_agent_cron || warn "TG 节点上报定时任务安装失败。"
-  if tg_agent_sync_now; then
-    ok "本机数据已立即上报。"
+  run_with_spinner "正在部署并启动主控机服务..." tg_install_center_service || { err "主控机服务启动失败。"; pause; return 1; }
+  tg_ensure_unified_sync_cron || warn "后台同步任务写入失败。"
+  local _err_file
+  _err_file="$(mktemp /tmp/sb-tg-err.XXXXXX)" || _err_file=""
+  _do_tg_report_now() {
+    if tg_agent_sync_now; then
+      return 0
+    fi
+    [ -n "$1" ] && printf '%s' "${_TG_LAST_REPORT_ERR:-}" > "$1"
+    return 1
+  }
+  if run_with_spinner "正在向主控机上报本机状态..." _do_tg_report_now "$_err_file"; then
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    ok "本机数据已上报，在 Telegram 机器人中发送 /start 或点击「刷新」即可查看。"
   else
-    warn "TG Bot 已配置，但首次上报失败，请检查服务状态或稍后再试。"
+    local _reason=""
+    [ -n "$_err_file" ] && [ -s "$_err_file" ] && _reason="$(cat "$_err_file" 2>/dev/null || true)"
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    warn "主控机已启动，但首次上报失败${_reason:+（${_reason}）}，后台任务会继续自动重试。"
   fi
-  ok "主控节点已配置。"
-  param_echo "主控地址" "$public_url"
-  param_echo "接入密钥" "$secret"
+  join_uri="$(tg_build_join_uri "$public_url" "$secret" 2>/dev/null || true)"
+  echo ""
+  ok "主控机已就绪！"
   param_echo "Bot 用户名" "@${username}"
+  [ -n "$join_uri" ] && param_echo "被控机接入串" "$join_uri"
+  echo -e "  ${D}提示：复制上方接入串到其他 VPS 的「接入主控机」粘贴即可一键接入。${NC}"
+  echo ""
   pause
 }
 
 tg_setup_agent() {
-  local cfg center_url secret vps_id vps_name
+  local cfg raw center_url secret vps_id vps_name
   local cur_url cur_secret cur_vps_name
+  clear
+  print_rect_title "把本机接入主控机" 56
+  echo -e "  ${B}接入步骤（3 秒完成）：${NC}"
+  echo -e "    ${D}1. 先在「主控机」的 Telegram Bot 页面复制以 sb-tg:// 开头的「接入串」${NC}"
+  echo -e "    ${D}2. 在下方直接粘贴该接入串，并给当前这台 VPS 起一个好认的名字（如 日本东京）${NC}"
+  echo -e "    ${D}3. 确保主控机已放行监听端口（默认 25888），接入后即可在主控机器人里统一管理${NC}"
+  echo ""
   cfg="$(tg_config_load)"
   cur_url="$(echo "$cfg" | jq -r '.center_url // empty')"
   cur_secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
   cur_vps_name="$(echo "$cfg" | jq -r '.vps_name // empty')"
 
-  # 主控地址（非敏感，显示当前值）
-  if [ -n "$cur_url" ]; then
-    read -r -p "主控地址（回车保持当前值: ${cur_url}）: " center_url
-    [ -n "$center_url" ] || center_url="$cur_url"
+  read -r -p "  粘贴接入串（或直接回车手动填写 / 保留原配置）: " raw
+  raw="$(trim_ws "${raw:-}")"
+  if [ -n "$raw" ] && tg_parse_join_uri "$raw"; then
+    center_url="$_TG_PARSED_URL"
+    secret="$_TG_PARSED_SECRET"
+    ok "已解析主控机地址：${center_url}"
   else
-    read -r -p "主控地址（回车返回）: " center_url
-  fi
-  center_url="$(tg_normalize_url "$center_url")"
-  [ -n "$center_url" ] || { warn "主控地址不能为空。"; pause; return 1; }
+    if [ -n "$raw" ] && [[ "$raw" != http://* ]] && [[ "$raw" != https://* ]]; then
+      warn "未识别为接入串格式，请手动填写主控地址和密钥。"
+    fi
+    if [ -n "$raw" ] && { [[ "$raw" == http://* ]] || [[ "$raw" == https://* ]]; }; then
+      center_url="$raw"
+    elif [ -n "$cur_url" ]; then
+      read -r -p "  主控地址（回车保持当前值: ${cur_url}）: " center_url
+      [ -n "$center_url" ] || center_url="$cur_url"
+    else
+      read -r -p "  主控地址（如 http://1.2.3.4:25888，回车返回）: " center_url
+    fi
+    center_url="$(tg_normalize_url "$center_url")"
+    [ -n "$center_url" ] || { warn "已返回。"; pause; return 1; }
 
-  # 接入密钥（敏感字段不显示当前值）
-  if [ -n "$cur_secret" ]; then
-    read -r -p "接入密钥（回车保持当前值）: " secret
-    [ -n "$secret" ] || secret="$cur_secret"
-  else
-    read -r -p "接入密钥（回车返回）: " secret
-    [ -n "$secret" ] || { warn "接入密钥不能为空。"; pause; return 1; }
+    if [ -n "$cur_secret" ]; then
+      read -r -p "  接入密钥（回车保持当前值）: " secret
+      [ -n "$secret" ] || secret="$cur_secret"
+    else
+      read -r -p "  接入密钥（回车返回）: " secret
+      [ -n "$secret" ] || { warn "接入密钥不能为空。"; pause; return 1; }
+    fi
   fi
 
-  # 本机名称（非敏感，显示当前值）
   if [ -n "$cur_vps_name" ]; then
-    read -r -p "本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
+    read -r -p "  本机名称（支持中文，回车保持当前值: ${cur_vps_name}）: " vps_name
     [ -n "$vps_name" ] || vps_name="$cur_vps_name"
   else
-    read -r -p "本机名称（支持中文，回车返回）: " vps_name
+    read -r -p "  本机名称（支持中文，如 日本东京，回车返回）: " vps_name
     [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
   fi
 
+  echo ""
   vps_id="$(echo "$cfg" | jq -r '.vps_id // empty')"
   [ -n "$vps_id" ] || vps_id="$(tg_generate_vps_id)"
   if ! _tg_setup_agent_commit "$center_url" "$secret" "$vps_id" "$vps_name"; then
@@ -7900,44 +8858,27 @@ tg_setup_agent() {
     pause
     return 1
   fi
-  install_tg_agent_cron || { err "TG 节点上报定时任务安装失败。"; pause; return 1; }
-  if tg_agent_sync_now; then
-    ok "本机数据已立即上报。"
+  tg_ensure_unified_sync_cron || { err "后台同步任务写入失败。"; pause; return 1; }
+  local _err_file
+  _err_file="$(mktemp /tmp/sb-tg-err.XXXXXX)" || _err_file=""
+  _do_tg_report_now() {
+    if tg_agent_sync_now; then
+      return 0
+    fi
+    [ -n "$1" ] && printf '%s' "${_TG_LAST_REPORT_ERR:-}" > "$1"
+    return 1
+  }
+  if run_with_spinner "正在向主控机上报本机状态..." _do_tg_report_now "$_err_file"; then
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    ok "已接入主控机，在 Telegram 机器人中点击「刷新」即可查看；若暂未显示，请稍候片刻再刷新。"
   else
-    warn "已保存配置，但首次上报失败，请检查主控地址、接入密钥或防火墙。"
+    local _reason=""
+    [ -n "$_err_file" ] && [ -s "$_err_file" ] && _reason="$(cat "$_err_file" 2>/dev/null || true)"
+    rm -f "$_err_file" >/dev/null 2>&1 || true
+    warn "已保存配置，但首次上报失败${_reason:+（${_reason}）}。"
   fi
-  ok "普通节点已配置。"
+  echo ""
   pause
-}
-
-tg_setup_menu() {
-  local cfg enabled role ans
-  clear
-  print_rect_title "设置/启动TG Bot"
-  cfg="$(tg_config_load)"
-  enabled="$(tg_config_enabled_value "$cfg")"
-  role="$(echo "$cfg" | jq -r '.role // empty')"
-  if [ "$enabled" != "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
-    read -r -p "检测到已保留配置，是否直接启动？[Y/n]: " ans
-    case "${ans:-Y}" in
-      [Nn]*) ;;
-      *)
-        tg_start_existing_config
-        pause
-        return
-        ;;
-    esac
-  fi
-  echo "  1. 主控节点"
-  echo "  2. 普通节点"
-  echo "  0. 返回上一级"
-  read -r -p "请选择本机模式: " role
-  case "${role:-}" in
-    1) tg_setup_center ;;
-    2) tg_setup_agent ;;
-    0|q|Q|"") return 0 ;;
-    *) warn "无效输入：$role"; pause ;;
-  esac
 }
 
 tg_generate_bind_link_menu() {
@@ -7945,20 +8886,27 @@ tg_generate_bind_link_menu() {
   cfg="$(tg_config_load)"
   enabled="$(tg_config_enabled_value "$cfg")"
   role="$(echo "$cfg" | jq -r '.role // empty')"
-  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设置/启动TG Bot。"; pause; return 0; }
+  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设为主控机或接入主控机。"; pause; return 0; }
   user_db_exists || { warn "用户数据库不存在，请先安装并创建用户。"; pause; return 0; }
   db_json="$(user_db_load)"
   mapfile -t usernames < <(echo "$db_json" | jq -r '.users | keys[] | select(. != "admin")')
   [ ${#usernames[@]} -gt 0 ] || { warn "当前没有可绑定的普通用户。"; pause; return 0; }
   clear
-  print_rect_title "生成绑定链接"
+  print_rect_title "生成用户查流量链接" 56
+  echo -e "  ${B}使用说明：${NC}"
+  echo -e "    ${D}1. 在下方选择要绑定的拼车用户，脚本会生成一条 10 分钟内有效的一次性链接${NC}"
+  echo -e "    ${D}2. 把链接发给对方，对方直接粘贴发送给机器人（或在 Telegram 中点开）即可完成绑定${NC}"
+  echo -e "    ${D}3. 绑定后对方只能查看自己的流量、套餐与到期日，并接收 90% 流量与临期提醒，看不到其他用户${NC}"
+  echo ""
   local i=1
   for username in "${usernames[@]}"; do
-    echo " [$i] $username"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${username}${NC}"
     i=$((i+1))
   done
-  read -r -p "请选择用户（回车返回上一级）: " ans
-  [ -z "${ans:-}" ] && return 0
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  read -r -p "  请选择用户（回车返回）: " ans
+  [ -z "${ans:-}" ] || [ "$ans" = "0" ] && return 0
   if ! [[ "$ans" =~ ^[0-9]+$ ]] || [ "$ans" -lt 1 ] || [ "$ans" -gt "${#usernames[@]}" ]; then
     warn "无效输入：$ans"
     pause
@@ -7978,13 +8926,15 @@ tg_generate_bind_link_menu() {
     '{vps_id:$vps_id,vps_name:$vps_name,username:$username}')"
   resp="$(tg_center_api_post "$center_url" "$secret" "/api/bind-token" "$payload" 2>/dev/null || true)"
   link="$(echo "$resp" | jq -r '.link // empty' 2>/dev/null || true)"
+  echo ""
   if [ -n "$link" ]; then
-    ok "绑定链接已生成，有效期 10 分钟。"
+    ok "查询绑定链接已生成（有效期 10 分钟）："
     param_echo "用户" "$username"
     param_echo "链接" "$link"
   else
-    err "绑定链接生成失败，请检查主控服务和接入密钥。"
+    err "链接生成失败，请检查主控机服务与接入密钥。"
   fi
+  echo ""
   pause
 }
 
@@ -7993,7 +8943,7 @@ tg_notify_test() {
   cfg="$(tg_config_load)"
   enabled="$(tg_config_enabled_value "$cfg")"
   role="$(echo "$cfg" | jq -r '.role // empty')"
-  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设置/启动TG Bot。"; pause; return 0; }
+  [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; } || { warn "请先设为主控机或接入主控机。"; pause; return 0; }
   if [ "$role" = "center" ]; then
     center_url="http://127.0.0.1:$(echo "$cfg" | jq -r '.listen_port // 25888')"
     secret="$(echo "$cfg" | jq -r '.access_secret // empty')"
@@ -8008,13 +8958,13 @@ tg_notify_test() {
   resp="$(tg_center_api_post "$center_url" "$secret" "/api/test" "$payload" 2>/dev/null || true)"
   ok_value="$(echo "$resp" | jq -r '.ok // false' 2>/dev/null || echo false)"
   if [ "$ok_value" = "true" ]; then
-    ok "通知测试已发送到管理员。"
+    ui_flash_ok "测试消息已发送到管理员 Telegram。"
   else
     err_msg="$(echo "$resp" | jq -r '(.errors // []) | join("; ")' 2>/dev/null || true)"
-    [ -n "$err_msg" ] || err_msg="请检查主控服务、Bot Token、管理员 TG ID，且管理员需先向 Bot 发送 /start。"
-    err "通知测试失败：$err_msg"
+    [ -n "$err_msg" ] || err_msg="请检查主控机服务、Bot Token、管理员 TG ID，且管理员需先向 Bot 发送 /start。"
+    err "发送测试消息失败：$err_msg"
+    pause
   fi
-  pause
 }
 
 tg_prune_offline_reports() {
@@ -8023,121 +8973,158 @@ tg_prune_offline_reports() {
   _tg_prune_reports_with_lock "$now"
 }
 
-tg_reload_center_service_menu() {
-  local cfg enabled role pruned_count
-  cfg="$(tg_config_load)"
-  enabled="$(tg_config_enabled_value "$cfg")"
-  role="$(echo "$cfg" | jq -r '.role // empty')"
-  if [ "$enabled" != "true" ] || [ "$role" != "center" ]; then
-    warn "只有已启动的主控节点需要重启/刷新 TG Bot 服务。"
-    pause
-    return 1
-  fi
-  tg_install_center_service || { err "TG Bot 服务重启/刷新失败。"; pause; return 1; }
-  install_tg_agent_cron >/dev/null 2>&1 || true
-  if tg_agent_sync_now; then
-    ok "TG Bot 服务已重启刷新，本机数据已立即上报。"
-  else
-    ok "TG Bot 服务已重启刷新。"
-    warn "本机立即上报失败，定时任务会继续自动上报。"
-  fi
-  pruned_count="$(tg_prune_offline_reports 2>/dev/null || echo 0)"
-  if [ "${pruned_count:-0}" -gt 0 ]; then
-    ok "已隐藏 ${pruned_count} 个已下线节点。"
-  fi
-  pause
-}
-
 tg_disable_menu() {
   clear
-  print_rect_title "卸载/停止TG Bot"
-  warn "该操作将停止 TG Bot 服务和上报任务。"
-  local keep_cfg
-  read -r -p "是否保留 TG Bot 配置？[Y/n]: " keep_cfg
-  remove_tg_agent_cron || true
-  tg_stop_center_service || true
-  rm -f "$TG_CENTER_APP" >/dev/null 2>&1 || true
-  rmdir "${TG_AGENT_LOCK_FILE}.d" >/dev/null 2>&1 || true
-  case "${keep_cfg:-Y}" in
-    [Nn]*)
-      rm -f "$TG_CONFIG_FILE" >/dev/null 2>&1 || true
-      ok "TG Bot 已停止，配置已删除。"
-      ;;
-    *)
+  print_rect_title "卸载 TG Bot" 48
+  echo -e "  ${C}1.${NC} ${UI_TXT}仅停用（保留配置与用户绑定）${NC}"
+  echo -e "  ${R}2.${NC} ${UI_TXT}彻底卸载（清空全部 TG 配置）${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  local mode
+  read -r -p "  请选择操作（回车返回）: " mode
+  case "${mode:-}" in
+    1)
+      ask_confirm_yn "  确认停用 TG Bot 并保留配置吗？[y/N]: " || return 0
+      remove_tg_agent_cron || true
+      tg_stop_center_service || true
+      rm -f "$TG_CENTER_APP" >/dev/null 2>&1 || true
+      rmdir "${TG_AGENT_LOCK_FILE}.d" >/dev/null 2>&1 || true
       tg_mark_disabled_keep_config || warn "TG Bot 配置状态保存失败。"
-      ok "TG Bot 已停止，配置已保留。"
+      ui_flash_ok "TG Bot 已停用，配置与绑定关系已保留。"
       ;;
+    2)
+      ask_confirm_yes "  输入 yes 确认彻底卸载并清空全部 TG 配置（回车取消）: " || return 0
+      remove_tg_agent_cron || true
+      tg_stop_center_service || true
+      rm -f "$TG_CENTER_APP" "$TG_CONFIG_FILE" "$TG_TASK_RECEIPTS_FILE" >/dev/null 2>&1 || true
+      rmdir "${TG_AGENT_LOCK_FILE}.d" >/dev/null 2>&1 || true
+      ui_flash_ok "TG Bot 已彻底卸载并清空全部配置。"
+      ;;
+    ""|0|q|Q) return 0 ;;
+    *) warn "无效输入：$mode"; sleep 1 ;;
   esac
-  pause
 }
 
 telegram_bot_manager_menu() {
   while true; do
     clear
-    print_rect_title "Telegram Bot 管理"
-    echo -e "${C}说明：${NC}在 Telegram 里查流量、收过期提醒、远程管理节点"
-    echo -e "${D}      单机只配「主控」，多机汇总再配「普通节点」${NC}"
-    echo ""
-    local cfg enabled role role_label vps_name center_url access_secret
+    print_rect_title "Telegram Bot" 56
+    local cfg enabled role role_label vps_name center_url access_secret join_uri
     cfg="$(tg_config_load)"
     enabled="$(tg_config_enabled_value "$cfg")"
-    role="$(echo "$cfg" | jq -r '.role // "未设置"')"
+    role="$(echo "$cfg" | jq -r '.role // ""')"
     vps_name="$(echo "$cfg" | jq -r '.vps_name // ""')"
     center_url="$(echo "$cfg" | jq -r '.center_url // ""')"
     access_secret="$(echo "$cfg" | jq -r '.access_secret // ""')"
     if [ "$enabled" = "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
-      install_tg_agent_cron >/dev/null 2>&1 || true
+      tg_ensure_unified_sync_cron || true
     fi
-    case "$role" in
-      center) role_label="主控节点" ;;
-      agent) role_label="普通节点" ;;
-      ""|"未设置") role_label="未设置" ;;
-      *) role_label="$role" ;;
-    esac
-    if [ "$enabled" != "true" ] && { [ "$role" = "center" ] || [ "$role" = "agent" ]; }; then
-      role_label="${role_label}（已停止）"
-    fi
-    echo -e "  ${D}当前模式：${NC}${W}${role_label}${NC}"
-    [ -n "$vps_name" ] && echo -e "  ${D}本机名称：${NC}${vps_name}"
-    [ -n "$center_url" ] && echo -e "  ${D}主控地址：${NC}${center_url}"
-    if [ "$role" = "center" ] && [ -n "$access_secret" ]; then
-      echo -e "  ${D}接入密钥：${NC}${C}${access_secret}${NC}"
-    fi
-    ui_hr
-    echo -e "  ${C}1.${NC} 设置 / 启动 TG Bot"
-    echo -e "  ${C}2.${NC} 生成用户绑定链接"
-    echo -e "  ${C}3.${NC} 发送通知测试"
-    if [ "$enabled" = "true" ] && [ "$role" = "center" ]; then
-      echo -e "  ${C}4.${NC} 重启 / 刷新 TG Bot"
-      echo -e "  ${R}5.${NC} 停止 / 卸载 TG Bot"
+
+    if [ "$role" = "center" ]; then
+      echo -e "  ${D}本机是主控机（同时管理本机用户）。复制下方「接入串」到其他 VPS 即可接入。${NC}"
+      echo ""
+    elif [ "$role" = "agent" ]; then
+      echo -e "  ${D}本机是被控机，数据与远程管理已接入主控机。${NC}"
+      echo ""
     else
-      echo -e "  ${R}4.${NC} 停止 / 卸载 TG Bot"
+      echo -e "  ${UI_TXT}通过 Telegram 机器人集中管理多台 VPS 的用户流量（类似 VPS 探针）：${NC}"
+      echo -e "    ${D}• 管理员：随时查所有机器流量、远程停用/续期/改套餐，接收失联与到期提醒${NC}"
+      echo -e "    ${D}• 拼车用户：绑定后可自助查自己的流量，自动收到超额和到期提醒${NC}"
+      echo ""
+      echo -e "  ${B}快速上手（共 4 步）：${NC}"
+      echo -e "    ${D}第 1 步：挑 1 台稳定的 VPS，选「1. 把本机设为主控机」（只需填一次机器人信息）${NC}"
+      echo -e "    ${D}第 2 步：在主控机复制「接入串」，去其他 VPS 选「2. 把本机接入主控机」粘贴即可${NC}"
+      echo -e "    ${D}第 3 步：在任意一台机器选「生成用户查流量链接」，把链接发给拼车用户${NC}"
+      echo -e "    ${D}第 4 步：拼车用户把链接直接粘贴发送给 TG Bot，即可自助查询流量与接收提醒${NC}"
+      echo ""
     fi
-    echo -e "  ${D}0. 返回主菜单${NC}"
-    ui_hr
-    local act
-    read -r -p "请选择操作（回车返回）: " act
-    case "${act:-}" in
-      1) tg_setup_menu ;;
-      2) tg_generate_bind_link_menu ;;
-      3) tg_notify_test ;;
-      4)
-        if [ "$enabled" = "true" ] && [ "$role" = "center" ]; then
-          tg_reload_center_service_menu
+
+    case "$role" in
+      center)
+        if [ "$enabled" = "true" ]; then
+          role_label="${G}● 主控机（运行中）${NC}"
         else
-          tg_disable_menu
+          role_label="${Y}○ 主控机（已停用）${NC}"
         fi
         ;;
-      5)
-        if [ "$enabled" = "true" ] && [ "$role" = "center" ]; then
-          tg_disable_menu
+      agent)
+        if [ "$enabled" = "true" ]; then
+          role_label="${G}● 被控机（运行中）${NC}"
         else
-          warn "无效输入：$act"; sleep 1
+          role_label="${Y}○ 被控机（已停用）${NC}"
         fi
         ;;
-      0|q|Q|"") return 0 ;;
-      *) warn "无效输入：$act"; sleep 1 ;;
+      *)
+        role_label="${D}○ 未启用${NC}"
+        ;;
     esac
+
+    join_uri=""
+    if [ "$role" = "center" ] && [ -n "$center_url" ] && [ -n "$access_secret" ]; then
+      join_uri="$(tg_build_join_uri "$center_url" "$access_secret" 2>/dev/null || true)"
+    fi
+
+    local _tg_sum _tg_line _tg_w _tg_max=56
+    _tg_sum="$(ui_kv_line "当前角色" "$role_label")"
+    [ -n "$vps_name" ] && _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "本机名称" "${W}${vps_name}${NC}")"
+    if [ "$role" = "agent" ] && [ -n "$center_url" ]; then
+      _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "主控地址" "${UI_TXT}${center_url}${NC}")"
+    fi
+    if [ -n "$join_uri" ]; then
+      _tg_sum="${_tg_sum}"$'\n'"$(ui_kv_line "接入串" "${C}${join_uri}${NC}")"
+    fi
+    while IFS= read -r _tg_line; do
+      _tg_w="$(text_display_width "$_tg_line")"
+      _tg_w=$((_tg_w - 2))
+      [ "$_tg_w" -gt "$_tg_max" ] && _tg_max="$_tg_w"
+    done <<< "$_tg_sum"
+    ui_thin_hr "$_tg_max"
+    printf '%s\n' "$_tg_sum"
+    ui_thin_hr "$_tg_max"
+    echo ""
+
+    local act
+    if [ "$role" = "center" ] || [ "$role" = "agent" ]; then
+      local opt1_label
+      if [ "$role" = "center" ]; then
+        [ "$enabled" = "true" ] && opt1_label="修改主控机设置" || opt1_label="启动主控机"
+      else
+        [ "$enabled" = "true" ] && opt1_label="修改被控机设置" || opt1_label="启动被控机"
+      fi
+      echo -e "  ${C}1.${NC} ${UI_TXT}${opt1_label}${NC}"
+      echo -e "  ${C}2.${NC} ${UI_TXT}生成用户查流量链接${NC}"
+      echo -e "  ${C}3.${NC} ${UI_TXT}给管理员发测试消息${NC}"
+      echo -e "  ${R}4.${NC} ${UI_TXT}卸载 TG Bot${NC}"
+      echo -e "  ${D}0. 返回${NC}"
+      echo ""
+      read -r -p "  请选择操作（回车返回）: " act
+      case "${act:-}" in
+        1)
+          if [ "$enabled" != "true" ]; then
+            tg_start_existing_config && pause
+            continue
+          fi
+          if [ "$role" = "center" ]; then tg_setup_center; else tg_setup_agent; fi
+          ;;
+        2) tg_generate_bind_link_menu ;;
+        3) tg_notify_test ;;
+        4) tg_disable_menu ;;
+        0|q|Q|"") return 0 ;;
+        *) warn "无效输入：$act"; sleep 1 ;;
+      esac
+    else
+      echo -e "  ${C}1.${NC} ${UI_TXT}把本机设为主控机${NC}"
+      echo -e "  ${C}2.${NC} ${UI_TXT}把本机接入主控机${NC}"
+      echo -e "  ${D}0. 返回${NC}"
+      echo ""
+      read -r -p "  请选择操作（回车返回）: " act
+      case "${act:-}" in
+        1) tg_setup_center ;;
+        2) tg_setup_agent ;;
+        0|q|Q|"") return 0 ;;
+        *) warn "无效输入：$act"; sleep 1 ;;
+      esac
+    fi
   done
 }
 
@@ -8163,13 +9150,17 @@ warp_hr() {
 warp_meta_json() {
   meta_load | jq -c '
     (.warp // {mode:"off", rules:[]})
-    | .mode = (if (.mode // "off") == "rules" then "rules" else "off" end)
+    | .mode = (if (.mode // "off") == "all" then "all" elif (.mode // "off") == "rules" then "rules" else "off" end)
     | .rules = [
         (.rules // [])[]?
         | select((.file // "") != "")
         | .tag = ("relay-" + ((.file // "" | sub("\\.srs$"; "")) | gsub("[^A-Za-z0-9_-]"; "-")))
       ]
   '
+}
+
+warp_mode_now() {
+  warp_meta_json | jq -r '.mode // "off"' 2>/dev/null || echo "off"
 }
 
 warp_meta_rules_json() {
@@ -8186,7 +9177,7 @@ warp_meta_save_obj() {
 warp_meta_save_rules_obj() {
   local warp_json="$1"
   warp_json="$(echo "$warp_json" | jq '
-    .mode = (if ((.rules // []) | length) > 0 then "rules" else "off" end)
+    .mode = (if (.mode // "off") == "all" then "all" elif ((.rules // []) | length) > 0 then "rules" else "off" end)
     | .rules = (.rules // [])
   ')" || return 1
   warp_meta_save_obj "$warp_json"
@@ -8195,7 +9186,7 @@ warp_meta_save_rules_obj() {
 warp_meta_normalize_obj() {
   local warp_json="$1"
   echo "$warp_json" | jq -c '
-    .mode = (if ((.rules // []) | length) > 0 then "rules" else "off" end)
+    .mode = (if (.mode // "off") == "all" then "all" elif ((.rules // []) | length) > 0 then "rules" else "off" end)
     | .rules = (.rules // [])
   '
 }
@@ -8340,10 +9331,11 @@ warp_enable_native_account() {
   warp_json="$(warp_meta_json)"
   warp_json="$(printf '%s' "$warp_json" | jq --argjson acc "$acc_json" '.account = $acc')" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
-  # 若已有分流规则，立即把出站切换并应用到 sing-box；否则先保存凭证
-  local r_cnt
+  # 若已有分流规则或处于全局模式，立即把出站切换并应用到 sing-box；否则先保存凭证
+  local r_cnt w_mode
   r_cnt="$(printf '%s' "$warp_json" | jq '(.rules // []) | length')"
-  if [ "${r_cnt:-0}" -gt 0 ]; then
+  w_mode="$(printf '%s' "$warp_json" | jq -r '.mode // "off"')"
+  if [ "$w_mode" = "all" ] || [ "${r_cnt:-0}" -gt 0 ]; then
     warp_apply_meta_json_state "$meta_json" || return 1
   else
     meta_save "$meta_json" || return 1
@@ -8357,7 +9349,7 @@ warp_set_custom_endpoint_menu() {
   cur_host="$(meta_load | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
   cur_port="$(meta_load | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
   echo -e "  当前 Endpoint：${C}${cur_host}:${cur_port}${NC}"
-  read -r -p "请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
+  read -r -p "  请输入新的 Endpoint（格式 host:port，如 162.159.192.1:2408，回车取消）: " raw
   raw="$(trim_ws "${raw:-}")"
   [ -n "$raw" ] || return 0
   if [[ "$raw" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
@@ -8403,7 +9395,8 @@ warp_rule_add_meta_to_json() {
   tag="$(warp_rule_tag_for_file "$file")"
   url="$(warp_rule_url_for_file "$file")"
   echo "$warp_json" | jq --arg name "$name" --arg file "$file" --arg tag "$tag" --arg url "$url" '
-    .rules = ((.rules // []) + [{name:$name,file:$file,tag:$tag,url:$url}])
+    .mode = "rules"
+    | .rules = ((.rules // []) + [{name:$name,file:$file,tag:$tag,url:$url}])
     | .rules |= unique_by(.tag)
   '
 }
@@ -8474,11 +9467,11 @@ warp_init_env() {
 warp_require_singbox() {
   has_cmd sing-box || {
     err "尚未安装 sing-box，无法写入 WARP 分流规则。"
-    warn "请先在主菜单进入「7. 安装与卸载」安装 sing-box。"
+    warn "请先在主菜单进入「安装与卸载」安装 sing-box。"
     pause
     return 1
   }
-  config_ensure_exists
+  config_ensure_exists || { pause; return 1; }
   ensure_manager_file_permissions
 }
 
@@ -8630,7 +9623,8 @@ warp_config_project_json() {
                       address: ($acc.endpoint_host // "engage.cloudflareclient.com"),
                       port: ($acc.endpoint_port // 2408),
                       public_key: $acc.peer_public_key,
-                      allowed_ips: ["0.0.0.0/0", "::/0"]
+                      allowed_ips: ["0.0.0.0/0", "::/0"],
+                      persistent_keepalive_interval: 25
                     }
                     + (if (($acc.reserved // []) | length) == 3 then {reserved: $acc.reserved} else {} end)
                   )
@@ -8648,11 +9642,11 @@ warp_config_project_json() {
 }
 
 warp_apply_meta_json_state() {
-  local meta_json="$1" json warp_json rules_json ready port acc_json projected rebuilt
+  local meta_json="$1" json warp_json rules_json ready port acc_json projected rebuilt w_mode
   warp_require_singbox || return 1
   warp_json="$(echo "$meta_json" | jq -c '
     (.warp // {mode:"off", rules:[]})
-    | .mode = (if (.mode // "off") == "rules" then "rules" else "off" end)
+    | .mode = (if (.mode // "off") == "all" then "all" elif (.mode // "off") == "rules" then "rules" else "off" end)
     | .rules = [
         (.rules // [])[]?
         | select((.file // "") != "")
@@ -8661,7 +9655,12 @@ warp_apply_meta_json_state() {
   ')" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
   json="$(config_load)"
-  rules_json="$(echo "$warp_json" | jq -c '[.rules[]? | select((.tag // "") != "" and (.file // "") != "")] | unique_by(.tag)')" || return 1
+  w_mode="$(echo "$warp_json" | jq -r '.mode // "off"')"
+  if [ "$w_mode" = "rules" ]; then
+    rules_json="$(echo "$warp_json" | jq -c '[.rules[]? | select((.tag // "") != "" and (.file // "") != "")] | unique_by(.tag)')" || return 1
+  else
+    rules_json='[]'
+  fi
   ready=false
   port=0
   acc_json="$(warp_account_from_meta "$meta_json")"
@@ -8674,7 +9673,40 @@ warp_apply_meta_json_state() {
   fi
   projected="$(warp_config_project_json "$json" "$rules_json" "$ready" "$port" "$acc_json")" || return 1
   rebuilt="$(route_rebuild "$projected" "$meta_json")" || return 1
-  _CONFIG_APPLY_QUIET_OK=1 _CONFIG_SKIP_USAGE_SYNC=1 config_and_meta_apply "$rebuilt" "$meta_json"
+  _warp_apply_quiet() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+  run_with_spinner "正在应用 WARP 分流配置..." _warp_apply_quiet "$rebuilt" "$meta_json"
+}
+
+warp_toggle_all_mode() {
+  local meta_json warp_json cur_mode r_cnt
+  warp_require_singbox || return 1
+  cur_mode="$(warp_mode_now)"
+  if [ "$cur_mode" = "all" ]; then
+    meta_json="$(meta_load)"
+    warp_json="$(warp_meta_json)"
+    r_cnt="$(printf '%s' "$warp_json" | jq '(.rules // []) | length')"
+    if [ "${r_cnt:-0}" -gt 0 ]; then
+      warp_json="$(printf '%s' "$warp_json" | jq '.mode = "rules"')" || return 1
+    else
+      warp_json="$(printf '%s' "$warp_json" | jq '.mode = "off"')" || return 1
+    fi
+    meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+    warp_apply_meta_json_state "$meta_json" || { pause; return 1; }
+    if [ "${r_cnt:-0}" -gt 0 ]; then
+      ui_flash_ok "已关闭全部流量走 WARP，恢复按网站分流。"
+    else
+      ui_flash_ok "已关闭全部流量走 WARP，恢复直连。"
+    fi
+    return 0
+  fi
+
+  warp_require_wireproxy_ready || return 1
+  meta_json="$(meta_load)"
+  warp_json="$(warp_meta_json | jq '.mode = "all"')" || return 1
+  meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
+  warp_apply_meta_json_state "$meta_json" || { pause; return 1; }
+  ui_flash_ok "已开启全部出口流量走 WARP（已有中转规则仍优先生效）。"
+  return 0
 }
 
 warp_apply_current_state() {
@@ -8697,9 +9729,10 @@ warp_require_wireproxy_ready() {
 }
 
 warp_add_preset_rules() {
-  local raw="$1" picks=() names=() files=() pick item name file files_json meta_json relay_json warp_json
+  local raw="$1" picks=() names=() files=() pick item name file files_json meta_json relay_json warp_json was_all=0
   warp_require_singbox || return 1
   warp_require_wireproxy_ready || return 1
+  [ "$(warp_mode_now)" = "all" ] && was_all=1
   mapfile -t picks < <(parse_plus_selections "$raw")
   [ "${#picks[@]}" -gt 0 ] || return 1
   for pick in "${picks[@]}"; do
@@ -8731,21 +9764,24 @@ warp_add_preset_rules() {
   meta_json="$(relay_meta_replace_in_meta_json "$meta_json" "$relay_json")" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
   warp_apply_meta_json_state "$meta_json" || return 1
-  ok "WARP 分流规则已应用。"
-  pause
+  if [ "$was_all" -eq 1 ]; then
+    ui_flash_ok "原为全部流量走 WARP（无需单独添加），已切回按网站分流并应用所选规则。"
+  else
+    ui_flash_ok "WARP 分流规则已应用。"
+  fi
 }
 
 warp_custom_rule_menu() {
-  local raw file name files_json meta_json relay_json warp_json
+  local raw file name files_json meta_json relay_json warp_json was_all=0
   warp_require_singbox || return 1
   warp_require_wireproxy_ready || return 1
+  [ "$(warp_mode_now)" = "all" ] && was_all=1
   clear
-  print_rect_title "自定义网站规则"
-  echo "请先在以下页面查找规则名："
-  echo "$WARP_RULE_LOOKUP_URL"
-  echo
-  echo "例如：openai 或 geosite-openai 或 geosite-openai.srs"
-  read -r -p "请输入规则名（回车返回）：" raw
+  print_rect_title "自定义网站规则" 50
+  echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将走 WARP。${NC}"
+  echo -e "  ${D}规则列表：${WARP_RULE_LOOKUP_URL}${NC}"
+  echo ""
+  read -r -p "  请输入规则名（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   file="$(warp_normalize_rule_file "$raw")" || { pause; return 1; }
   if ! warp_validate_rule_file "$file"; then
@@ -8766,8 +9802,11 @@ warp_custom_rule_menu() {
   meta_json="$(relay_meta_replace_in_meta_json "$meta_json" "$relay_json")" || return 1
   meta_json="$(warp_meta_replace_in_meta_json "$meta_json" "$warp_json")" || return 1
   warp_apply_meta_json_state "$meta_json" || return 1
-  ok "自定义 WARP 分流已添加：$file"
-  pause
+  if [ "$was_all" -eq 1 ]; then
+    ui_flash_ok "原为全部流量走 WARP（无需单独添加），已切回按网站分流并添加：$file"
+  else
+    ui_flash_ok "自定义 WARP 分流已添加：$file"
+  fi
 }
 
 warp_rules_delete_menu() {
@@ -8779,16 +9818,15 @@ warp_rules_delete_menu() {
   [ "$count" -gt 0 ] || { warn "当前没有可删除的 WARP 分流。"; pause; return 0; }
 
   clear
-  print_rect_title "删除 WARP 分流"
-  warp_hr
-  echo "当前分流至 WARP 的服务："
+  print_rect_title "删除分流规则" 50
+  echo -e "  ${D}当前分流至 WARP 的服务：${NC}"
   warp_rules_print_numbered
-  warp_hr
-  echo -e "  ${C}99.${NC} 删除全部分流"
-  echo -e "  ${R}0.${NC} 返回上一级"
-  echo
-  echo "多个编号用+连接，例如：1+3"
-  read -r -p "请输入要删除的编号：" raw
+  echo ""
+  echo -e "  ${R}99.${NC} ${UI_TXT}删除全部分流${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
+  read -r -p "  请输入要删除的编号（回车返回）：" raw
   [ -n "${raw:-}" ] || return 0
   [ "$raw" = "0" ] && return 0
 
@@ -8828,90 +9866,100 @@ warp_rules_delete_menu() {
 }
 
 warp_print_header() {
-  print_rect_title "WARP 分流管理"
-  echo -e "  ${C}说明：${NC}让指定网站（如 ChatGPT、Netflix）改走 Cloudflare IP，其他流量不受影响。"
-  echo -e "  ${D}      使用 sing-box 原生内置 WireGuard 出站，无需安装第三方脚本。${NC}"
-  warp_hr
+  print_rect_title "WARP 分流" 54
+  echo -e "  ${D}说明：让指定网站或全部出口流量改走 Cloudflare IP，其他流量不受影响。${NC}"
+  echo ""
 }
 
 warp_print_status() {
-  if warp_native_ready; then
+  local w_mode
+  w_mode="$(warp_mode_now)"
+  ui_thin_hr 54
+  if [ "$w_mode" = "all" ]; then
     local ep_host ep_port
     ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
     ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
-    echo -e "  ${D}WARP 状态：${NC}${G}● 内置原生 WARP 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    ui_kv_line "当前状态" "${G}● 全部出口流量走 WARP${NC} ${D}(${ep_host}:${ep_port})${NC}"
+    echo -e "            ${D}所有直连出口已走 WARP，无需单独添加；选下方网站将切回按网站分流。${NC}"
+  elif warp_native_ready; then
+    local ep_host ep_port
+    ep_host="$(meta_load 2>/dev/null | jq -r --arg d "$WARP_DEFAULT_ENDPOINT_HOST" '.warp.account.endpoint_host // $d')"
+    ep_port="$(meta_load 2>/dev/null | jq -r --argjson d "$WARP_DEFAULT_ENDPOINT_PORT" '.warp.account.endpoint_port // $d')"
+    ui_kv_line "当前状态" "${G}● 已就绪${NC} ${D}(${ep_host}:${ep_port})${NC}"
     if warp_wireproxy_ready; then
-      echo -e "  ${Y}! 提示：已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
+      echo -e "            ${Y}! 已切换为内置 WARP，旧版外部 WireProxy 可自行卸载。${NC}"
     fi
   elif warp_wireproxy_ready; then
-    echo -e "  ${D}WARP 状态：${NC}${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display)) — 可按 9 一键切换为内置 WARP${NC}"
+    ui_kv_line "当前状态" "${Y}● 旧版外部 WireProxy${NC} ${D}($(warp_wireproxy_display))${NC}"
   else
-    echo -e "  ${D}WARP 状态：${NC}${D}○ 未启用（选择下方网站将自动注册，或按 9 手动启用）${NC}"
+    ui_kv_line "当前状态" "${D}○ 未开启（选择下方任意项将自动配置）${NC}"
   fi
   echo ""
-  split_rule_overview_lines
-  warp_hr
+  split_rule_overview_lines | sed 's/^/  /'
+  ui_thin_hr 54
+  echo ""
+}
+
+warp_advanced_menu() {
+  clear
+  print_rect_title "WARP 高级设置" 50
+  echo -e "  ${D}说明：若默认连接不稳定，可更换 Cloudflare 优选地址或重新注册免费凭证。${NC}"
+  echo ""
+  echo -e "  ${C}1.${NC} ${UI_TXT}修改 WARP 连接地址（优选 IP:端口）${NC}"
+  echo -e "  ${C}2.${NC} ${UI_TXT}重新注册免费 WARP 凭证${NC}"
+  echo -e "  ${D}0. 返回${NC}"
+  echo ""
+  local w_sub
+  read -r -p "  请选择（回车返回）: " w_sub
+  case "$(trim_ws "${w_sub:-}")" in
+    1) warp_set_custom_endpoint_menu || true ;;
+    2)
+      if warp_enable_native_account; then
+        ui_flash_ok "已重新注册 WARP 凭证。"
+      else
+        pause
+      fi
+      ;;
+  esac
 }
 
 warp_manager_menu() {
-  local act count
+  local act count w_mode
   warp_init_env || { pause; return 0; }
   while true; do
     clear
     warp_print_header
     warp_print_status
     count="$(warp_rules_count)"
+    w_mode="$(warp_mode_now)"
 
-    echo -e "  ${C}1.${NC} AI 服务 ${D}(ChatGPT / Claude / Gemini)${NC}"
-    echo -e "  ${C}2.${NC} Google"
-    echo -e "  ${C}3.${NC} Netflix"
-    echo -e "  ${C}4.${NC} Disney+"
-    echo -e "  ${C}5.${NC} YouTube"
-    echo -e "  ${C}6.${NC} TikTok"
-    echo -e "  ${C}7.${NC} 自定义网站规则"
+    echo -e "  ${C}1.${NC} ${UI_TXT}AI 服务${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}Google${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}Netflix${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}Disney+${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}YouTube${NC}"
+    echo -e "  ${C}6.${NC} ${UI_TXT}TikTok${NC}"
+    echo -e "  ${C}7.${NC} ${UI_TXT}自定义网站规则${NC}"
     if [ "$count" -gt 0 ]; then
-      echo -e "  ${R}8.${NC} 删除分流规则"
+      echo -e "  ${R}8.${NC} ${UI_TXT}删除分流规则${NC}"
     fi
-    if warp_native_ready; then
-      echo -e "  ${C}9.${NC} 修改 WARP Endpoint / 重新注册凭证"
+    if [ "$w_mode" = "all" ]; then
+      echo -e "  ${Y}9.${NC} ${UI_TXT}关闭全部流量走 WARP${NC}"
     else
-      echo -e "  ${G}9.${NC} 一键启用内置 WARP（自动向 Cloudflare 注册免费凭证）"
+      echo -e "  ${G}9.${NC} ${UI_TXT}全部出口流量走 WARP${NC}"
     fi
-    echo -e "  ${D}0. 返回主菜单${NC}"
-    ui_hr
-    echo -e "  ${D}提示：1-6 支持多选（支持 +、逗号或空格，如 1+3 或 1 3）${NC}"
-    read -r -p "请选择操作（回车返回）: " act
+    echo -e "  ${D}e. 高级设置${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
+    echo -e "  ${D}提示：1-6 支持多选（如 1+3）${NC}"
+    read -r -p "  请选择操作（回车返回）: " act
     act="$(trim_ws "${act:-}")"
     case "$act" in
       0|q|Q|"") return 0 ;;
       7) warp_custom_rule_menu || true ;;
       8) [ "$count" -gt 0 ] && warp_rules_delete_menu || { warn "当前没有可删除的分流规则。"; sleep 1; } ;;
-      9)
-        if warp_native_ready; then
-          echo ""
-          echo -e "  ${C}1.${NC} 自定义 Endpoint 地址（优选 IP:端口）"
-          echo -e "  ${C}2.${NC} 重新注册新的免费 WARP 凭证"
-          echo -e "  ${D}0. 返回${NC}"
-          local w_sub
-          read -r -p "请选择（回车返回）: " w_sub
-          case "$(trim_ws "${w_sub:-}")" in
-            1) warp_set_custom_endpoint_menu || true ;;
-            2)
-              if warp_enable_native_account; then
-                ui_flash_ok "已重新注册内置 WARP 凭证。"
-              else
-                pause
-              fi
-              ;;
-          esac
-        else
-          if warp_enable_native_account; then
-            ui_flash_ok "内置 WARP 已启用，现在可直接选择要分流的网站。"
-          else
-            pause
-          fi
-        fi
-        ;;
+      9) warp_toggle_all_mode || true ;;
+      e|E) warp_advanced_menu || true ;;
       *)
         if [[ "$act" =~ ^[1-6]([+,\ ]+[1-6])*$ ]]; then
           warp_add_preset_rules "$act" || true
@@ -9001,25 +10049,23 @@ build_v2rayn_anytls_link() {
   # password 不做 url_encode：AnyTLS 客户端（mihomo/QX）实际未对 userinfo 做
   # URL 解码，编码后的 %2B/%3D 会被当成字面字符导致密码不匹配。
   # base64 字符集（A-Za-z0-9+/=）在 URL userinfo 中无歧义，可直接使用。
-  printf 'anytls://%s@%s:%s?sni=%s&fp=chrome&alpn=%s&allowInsecure=1#%s' \
+  printf 'anytls://%s@%s:%s?sni=%s&fp=chrome&insecure=1#%s' \
     "$password" "$server" "$port" \
     "$(url_encode "$sni")" \
-    "$(url_encode "h2,http/1.1")" \
     "$(url_encode "$name")"
 }
 
 build_v2rayn_trojan_link() {
   local server="$1" port="$2" password="$3" sni="$4" name="$5"
-  printf 'trojan://%s@%s:%s?security=tls&sni=%s&alpn=%s&allowInsecure=1#%s' \
+  printf 'trojan://%s@%s:%s?security=tls&sni=%s&allowInsecure=1#%s' \
     "$(url_encode "$password")" "$server" "$port" \
     "$(url_encode "$sni")" \
-    "$(url_encode "h2,http/1.1")" \
     "$(url_encode "$name")"
 }
 
 build_v2rayn_tuic_link() {
   local server="$1" port="$2" uuid="$3" password="$4" sni="$5" name="$6"
-  printf 'tuic://%s:%s@%s:%s?sni=%s&alpn=%s&allow_insecure=1&congestion_control=bbr#%s' \
+  printf 'tuic://%s:%s@%s:%s?sni=%s&alpn=%s&allow_insecure=1&congestion_control=bbr&udp_relay_mode=native#%s' \
     "$uuid" "$(url_encode "$password")" "$server" "$port" \
     "$(url_encode "$sni")" \
     "$(url_encode "h3")" \
@@ -9027,16 +10073,17 @@ build_v2rayn_tuic_link() {
 }
 
 build_v2rayn_hysteria2_link() {
-  local server="$1" port="$2" password="$3" sni="$4" obfs_type="$5" obfs_pass="$6" name="$7"
-  local query="sni=$(url_encode "$sni")"
+  local server="$1" port="$2" password="$3" sni="$4" obfs_type="$5" obfs_pass="$6" name="$7" hop_range="${8:-}"
+  local query="sni=$(url_encode "$sni")&insecure=1"
   if [ -n "$obfs_type" ]; then
     query="${query}&obfs=$(url_encode "$obfs_type")&obfs-password=$(url_encode "$obfs_pass")"
   fi
-  # 认证密码不做 url_encode：与 AnyTLS 链接同理，客户端不对 userinfo 做 URL 解码，
-  # base64 字符集（A-Za-z0-9+/=）在 userinfo 中无歧义，可直接使用。
-  # port 可能是单个端口（443）或跳跃范围（42310-45545），由调用方决定。
+  if [ -n "$hop_range" ]; then
+    query="${query}&mport=$(url_encode "$hop_range")"
+  fi
+  # 按 Hysteria2 官方 URI 规范：主端口保持监听端口，跳跃范围通过 mport 参数传递。
   printf 'hysteria2://%s@%s:%s/?%s#%s' \
-    "$password" "$server" "$port" "$query" "$(url_encode "$name")"
+    "$(url_encode "$password")" "$server" "$port" "$query" "$(url_encode "$name")"
 }
 
 # 从 meta 取某 hy2 节点的跳跃范围 "42310-45545"，没有返回空。
@@ -9049,19 +10096,24 @@ hy2_export_hop_range() {
 # ---------- 终端二维码 ----------
 
 print_terminal_qr() {
-  local uri="${1:-}"
+  local uri="${1:-}" qr_pkg="qrencode"
   [ -n "$uri" ] || return 1
+  [ "${PKG_MANAGER:-}" = "apk" ] && qr_pkg="libqrencode-tools"
   if ! has_cmd qrencode; then
     if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "${PKG_MANAGER:-unknown}" != "unknown" ]; then
       local _PKG_INSTALL_QUIET=1
-      run_with_spinner "正在安装二维码工具 (qrencode)..." install_pkg qrencode >/dev/null 2>&1 || true
+      run_with_spinner "正在安装二维码工具 (${qr_pkg})..." install_pkg "$qr_pkg" || true
     fi
   fi
   if has_cmd qrencode; then
     qrencode -t ANSIUTF8 -m 1 "$uri" 2>/dev/null || qrencode -t UTF8 -m 1 "$uri" 2>/dev/null
     return $?
   fi
-  warn "未安装 qrencode，无法显示二维码（可手动安装：apt/apk install qrencode）。"
+  if [ "${PKG_MANAGER:-}" = "apk" ]; then
+    warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apk add libqrencode-tools）。"
+  else
+    warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apt install -y qrencode）。"
+  fi
   return 1
 }
 
@@ -9069,7 +10121,7 @@ build_socks_pairing_uri() {
   local server="$1" port="$2" username="$3" password="$4"
   local host_fmt
   host_fmt="$(format_host_for_uri "$server")"
-  printf 'socks5://%s:%s@%s:%s' "$username" "$password" "$host_fmt" "$port"
+  printf 'socks5://%s:%s@%s:%s' "$(url_encode "$username")" "$(url_encode "$password")" "$host_fmt" "$port"
 }
 
 # ---------- 导出上下文收集 ----------
@@ -9086,12 +10138,12 @@ export_collect_context() {
   inventory="$(protocol_entry_inventory "$json")"
 
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vless-ws" {found=1} END{exit !found}'; then
-    read -r -p "请输入 vless-ws 域名（默认: example.com）: " ws_domain
+    read -r -p "  请输入 vless-ws 域名（默认: example.com）: " ws_domain
     ws_domain="$(trim_ws "${ws_domain:-}")"
     ws_domain="${ws_domain:-example.com}"
   fi
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vmess-ws" {found=1} END{exit !found}'; then
-    read -r -p "请输入 vmess-ws 域名（默认: example.com）: " vm_domain
+    read -r -p "  请输入 vmess-ws 域名（默认: example.com）: " vm_domain
     vm_domain="$(trim_ws "${vm_domain:-}")"
     vm_domain="${vm_domain:-example.com}"
   fi
@@ -9099,12 +10151,121 @@ export_collect_context() {
   jq -n --arg ip "$ip" --arg wsd "$ws_domain" --arg vmd "$vm_domain" '{ip:$ip,ws_domain:$wsd,vm_domain:$vmd}'
 }
 
-# 渲染单个节点卡片（供刚安装完节点时立即输出：通用链接 + Clash + QX + 二维码）
+# 公共单节点导出数据生成（安装完成页、首页导出、用户详情导出共用，确保三处参数完全一致）
+# 输出通过全局变量返回：_EXP_LINK / _EXP_CLASH / _EXP_QX / _EXP_ERROR / _EXP_IS_SOCKS
+_export_build_node_lines() {
+  local tag="$1" proto="$2" port="$3" sni="$4" path="$5" sid="$6" method="$7" server_p="$8"
+  local obfs_type="$9" obfs_pass="${10}" out_name="${11}" uuid="${12}" pass="${13}" flow="${14}"
+  local ip="${15}" host_fmt="${16}" ws_domain="${17}" vm_domain="${18}" meta_json="${19}"
+  local pw_out="" hop_range="" reality_public_key=""
+
+  _EXP_LINK=""
+  _EXP_CLASH=""
+  _EXP_QX=""
+  _EXP_ERROR=""
+  _EXP_IS_SOCKS=0
+
+  case "$proto" in
+    vless-reality)
+      [ -z "$uuid" ] && return 1
+      reality_public_key="$(printf '%s\n' "$meta_json" | jq -r --arg t "$tag" '.[$t].public_key // ""')"
+      if [ -z "$reality_public_key" ] || [ "$reality_public_key" = "PUBLIC_KEY_MISSING" ]; then
+        _EXP_ERROR="缺少 Reality 公钥，暂无法导出链接与二维码（建议卸载后重新安装该节点）"
+        return 0
+      fi
+      _EXP_LINK="$(build_v2rayn_vless_reality_link "$host_fmt" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: vless, server: \"${ip}\", port: ${port}, uuid: \"${uuid}\", network: tcp, udp: true, tls: true, flow: ${flow}, servername: \"${sni}\", reality-opts: {public-key: \"${reality_public_key}\", short-id: \"${sid}\"}, client-fingerprint: chrome}"
+      _EXP_QX="vless=${host_fmt}:${port}, method=none, password=${uuid}, obfs=over-tls, obfs-host=${sni}, reality-base64-pubkey=${reality_public_key}, reality-hex-shortid=${sid}, vless-flow=${flow}, udp-relay=true, tag=${out_name}"
+      ;;
+    anytls)
+      [ -z "$pass" ] && return 1
+      _EXP_LINK="$(build_v2rayn_anytls_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: anytls, server: \"${ip}\", port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", skip-cert-verify: true}"
+      _EXP_QX="anytls=${host_fmt}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, udp-relay=true, tag=${out_name}"
+      ;;
+    shadowsocks)
+      [ -z "$pass" ] && return 1
+      if [ -n "$server_p" ]; then pw_out="${server_p}:${pass}"; else pw_out="$pass"; fi
+      _EXP_LINK="$(build_v2rayn_ss_link "$host_fmt" "$port" "$method" "$pw_out" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: ss, server: \"${ip}\", port: ${port}, cipher: ${method}, password: \"${pw_out}\", udp: true}"
+      _EXP_QX="shadowsocks=${host_fmt}:${port}, method=${method}, password=${pw_out}, udp-relay=true, tag=${out_name}"
+      ;;
+    trojan)
+      [ -z "$pass" ] && return 1
+      _EXP_LINK="$(build_v2rayn_trojan_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: trojan, server: \"${ip}\", port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", skip-cert-verify: true}"
+      _EXP_QX="trojan=${host_fmt}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, fast-open=false, udp-relay=true, tag=${out_name}"
+      ;;
+    vmess-ws)
+      [ -z "$uuid" ] && return 1
+      _EXP_LINK="$(build_v2rayn_vmess_ws_link "$ip" "$uuid" "$vm_domain" "${path}" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: vmess, server: \"${ip}\", port: 443, uuid: \"${uuid}\", alterId: 0, cipher: auto, udp: true, tls: true, network: ws, servername: \"${vm_domain}\", ws-opts: {path: \"${path}\", headers: {Host: \"${vm_domain}\"}}}"
+      _EXP_QX="vmess=${host_fmt}:443, method=chacha20-poly1305, password=${uuid}, obfs=wss, obfs-host=${vm_domain}, obfs-uri=${path}, fast-open=false, udp-relay=true, tag=${out_name}"
+      ;;
+    vless-ws)
+      [ -z "$uuid" ] && return 1
+      _EXP_LINK="$(build_v2rayn_vless_ws_link "$host_fmt" "$uuid" "$ws_domain" "${path}" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: vless, server: \"${ip}\", port: 443, uuid: \"${uuid}\", udp: true, tls: true, network: ws, servername: \"${ws_domain}\", ws-opts: {path: \"${path}\", headers: {Host: \"${ws_domain}\"}}}"
+      _EXP_QX="vless=${host_fmt}:443, method=none, password=${uuid}, obfs=wss, obfs-host=${ws_domain}, obfs-uri=${path}, fast-open=false, udp-relay=true, tag=${out_name}"
+      ;;
+    hysteria2)
+      [ -z "$pass" ] && return 1
+      hop_range="$(hy2_export_hop_range "$tag" "$meta_json")"
+      _EXP_LINK="$(build_v2rayn_hysteria2_link "$host_fmt" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name" "$hop_range")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: hysteria2, server: \"${ip}\", port: ${port}, password: \"${pass}\", sni: \"${sni}\", skip-cert-verify: true"
+      [ -n "$obfs_type" ] && _EXP_CLASH="${_EXP_CLASH}, obfs: ${obfs_type}, obfs-password: \"${obfs_pass}\""
+      [ -n "$hop_range" ] && _EXP_CLASH="${_EXP_CLASH}, ports: \"${hop_range}\", hop-interval: 30"
+      _EXP_CLASH="${_EXP_CLASH}}"
+      _EXP_QX="hysteria2=${host_fmt}:${port}, password=${pass}, tls-host=${sni}, tls-verification=false, udp-relay=true"
+      [ -n "$hop_range" ] && _EXP_QX="${_EXP_QX}, port-hopping=${hop_range}, port-hopping-interval=30"
+      [ "$obfs_type" = "gecko" ] && _EXP_QX="${_EXP_QX}, gecko-password=${obfs_pass}"
+      [ "$obfs_type" = "salamander" ] && _EXP_QX="${_EXP_QX}, salamander-password=${obfs_pass}"
+      _EXP_QX="${_EXP_QX}, tag=${out_name}"
+      ;;
+    tuic)
+      [ -z "$uuid" ] && return 1
+      [ -z "$pass" ] && return 1
+      _EXP_LINK="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: tuic, server: \"${ip}\", port: ${port}, uuid: \"${uuid}\", password: \"${pass}\", alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: \"${sni}\"}"
+      ;;
+    socks)
+      [ -z "$out_name" ] && return 1
+      [ -z "$pass" ] && return 1
+      _EXP_IS_SOCKS=1
+      _EXP_LINK="$(build_socks_pairing_uri "$ip" "$port" "$out_name" "$pass")"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+# 独立清屏二维码视图（导出页与装完节点展示页共用）
+show_qr_codes_page() {
+  local title="$1" qr_idx_file="$2"
+  local qr_id qr_label qr_uri _ret
+  clear
+  print_rect_title "${title:-节点二维码}" 46
+  while IFS=$'\x01' read -r qr_id qr_label qr_uri; do
+    [ -n "$qr_uri" ] || continue
+    echo -e "\n  ${C}▸ ${qr_label}${NC}"
+    print_terminal_qr "$qr_uri" || true
+  done < "$qr_idx_file"
+  echo ""
+  read -r -p "  按回车返回: " _ret || true
+}
+
+# 渲染单个节点卡片（只输出链接，不直接刷二维码；可选把可扫码项追加到 $4 文件）
 export_single_node_after_install() {
-  local json="$1" entry_key="$2" meta_json="${3:-}"
+  local json="$1" entry_key="$2" meta_json="${3:-}" qr_out_file="${4:-}"
   [ -n "$meta_json" ] || meta_json="$(meta_load 2>/dev/null || echo '{}')"
   ensure_public_ip_cached 0
   local ip="${_CACHED_PUBLIC_IP:-IP}"
+  if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
+    warn "未能获取本机公网 IP，暂不生成链接；请检查网络后在「导出配置」中查看。"
+    return 0
+  fi
   local host_fmt
   host_fmt="$(format_host_for_uri "$ip")"
   local row tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow
@@ -9123,130 +10284,131 @@ export_single_node_after_install() {
   [ -n "$row" ] || return 0
   IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow <<< "$row"
 
-  local v2rayn_link="" clash_line="" qx_line="" pw_out="" hop_range="" reality_public_key=""
-  case "$proto" in
-    anytls)
-      v2rayn_link="$(build_v2rayn_anytls_link "$host_fmt" "$port" "$pass" "$sni" "$name")"
-      clash_line="- {name: ${name}, type: anytls, server: $ip, port: $port, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
-      qx_line="anytls=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, udp-relay=true, tag=${name}"
-      ;;
-    hysteria2)
-      hop_range="$(hy2_export_hop_range "$tag" "$meta_json")"
-      if [ -n "$hop_range" ]; then
-        v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$hop_range" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$name")"
-      else
-        v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$name")"
-      fi
-      clash_line="- {name: ${name}, type: hysteria2, server: $ip, port: $port, password: $pass, sni: $sni, skip-cert-verify: true"
-      [ -n "$obfs_type" ] && clash_line="${clash_line}, obfs: ${obfs_type}, obfs-password: ${obfs_pass}"
-      [ -n "$hop_range" ] && clash_line="${clash_line}, ports: \"${hop_range}\", hop-interval: 30"
-      clash_line="${clash_line}}"
-      qx_line="hysteria2=${ip}:${port}, password=${pass}, tls-host=${sni}, tls-verification=false, udp-relay=true"
-      [ -n "$hop_range" ] && qx_line="${qx_line}, port-hopping=${hop_range}, port-hopping-interval=30"
-      [ "$obfs_type" = "gecko" ] && qx_line="${qx_line}, gecko-password=${obfs_pass}"
-      [ "$obfs_type" = "salamander" ] && qx_line="${qx_line}, salamander-password=${obfs_pass}"
-      qx_line="${qx_line}, tag=${name}"
-      ;;
-    vless-reality)
-      reality_public_key="$(printf '%s\n' "$meta_json" | jq -r --arg t "$tag" '.[$t].public_key // ""')"
-      [ -n "$reality_public_key" ] || reality_public_key="PUBLIC_KEY_MISSING"
-      v2rayn_link="$(build_v2rayn_vless_reality_link "$host_fmt" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$name")"
-      clash_line="- {name: ${name}, type: vless, server: $ip, port: $port, uuid: $uuid, network: tcp, udp: true, tls: true, flow: ${flow}, servername: $sni, reality-opts: {public-key: $reality_public_key, short-id: '$sid'}, client-fingerprint: chrome}"
-      qx_line="vless=$ip:$port, method=none, password=$uuid, obfs=over-tls, obfs-host=$sni, reality-base64-pubkey=$reality_public_key, reality-hex-shortid=$sid, vless-flow=${flow}, udp-relay=true, tag=${name}"
-      ;;
-    shadowsocks)
-      if [ -n "$server_p" ]; then pw_out="${server_p}:${pass}"; else pw_out="$pass"; fi
-      v2rayn_link="$(build_v2rayn_ss_link "$host_fmt" "$port" "$method" "$pw_out" "$name")"
-      clash_line="- {name: \"${name}\", type: ss, server: $ip, port: ${port}, cipher: ${method}, password: \"${pw_out}\", udp: true}"
-      qx_line="shadowsocks=$ip:${port}, method=${method}, password=${pw_out}, udp-relay=true, tag=${name}"
-      ;;
-    tuic)
-      v2rayn_link="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$name")"
-      clash_line="- {name: ${name}, type: tuic, server: $ip, port: $port, uuid: $uuid, password: $pass, alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: $sni}"
-      ;;
-    trojan)
-      v2rayn_link="$(build_v2rayn_trojan_link "$host_fmt" "$port" "$pass" "$sni" "$name")"
-      clash_line="- {name: \"${name}\", type: trojan, server: $ip, port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
-      qx_line="trojan=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, fast-open=false, udp-relay=true, tag=${name}"
-      ;;
-    socks)
-      v2rayn_link="$(build_socks_pairing_uri "$ip" "$port" "$name" "$pass")"
-      echo -e "\n${C}▸ ${name}${NC} ${D}（落地机中转对接串，直接复制粘贴到中转机）${NC}"
-      echo -e "  ${G}${v2rayn_link}${NC}"
-      return 0
-      ;;
-    vmess-ws)
-      v2rayn_link="$(build_v2rayn_vmess_ws_link "$ip" "$uuid" "example.com" "${path}?ed=2048" "$name")"
-      clash_line="- {name: ${name}, type: vmess, server: $ip, port: 443, uuid: ${uuid}, alterId: 0, cipher: auto, udp: true, tls: true, network: ws, servername: example.com, ws-opts: {path: \"${path}\", headers: {Host: example.com}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
-      qx_line="vmess=$ip:443, method=chacha20-poly1305, password=${uuid}, obfs=wss, obfs-host=example.com, obfs-uri=${path}?ed=2048, fast-open=false, udp-relay=true, tag=${name}"
-      ;;
-    vless-ws)
-      v2rayn_link="$(build_v2rayn_vless_ws_link "$ip" "$uuid" "example.com" "${path}?ed=2048" "$name")"
-      clash_line="- {name: ${name}, type: vless, server: $ip, port: 443, uuid: ${uuid}, udp: true, tls: true, network: ws, servername: example.com, ws-opts: {path: \"${path}\", headers: {Host: example.com}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
-      qx_line="vless=$ip:443,method=none,password=${uuid},obfs=wss,obfs-host=example.com,obfs-uri=${path}?ed=2048,fast-open=false,udp-relay=true,tag=${name}"
-      ;;
-  esac
+  _export_build_node_lines "$tag" "$proto" "$port" "$sni" "$path" "$sid" "$method" "$server_p" \
+    "$obfs_type" "$obfs_pass" "$name" "$uuid" "$pass" "$flow" "$ip" "$host_fmt" "example.com" "example.com" "$meta_json" || return 0
 
-  echo -e "\n${C}▸ ${name}${NC}"
-  [ -n "$v2rayn_link" ] && echo -e "  ${D}通用${NC}  ${v2rayn_link}"
-  [ -n "$clash_line" ]  && echo -e "  ${D}Clash${NC} ${clash_line}"
-  [ -n "$qx_line" ]     && echo -e "  ${D}QX${NC}    ${qx_line}"
-  if [ -n "$v2rayn_link" ] && [ -t 1 ]; then
-    echo ""
-    print_terminal_qr "$v2rayn_link" || true
+  if [ -n "$_EXP_ERROR" ]; then
+    echo -e "\n  ${C}▸ ${name}${NC}"
+    warn "$_EXP_ERROR"
+    return 0
   fi
+
+  if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
+    echo -e "\n  ${C}▸ ${name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
+    echo -e "    ${G}${_EXP_LINK}${NC}"
+    return 0
+  fi
+
+  echo -e "\n  ${C}▸ ${name}${NC}"
+  [ -n "$_EXP_LINK" ]  && echo -e "    ${D}通用${NC}  ${_EXP_LINK}"
+  [ -n "$_EXP_CLASH" ] && echo -e "    ${D}Clash${NC} ${_EXP_CLASH}"
+  [ -n "$_EXP_QX" ]    && echo -e "    ${D}QX${NC}    ${_EXP_QX}"
+  if [ -n "$qr_out_file" ] && [ -n "$_EXP_LINK" ]; then
+    printf '0\x01%s\x01%s\n' "$name" "$_EXP_LINK" >> "$qr_out_file"
+  fi
+}
+
+# 装完节点后统一展示本次新增节点链接（默认不显示二维码，按 m 进入独立二维码页）
+export_nodes_after_install() {
+  local json="$1" meta_json="$2"
+  shift 2
+  local -a keys=("$@")
+  [ "${#keys[@]}" -gt 0 ] || return 0
+
+  local qr_tmp body_tmp k act
+  qr_tmp="$(mktemp)"
+  body_tmp="$(mktemp)"
+  _after_install_cleanup() {
+    rm -f "$qr_tmp" "$body_tmp" >/dev/null 2>&1 || true
+  }
+  trap '_after_install_cleanup; trap - RETURN' RETURN
+
+  for k in "${keys[@]}"; do
+    export_single_node_after_install "$json" "$k" "$meta_json" "$qr_tmp" >> "$body_tmp" || true
+  done
+
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    cat "$body_tmp"
+    echo ""
+    return 0
+  fi
+
+  if [ ! -s "$qr_tmp" ]; then
+    cat "$body_tmp"
+    echo ""
+    pause
+    return 0
+  fi
+
+  local first_render=1
+  while true; do
+    if [ "$first_render" -eq 1 ]; then
+      first_render=0
+      cat "$body_tmp"
+    else
+      clear
+      print_rect_title "节点配置" 50
+      cat "$body_tmp"
+    fi
+    echo ""
+    read -r -p "  输入 m 查看二维码，回车返回: " act || return 0
+    act="$(trim_ws "${act:-}")"
+    case "$act" in
+      ""|0|q|Q) return 0 ;;
+      m|M)
+        show_qr_codes_page "节点二维码" "$qr_tmp"
+        ;;
+      *)
+        warn "无效输入：$act"
+        sleep 1
+        ;;
+    esac
+  done
 }
 
 # ---------- 主导出函数 ----------
 
 export_configs() {
-  local filter_user="${1:-}"
+  local filter_user="${1:-}" locked_user=0
+  [ "$filter_user" = "__admin__" ] && filter_user="admin"
+  [ -n "$filter_user" ] && locked_user=1
   init_manager_env || { pause; return 0; }
-  clear
-  print_rect_title "导出节点配置"
-  local json meta_json ctx ip ws_domain vm_domain relay_users_nl
+
+  local json meta_json ctx ip ws_domain vm_domain relay_users_nl db_json=""
   local tag proto port sni path sid method server_p obfs_type obfs_pass
-  local name uuid pass flow out_name pw_out target_file business_user safe_user reality_public_key v2rayn_link
-  local hop_range qx_line clash_line
+  local name uuid pass flow out_name target_file business_user safe_user
   json="$(config_load)"
   meta_json="$(meta_load 2>/dev/null || echo '{}')"
   [ -n "$meta_json" ] || meta_json='{}'
+  if user_db_exists; then
+    db_json="$(user_db_load 2>/dev/null || true)"
+  fi
 
-  # 交互模式下若有普通多用户，允许按用户筛选导出，避免长篇刷屏
-  if [ -z "$filter_user" ] && [ -t 0 ] && [ -t 1 ] && user_db_exists; then
-    local -a biz_users=()
-    mapfile -t biz_users < <(user_db_load | jq -r '.users | keys[] | select(. != "admin")' 2>/dev/null)
-    if [ "${#biz_users[@]}" -gt 0 ]; then
-      echo ""
-      echo -e "  ${C}0.${NC} 导出全部（管理员直连/中转 + 全部用户）"
-      echo -e "  ${C}1.${NC} 仅导出管理员（直连 + 中转）"
-      local u_idx=2 u_name
-      for u_name in "${biz_users[@]}"; do
-        echo -e "  ${C}${u_idx}.${NC} 仅导出用户：${u_name}"
-        u_idx=$((u_idx + 1))
-      done
-      ui_hr
-      local scope_ans
-      read -r -p "请选择导出范围（回车导出全部）: " scope_ans
-      case "${scope_ans:-0}" in
-        0|"") filter_user="" ;;
-        1) filter_user="__admin__" ;;
-        *)
-          if [[ "$scope_ans" =~ ^[0-9]+$ ]] && [ "$scope_ans" -ge 2 ] && [ "$scope_ans" -le $((${#biz_users[@]} + 1)) ]; then
-            filter_user="${biz_users[$((scope_ans - 2))]}"
-          else
-            warn "编号无效，将导出全部配置。"
-            filter_user=""
-          fi
-          ;;
-      esac
-    fi
+  local -a biz_users=()
+  if [ -n "$db_json" ]; then
+    mapfile -t biz_users < <(printf '%s\n' "$db_json" | jq -r '.users | keys[] | select(. != "admin")' 2>/dev/null)
+  fi
+
+  # 交互模式从主菜单进入时默认直接显示管理员节点，减少一步选择
+  if [ "$locked_user" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    filter_user="admin"
   fi
 
   ctx="$(export_collect_context "$json")"
   IFS=$'\x01' read -r ip ws_domain vm_domain < <(
     printf '%s\n' "$ctx" | jq -r '[.ip, .ws_domain, .vm_domain] | join("\u0001")'
   )
+
+  # 缺少公网 IP 时绝不输出字面量 IP 假链接和废二维码
+  if [ -z "$ip" ] || [ "$ip" = "IP" ]; then
+    clear
+    print_rect_title "导出配置" 50
+    err "未能获取本机公网 IP，暂未生成链接和二维码。"
+    warn "请检查服务器网络连接后重试。"
+    pause
+    return 0
+  fi
+
   relay_users_nl="$(relay_list_table "$json" | awk -F '\x01' 'NF >= 2 {print $2}' | awk 'NF' | sort -u)"
 
   local direct_tmp relay_tmp user_dir qr_idx_file
@@ -9260,260 +10422,218 @@ export_configs() {
   }
   trap '_export_cleanup; trap - RETURN' RETURN
 
-  local qr_seq=0 host_fmt
+  local host_fmt
   host_fmt="$(format_host_for_uri "$ip")"
-  _register_qr_entry() {
-    local label="$1" uri="$2"
-    qr_seq=$((qr_seq + 1))
-    printf '%s\x01%s\x01%s\n' "$qr_seq" "$label" "$uri" >> "$qr_idx_file"
-  }
+  local can_switch_users=0
+  if [ "$locked_user" -eq 0 ] && [ "${#biz_users[@]}" -gt 0 ]; then
+    can_switch_users=1
+  fi
 
-  # 单次 jq 展开全部 inbound × user，减少高频子进程 fork
-  while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do
-    [ -z "$name" ] && continue
-    out_name="$name"
+  while true; do
+    : > "$direct_tmp"
+    : > "$relay_tmp"
+    : > "$qr_idx_file"
+    rm -f "$user_dir"/*.tmp 2>/dev/null || true
 
-    if [[ "$name" == *"@"* ]]; then
-      business_user="$(user_business_name "$name")"
-      if [ -n "$filter_user" ] && [ "$filter_user" != "$business_user" ]; then
-        continue
-      fi
-      safe_user="$(printf '%s' "$business_user" | tr '/ ' '__')"
-      target_file="${user_dir}/${safe_user}.tmp"
-    else
-      if [ -n "$filter_user" ] && [ "$filter_user" != "__admin__" ]; then
-        continue
-      fi
-      if printf '%s\n' "$relay_users_nl" | grep -Fxq "$name"; then
-        target_file="$relay_tmp"
-      else
-        target_file="$direct_tmp"
+    clear
+    print_rect_title "导出配置" 50
+
+    # 若指定导出某个已停用用户，显式提醒避免误以为当前可直接连
+    if [ -n "$filter_user" ] && [ -n "$db_json" ]; then
+      local _u_en _u_reason _u_st_text
+      IFS=$'\x01' read -r _u_en _u_reason < <(
+        printf '%s\n' "$db_json" | jq -r --arg u "$filter_user" '
+          (.users[$u] // null) as $v
+          | if $v == null then "missing\u0001"
+            else [($v.enabled | tostring), ($v.disabled_reason // "")] | join("\u0001") end
+        '
+      )
+      if [ "$_u_en" = "false" ]; then
+        case "$_u_reason" in
+          quota_exceeded|quota) _u_st_text="超流量已停用" ;;
+          expired) _u_st_text="已过期停用" ;;
+          *) _u_st_text="已停用" ;;
+        esac
+        echo ""
+        warn "注意：用户 ${filter_user} 当前处于【${_u_st_text}】状态，以下链接在重新启用前无法连接。"
       fi
     fi
 
-    case "$proto" in
-      vless-reality)
-        [ -z "$uuid" ] && continue
-        reality_public_key="$(printf '%s\n' "$meta_json" | jq -r --arg t "$tag" '.[$t].public_key // ""')"
-        [ -n "$reality_public_key" ] || reality_public_key="PUBLIC_KEY_MISSING"
-        v2rayn_link="$(build_v2rayn_vless_reality_link "$host_fmt" "$port" "$uuid" "$sni" "$reality_public_key" "$sid" "$flow" "$out_name")"
-        _register_qr_entry "$out_name" "$v2rayn_link"
-        {
-          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
-          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
-          echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: vless, server: $ip, port: $port, uuid: $uuid, network: tcp, udp: true, tls: true, flow: ${flow}, servername: $sni, reality-opts: {public-key: $reality_public_key, short-id: '$sid'}, client-fingerprint: chrome}"
-          echo -e "  ${D}QX${NC}    vless=$ip:$port, method=none, password=$uuid, obfs=over-tls, obfs-host=$sni, reality-base64-pubkey=$reality_public_key, reality-hex-shortid=$sid, vless-flow=${flow}, udp-relay=true, tag=${out_name}"
-        } >> "$target_file"
-        ;;
-      anytls)
-        [ -z "$pass" ] && continue
-        v2rayn_link="$(build_v2rayn_anytls_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
-        _register_qr_entry "$out_name" "$v2rayn_link"
-        {
-          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
-          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
-          echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: anytls, server: $ip, port: $port, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
-          echo -e "  ${D}QX${NC}    anytls=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, udp-relay=true, tag=${out_name}"
-        } >> "$target_file"
-        ;;
-      shadowsocks)
-        [ -z "$pass" ] && continue
-        if [ -n "$server_p" ]; then pw_out="${server_p}:${pass}"; else pw_out="$pass"; fi
-        v2rayn_link="$(build_v2rayn_ss_link "$host_fmt" "$port" "$method" "$pw_out" "$out_name")"
-        _register_qr_entry "$out_name" "$v2rayn_link"
-        {
-          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
-          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
-          echo -e "  ${D}Clash${NC} - {name: \"${out_name}\", type: ss, server: $ip, port: ${port}, cipher: ${method}, password: \"${pw_out}\", udp: true}"
-          echo -e "  ${D}QX${NC}    shadowsocks=$ip:${port}, method=${method}, password=${pw_out}, udp-relay=true, tag=${out_name}"
-        } >> "$target_file"
-        ;;
-      trojan)
-        [ -z "$pass" ] && continue
-        v2rayn_link="$(build_v2rayn_trojan_link "$host_fmt" "$port" "$pass" "$sni" "$out_name")"
-        _register_qr_entry "$out_name" "$v2rayn_link"
-        {
-          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
-          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
-          echo -e "  ${D}Clash${NC} - {name: \"${out_name}\", type: trojan, server: $ip, port: ${port}, password: \"${pass}\", client-fingerprint: chrome, udp: true, sni: \"${sni}\", alpn: [h2, http/1.1], skip-cert-verify: true}"
-          echo -e "  ${D}QX${NC}    trojan=${ip}:${port}, password=${pass}, over-tls=true, tls-host=${sni}, tls-verification=false, fast-open=false, udp-relay=true, tag=${out_name}"
-        } >> "$target_file"
-        ;;
-      vmess-ws)
-        [ -z "$uuid" ] && continue
-        v2rayn_link="$(build_v2rayn_vmess_ws_link "$ip" "$uuid" "$vm_domain" "${path}?ed=2048" "$out_name")"
-        _register_qr_entry "$out_name" "$v2rayn_link"
-        {
-          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
-          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
-          echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: vmess, server: $ip, port: 443, uuid: ${uuid}, alterId: 0, cipher: auto, udp: true, tls: true, network: ws, servername: ${vm_domain}, ws-opts: {path: \"${path}\", headers: {Host: ${vm_domain}}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
-          echo -e "  ${D}QX${NC}    vmess=$ip:443, method=chacha20-poly1305, password=${uuid}, obfs=wss, obfs-host=${vm_domain}, obfs-uri=${path}?ed=2048, fast-open=false, udp-relay=true, tag=${out_name}"
-        } >> "$target_file"
-        ;;
-      vless-ws)
-        [ -z "$uuid" ] && continue
-        v2rayn_link="$(build_v2rayn_vless_ws_link "$ip" "$uuid" "$ws_domain" "${path}?ed=2048" "$out_name")"
-        _register_qr_entry "$out_name" "$v2rayn_link"
-        {
-          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
-          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
-          echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: vless, server: $ip, port: 443, uuid: ${uuid}, udp: true, tls: true, network: ws, servername: ${ws_domain}, ws-opts: {path: \"${path}\", headers: {Host: ${ws_domain}}, max-early-data: 2048, early-data-header-name: Sec-WebSocket-Protocol}}"
-          echo -e "  ${D}QX${NC}    vless=$ip:443,method=none,password=${uuid},obfs=wss,obfs-host=${ws_domain},obfs-uri=${path}?ed=2048,fast-open=false,udp-relay=true,tag=${out_name}"
-        } >> "$target_file"
-        ;;
-      hysteria2)
-        [ -z "$pass" ] && continue
-        hop_range="$(hy2_export_hop_range "$tag" "$meta_json")"
-        if [ -n "$hop_range" ]; then
-          v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$hop_range" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
-        else
-          v2rayn_link="$(build_v2rayn_hysteria2_link "$host_fmt" "$port" "$pass" "$sni" "$obfs_type" "$obfs_pass" "$out_name")"
+    local qr_seq=0
+    _register_qr_entry() {
+      local label="$1" uri="$2"
+      qr_seq=$((qr_seq + 1))
+      printf '%s\x01%s\x01%s\n' "$qr_seq" "$label" "$uri" >> "$qr_idx_file"
+    }
+
+    # 单次 jq 展开全部 inbound × user，减少高频子进程 fork
+    while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do
+      [ -z "$name" ] && continue
+      out_name="$name"
+
+      if [[ "$name" == *"@"* ]]; then
+        business_user="$(user_business_name "$name")"
+        if [ -n "$filter_user" ] && [ "$filter_user" != "$business_user" ]; then
+          continue
         fi
-        _register_qr_entry "$out_name" "$v2rayn_link"
-        {
-          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
-          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
-          clash_line="  ${D}Clash${NC} - {name: ${out_name}, type: hysteria2, server: $ip, port: $port, password: $pass, sni: $sni, skip-cert-verify: true"
-          if [ -n "$obfs_type" ]; then
-            clash_line="${clash_line}, obfs: ${obfs_type}, obfs-password: ${obfs_pass}"
-          fi
-          if [ -n "$hop_range" ]; then
-            clash_line="${clash_line}, ports: \"${hop_range}\", hop-interval: 30"
-          fi
-          clash_line="${clash_line}}"
-          echo -e "$clash_line"
-          qx_line="  ${D}QX${NC}    hysteria2=${ip}:${port}, password=${pass}, tls-host=${sni}, tls-verification=false, udp-relay=true"
-          if [ -n "$hop_range" ]; then
-            qx_line="${qx_line}, port-hopping=${hop_range}, port-hopping-interval=30"
-          fi
-          if [ "$obfs_type" = "gecko" ]; then
-            qx_line="${qx_line}, gecko-password=${obfs_pass}"
-          elif [ "$obfs_type" = "salamander" ]; then
-            qx_line="${qx_line}, salamander-password=${obfs_pass}"
-          fi
-          qx_line="${qx_line}, tag=${out_name}"
-          echo -e "$qx_line"
-        } >> "$target_file"
-        ;;
-      tuic)
-        [ -z "$uuid" ] && continue
-        [ -z "$pass" ] && continue
-        v2rayn_link="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$out_name")"
-        _register_qr_entry "$out_name" "$v2rayn_link"
-        {
-          echo -e "\n${C}▸ [${qr_seq}] ${out_name}${NC}"
-          echo -e "  ${D}通用${NC}  ${v2rayn_link}"
-          echo -e "  ${D}Clash${NC} - {name: ${out_name}, type: tuic, server: $ip, port: $port, uuid: $uuid, password: $pass, alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: $sni}"
-        } >> "$target_file"
-        ;;
-      socks)
-        [ -z "$name" ] && continue
-        [ -z "$pass" ] && continue
-        v2rayn_link="$(build_socks_pairing_uri "$ip" "$port" "$name" "$pass")"
-        {
-          echo -e "\n${C}▸ ${out_name}${NC} ${D}（中转对接串）${NC}"
-          echo -e "  ${D}对接串${NC} ${v2rayn_link}"
-        } >> "$target_file"
-        ;;
-    esac
-  done < <(
-    printf '%s\n' "$json" | jq -r "${JQ_SHARED}"'
-      [.inbounds[]?]
-      | sort_by(protocol_sort_index(.tag // ""))
-      | .[]
-      | . as $in
-      | ($in | detect_protocol) as $proto
-      | ($in.users // [])[]?
-      | [
-          ($in.tag // ""),
-          $proto,
-          (($in.listen_port // 0) | tostring),
-          ($in.tls.server_name // "www.icloud.com"),
-          ($in.transport.path // "/"),
-          ($in.tls.reality.short_id[0] // ""),
-          ($in.method // "2022-blake3-aes-128-gcm"),
-          ($in.password // ""),
-          ($in.obfs.type // ""),
-          ($in.obfs.password // ""),
-          (.name // .username // ""),
-          (.uuid // ""),
-          (.password // ""),
-          (.flow // "xtls-rprx-vision")
-        ] | join("\u0001")
-    '
-  )
-
-  if [ -z "$filter_user" ] || [ "$filter_user" = "__admin__" ]; then
-    echo -e "\n${C}直连节点${NC}"
-    if [ -s "$direct_tmp" ]; then
-      cat "$direct_tmp"
-    else
-      echo -e "  ${D}暂无直连节点${NC}"
-    fi
-
-    if [ -s "$relay_tmp" ] || [ -z "$filter_user" ]; then
-      echo -e "\n${C}中转节点${NC}"
-      if [ -s "$relay_tmp" ]; then
-        cat "$relay_tmp"
+        safe_user="$(printf '%s' "$business_user" | tr '/ ' '__')"
+        target_file="${user_dir}/${safe_user}.tmp"
       else
-        echo -e "  ${D}暂无中转节点${NC}"
+        if [ -n "$filter_user" ] && [ "$filter_user" != "admin" ]; then
+          continue
+        fi
+        if printf '%s\n' "$relay_users_nl" | grep -Fxq "$name"; then
+          target_file="$relay_tmp"
+        else
+          target_file="$direct_tmp"
+        fi
+      fi
+
+      _export_build_node_lines "$tag" "$proto" "$port" "$sni" "$path" "$sid" "$method" "$server_p" \
+        "$obfs_type" "$obfs_pass" "$out_name" "$uuid" "$pass" "$flow" "$ip" "$host_fmt" "$ws_domain" "$vm_domain" "$meta_json" || continue
+
+      if [ -n "$_EXP_ERROR" ]; then
+        {
+          echo -e "\n  ${Y}▸ ${out_name}${NC}"
+          echo -e "    ${Y}! ${_EXP_ERROR}${NC}"
+        } >> "$target_file"
+        continue
+      fi
+
+      if [ "$_EXP_IS_SOCKS" -eq 1 ]; then
+        {
+          echo -e "\n  ${C}▸ ${out_name}${NC} ${D}（中转对接串，请复制粘贴到中转机）${NC}"
+          echo -e "    ${D}对接串${NC} ${_EXP_LINK}"
+        } >> "$target_file"
+        continue
+      fi
+
+      _register_qr_entry "$out_name" "$_EXP_LINK"
+      {
+        echo -e "\n  ${C}▸ ${out_name}${NC}"
+        [ -n "$_EXP_LINK" ]  && echo -e "    ${D}通用${NC}  ${_EXP_LINK}"
+        [ -n "$_EXP_CLASH" ] && echo -e "    ${D}Clash${NC} ${_EXP_CLASH}"
+        [ -n "$_EXP_QX" ]    && echo -e "    ${D}QX${NC}    ${_EXP_QX}"
+      } >> "$target_file"
+    done < <(
+      printf '%s\n' "$json" | jq -r "${JQ_SHARED}"'
+        [.inbounds[]?]
+        | sort_by(protocol_sort_index(.tag // ""))
+        | .[]
+        | . as $in
+        | ($in | detect_protocol) as $proto
+        | ($in.users // [])[]?
+        | [
+            ($in.tag // ""),
+            $proto,
+            (($in.listen_port // 0) | tostring),
+            ($in.tls.server_name // "www.icloud.com"),
+            ($in.transport.path // "/"),
+            ($in.tls.reality.short_id[0] // ""),
+            ($in.method // "2022-blake3-aes-128-gcm"),
+            ($in.password // ""),
+            ($in.obfs.type // ""),
+            ($in.obfs.password // ""),
+            (.name // .username // ""),
+            (.uuid // ""),
+            (.password // ""),
+            (.flow // "xtls-rprx-vision")
+          ] | join("\u0001")
+      '
+    )
+
+    if [ -z "$filter_user" ] || [ "$filter_user" = "admin" ]; then
+      echo -e "\n  ${B}直连节点${NC}"
+      if [ -s "$direct_tmp" ]; then
+        cat "$direct_tmp"
+      else
+        echo -e "    ${D}暂无直连节点${NC}"
+      fi
+
+      if [ -s "$relay_tmp" ] || [ -z "$filter_user" ]; then
+        echo -e "\n  ${B}中转节点${NC}"
+        if [ -s "$relay_tmp" ]; then
+          cat "$relay_tmp"
+        else
+          echo -e "    ${D}暂无中转节点${NC}"
+        fi
       fi
     fi
-  fi
 
-  if [ "$filter_user" != "__admin__" ]; then
-    local user_file printed=0 user_name
-    while IFS= read -r -d '' user_file; do
-      printed=1
-      user_name="$(basename "$user_file" .tmp)"
-      echo -e "\n${C}用户：${user_name}${NC}"
-      cat "$user_file"
-    done < <(find "$user_dir" -maxdepth 1 -type f -name '*.tmp' -print0 | sort -z)
+    if [ "$filter_user" != "admin" ]; then
+      local user_file printed=0 user_name
+      while IFS= read -r user_file; do
+        [ -n "$user_file" ] || continue
+        printed=1
+        user_name="$(basename "$user_file" .tmp)"
+        echo -e "\n  ${B}用户：${user_name}${NC}"
+        cat "$user_file"
+      done < <(find "$user_dir" -maxdepth 1 -type f -name '*.tmp' 2>/dev/null | LC_ALL=C sort)
 
-    if [ "$printed" -eq 0 ] && [ -n "$filter_user" ]; then
-      echo -e "\n${Y}用户 ${filter_user} 暂无可用节点（请确认已分配节点权限且已启用）。${NC}"
-    elif [ "$printed" -eq 0 ]; then
-      echo -e "\n${C}用户节点${NC}"
-      echo -e "  ${D}暂无其他用户节点${NC}"
+      if [ "$printed" -eq 0 ] && [ -n "$filter_user" ]; then
+        echo -e "\n  ${Y}用户 ${filter_user} 暂无可用节点（请确认已分配节点且已启用）。${NC}"
+      elif [ "$printed" -eq 0 ]; then
+        echo -e "\n  ${B}用户节点${NC}"
+        echo -e "    ${D}暂无其他用户节点${NC}"
+      fi
     fi
-  fi
 
-  echo ""
-  # 交互模式提供二维码查看与刷新公网 IP
-  if [ -t 0 ] && [ -t 1 ]; then
-    local qr_act qr_line qr_id qr_label qr_uri
+    echo ""
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+      pause
+      break
+    fi
+
+    # 交互模式：数字切换用户，m 进入独立清屏二维码页
+    if [ "$can_switch_users" -eq 1 ]; then
+      local u_idx=2 u_name cur_mark=""
+      [ "$filter_user" = "admin" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
+      echo -e "  ${C}1.${NC} ${UI_TXT}管理员${NC} ${cur_mark}"
+      for u_name in "${biz_users[@]}"; do
+        [ "$filter_user" = "$u_name" ] && cur_mark="${G}(当前)${NC}" || cur_mark=""
+        echo -e "  ${C}${u_idx}.${NC} ${UI_TXT}${u_name}${NC} ${cur_mark}"
+        u_idx=$((u_idx + 1))
+      done
+      echo ""
+    fi
+
+    local act switched=0
     while true; do
-      ui_hr
-      if [ "$qr_seq" -gt 0 ]; then
-        read -r -p "输入编号 [1-${qr_seq}] 查看二维码（r 刷新公网 IP，回车返回）: " qr_act || break
+      if [ "$can_switch_users" -eq 1 ]; then
+        read -r -p "  输入用户编号切换，输入 m 查看二维码，回车返回: " act || return 0
       else
-        read -r -p "输入 r 刷新公网 IP，回车返回: " qr_act || break
+        read -r -p "  输入 m 查看二维码，回车返回: " act || return 0
       fi
-      qr_act="$(trim_ws "${qr_act:-}")"
-      case "$qr_act" in
-        ""|0|q|Q) break ;;
-        r|R)
-          _CACHED_PUBLIC_IP=""
-          ensure_public_ip_cached 1
-          export_configs "$filter_user"
-          return 0
+      act="$(trim_ws "${act:-}")"
+      case "$act" in
+        ""|0|q|Q) return 0 ;;
+        m|M)
+          if [ "$qr_seq" -le 0 ]; then
+            warn "当前暂无可生成二维码的节点。"
+          else
+            show_qr_codes_page "节点二维码" "$qr_idx_file"
+            switched=1
+            break
+          fi
           ;;
         *)
-          if [[ "$qr_act" =~ ^[0-9]+$ ]] && [ "$qr_act" -ge 1 ] && [ "$qr_act" -le "$qr_seq" ]; then
-            qr_line="$(awk -F '\x01' -v id="$qr_act" '$1 == id {print; exit}' "$qr_idx_file")"
-            IFS=$'\x01' read -r qr_id qr_label qr_uri <<< "$qr_line"
-            echo -e "\n${C}▸ ${qr_label}${NC}"
-            print_terminal_qr "$qr_uri" || true
-            echo ""
-          else
-            warn "无效编号：$qr_act"
+          if [ "$can_switch_users" -eq 1 ] && [[ "$act" =~ ^[0-9]+$ ]]; then
+            if [ "$act" -eq 1 ]; then
+              filter_user="admin"
+              switched=1
+              break
+            elif [ "$act" -ge 2 ] && [ "$act" -le $((${#biz_users[@]} + 1)) ]; then
+              filter_user="${biz_users[$((act - 2))]}"
+              switched=1
+              break
+            fi
           fi
+          warn "无效输入：$act"
           ;;
       esac
     done
-  else
-    pause
-  fi
+    [ "$switched" -eq 1 ] || break
+  done
 }
 
 # >>>>>>>>> END MODULE: 70_export.sh <<<<<<<<<<<
@@ -9529,14 +10649,38 @@ export_configs() {
 
 _install_core_deps_quiet() {
   local _PKG_INSTALL_QUIET=1
-  install_pkg curl
-  install_pkg jq
-  install_pkg openssl
-  install_pkg tar
+  local -a pkgs=(curl jq openssl tar) missing=()
   case "$PKG_MANAGER" in
-    apt) install_pkg ca-certificates; install_pkg gnupg; install_pkg gzip; install_pkg util-linux ;;
-    apk) install_pkg ca-certificates; install_pkg gcompat; install_pkg flock ;;
+    apt) pkgs+=(ca-certificates gnupg gzip util-linux) ;;
+    apk) pkgs+=(ca-certificates gcompat flock) ;;
   esac
+  local pkg
+  for pkg in "${pkgs[@]}"; do
+    pkg_installed "$pkg" || missing+=("$pkg")
+  done
+  [ ${#missing[@]} -eq 0 ] && return 0
+
+  pkg_update_once
+  case "$PKG_MANAGER" in
+    apt)
+      if apt-get install -y "${missing[@]}" >/dev/null 2>&1; then
+        return 0
+      fi
+      ;;
+    apk)
+      if apk add -q "${missing[@]}" >/dev/null 2>&1; then
+        return 0
+      fi
+      ;;
+  esac
+  # 批量安装失败时回退逐个安装，精准定位缺失包
+  for pkg in "${missing[@]}"; do
+    if ! install_pkg "$pkg"; then
+      err "必备依赖安装失败：${pkg}（请检查网络或软件源后重试）"
+      return 1
+    fi
+  done
+  return 0
 }
 
 ensure_deps_for_installer() {
@@ -9601,6 +10745,22 @@ refresh_upstream_tag_cache() {
   return 1
 }
 
+# 距上次检查不足 24 小时直接跳过，避免高频请求触发 GitHub 限流
+refresh_upstream_tag_cache_if_stale() {
+  if [ -s "$UPSTREAM_TAG_CACHE_FILE" ] && has_cmd jq; then
+    local now fetched age interval
+    now="$(date +%s)"
+    fetched="$(jq -r '.fetched_at // 0' "$UPSTREAM_TAG_CACHE_FILE" 2>/dev/null || echo 0)"
+    [[ "$fetched" =~ ^[0-9]+$ ]] || fetched=0
+    age=$((now - fetched))
+    interval="${UPSTREAM_TAG_REFRESH_INTERVAL_SECS:-86400}"
+    if [ "$fetched" -gt 0 ] && [ "$age" -ge 0 ] && [ "$age" -lt "$interval" ]; then
+      return 0
+    fi
+  fi
+  refresh_upstream_tag_cache
+}
+
 # 读缓存中的 upstream 版本号（已 strip "v" 前缀）。
 # 缓存不存在或过期返回空字符串，调用方据此显示"未知"。
 get_cached_upstream_version() {
@@ -9652,8 +10812,8 @@ is_install_complete() {
   [ -s "$SINGBOX_VERSION_STAMP" ] || return 1
   user_db_exists || return 1
   _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" || return 1
-  _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" || return 1
-  # 6.0.8 及以前的老 cron 残留也算"组件不一致"，引导用户清理。
+  # 旧版拆分 cron 残留也算"组件不一致"，引导自动合并清理。
+  ! _cron_job_installed "$DAILY_MAINTENANCE_CRON_MARK" || return 1
   ! _cron_job_installed "$USER_WATCH_CRON_MARK" || return 1
   ! _cron_job_installed "$LOG_MAINTAIN_CRON_MARK" || return 1
   ! _cron_job_installed "$TG_AGENT_CRON_MARK" || return 1
@@ -9678,17 +10838,35 @@ resolve_current_script_file() {
 }
 
 write_local_script_entrypoint() {
-  mkdir -p /usr/local/bin
-  local source_file
+  mkdir -p /usr/local/bin "$(dirname "$SB_TARGET_SCRIPT")"
+  local source_file tmp_target
   source_file="$(resolve_current_script_file)" || {
     warn "快捷命令 s 安装失败：无法读取当前脚本。"
     return 1
   }
   if [ "$source_file" != "$SB_TARGET_SCRIPT" ]; then
-    cp -f "$source_file" "$SB_TARGET_SCRIPT" || {
-      warn "快捷命令 s 安装失败：无法写入 $SB_TARGET_SCRIPT"
+    if ! bash -n "$source_file" 2>/dev/null; then
+      warn "快捷命令 s 更新已中止：当前脚本语法校验未通过。"
       return 1
-    }
+    fi
+    if [ ! -s "$SB_TARGET_SCRIPT" ] || ! cmp -s "$source_file" "$SB_TARGET_SCRIPT"; then
+      [ -s "$SB_TARGET_SCRIPT" ] && cp -a "$SB_TARGET_SCRIPT" "${SB_TARGET_SCRIPT}.bak" 2>/dev/null || true
+      tmp_target="$(mktemp "${SB_TARGET_SCRIPT}.tmp.XXXXXX")" || {
+        warn "快捷命令 s 安装失败：无法创建临时文件。"
+        return 1
+      }
+      if ! cp -f "$source_file" "$tmp_target"; then
+        rm -f "$tmp_target" >/dev/null 2>&1 || true
+        warn "快捷命令 s 安装失败：无法写入 $SB_TARGET_SCRIPT"
+        return 1
+      fi
+      chmod +x "$tmp_target" >/dev/null 2>&1 || true
+      if ! mv -f "$tmp_target" "$SB_TARGET_SCRIPT"; then
+        rm -f "$tmp_target" >/dev/null 2>&1 || true
+        warn "快捷命令 s 安装失败：原子替换 $SB_TARGET_SCRIPT 失败。"
+        return 1
+      fi
+    fi
   fi
   chmod +x "$SB_TARGET_SCRIPT" >/dev/null 2>&1 || true
   install_sb_shortcut
@@ -9703,8 +10881,67 @@ EOF2
 }
 
 ensure_local_script_entrypoint_once() {
-  [ -s "$SB_TARGET_SCRIPT" ] && [ -x "$SB_SHORTCUT" ] && return 0
+  local source_file=""
+  source_file="$(resolve_current_script_file 2>/dev/null || true)"
+  if [ -s "$SB_TARGET_SCRIPT" ] && [ -x "$SB_SHORTCUT" ]; then
+    if [ -z "$source_file" ] || [ "$source_file" = "$SB_TARGET_SCRIPT" ] || cmp -s "$source_file" "$SB_TARGET_SCRIPT"; then
+      return 0
+    fi
+  fi
   write_local_script_entrypoint >/dev/null 2>&1 || true
+}
+
+# 独立原子更新管理脚本（临时文件下载 + 语法校验 + 备份旧版 + 原子切换，不影响运行中的 sing-box）
+update_management_script() {
+  require_root
+  clear
+  print_rect_title "更新脚本" 46
+  param_echo "当前脚本版本" "v${SCRIPT_VERSION}"
+  echo ""
+  local repo="${SINGBOX_RELEASE_REPO:-Tangfffyx/sing-box}"
+  local url="https://raw.githubusercontent.com/${repo}/main/sb.sh"
+  local target_dir tmp_file remote_ver
+  target_dir="$(dirname "$SB_TARGET_SCRIPT")"
+  mkdir -p "$target_dir" || { err "无法创建目录：$target_dir"; pause; return 1; }
+  tmp_file="$(mktemp "${SB_TARGET_SCRIPT}.dl.XXXXXX")" || { err "无法创建临时文件。"; pause; return 1; }
+
+  if ! download_file "$url" "$tmp_file" 20 3 "下载最新管理脚本"; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    pause
+    return 1
+  fi
+  if ! bash -n "$tmp_file" 2>/dev/null; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    err "下载的脚本语法校验失败，已保留原脚本不变。"
+    pause
+    return 1
+  fi
+  remote_ver="$(grep -E '^SCRIPT_VERSION=' "$tmp_file" | head -n1 | sed -E 's/^[^"]*"([^"]+)".*/\1/' || true)"
+  if [ -z "$remote_ver" ]; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    err "下载的文件不是有效的 sing-box 管理脚本，已放弃更新。"
+    pause
+    return 1
+  fi
+  if [ -s "$SB_TARGET_SCRIPT" ] && cmp -s "$tmp_file" "$SB_TARGET_SCRIPT"; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    ok "当前管理脚本已是最新版本 (v${remote_ver})，无需更新。"
+    pause
+    return 0
+  fi
+  [ -s "$SB_TARGET_SCRIPT" ] && cp -a "$SB_TARGET_SCRIPT" "${SB_TARGET_SCRIPT}.bak" 2>/dev/null || true
+  chmod +x "$tmp_file" >/dev/null 2>&1 || true
+  if ! mv -f "$tmp_file" "$SB_TARGET_SCRIPT"; then
+    rm -f "$tmp_file" >/dev/null 2>&1 || true
+    err "替换脚本失败：$SB_TARGET_SCRIPT"
+    pause
+    return 1
+  fi
+  install_sb_shortcut
+  ok "管理脚本已更新为 v${remote_ver}（旧版备份在 ${SB_TARGET_SCRIPT}.bak）。"
+  say "下次输入 s 将使用新版本脚本，运行中的节点不受影响。"
+  pause
+  return 0
 }
 
 ensure_sb_shortcut() {
@@ -9819,18 +11056,19 @@ _ensure_crond_running() {
 
 cron_job_status_line() {
   local label="$1" mark="$2"
-  local installed daemon_state
-  if _cron_job_installed "$mark"; then
-    installed="${G}已安装${NC}"
+  local ok_inst=0 ok_daemon=0 val
+  _cron_job_installed "$mark" && ok_inst=1
+  _crond_daemon_active && ok_daemon=1
+  if [ "$ok_inst" -eq 1 ] && [ "$ok_daemon" -eq 1 ]; then
+    val="${G}● 正常${NC}"
+  elif [ "$ok_inst" -eq 0 ] && [ "$ok_daemon" -eq 0 ]; then
+    val="${R}○ 未安装${NC} ${D}(定时服务未运行)${NC}"
+  elif [ "$ok_inst" -eq 0 ]; then
+    val="${R}○ 未安装${NC}"
   else
-    installed="${R}未安装${NC}"
+    val="${Y}● 定时服务未运行${NC}"
   fi
-  if _crond_daemon_active; then
-    daemon_state="${G}运行中${NC}"
-  else
-    daemon_state="${R}未运行${NC}"
-  fi
-  printf '  %b%s%b : %b  定时服务 %b\n' "$W" "$label" "$NC" "$installed" "$daemon_state"
+  ui_kv_line "$label" "$val"
 }
 
 _install_cron_job() {
@@ -9875,9 +11113,11 @@ remove_daily_maintenance_cron() { _remove_cron_job "$DAILY_MAINTENANCE_CRON_MARK
 # 6.0.9 起合并定时任务的执行入口。
 # periodic-sync：每 3 分钟，跑 user_watch + tg_agent_sync（TG 内部自检 enabled）。
 # daily-maintenance：本地凌晨一次，跑 log 截尾 + 上游版本号刷新缓存。
-# 两个 runner 内部都用 `|| true` 隔离故障，避免一步挂导致另一步不跑。
+# 统一后台守护任务（每 3 分钟一次）：先执行所有瞬时任务（结算/日志/24h版本检测），最后进入 TG 长轮询待命
 periodic_sync_run() {
   user_watch_run || true
+  maintain_logs || true
+  refresh_upstream_tag_cache_if_stale >/dev/null 2>&1 || true
   tg_agent_sync || true
 }
 
@@ -10009,7 +11249,11 @@ prepare_script_runtime() {
 
 install_or_update_singbox() {
   clear
-  print_rect_title "安装 / 更新 sing-box"
+  if singbox_command_exists; then
+    print_rect_title "更新 sing-box" 46
+  else
+    print_rect_title "安装 sing-box" 46
+  fi
 
   ui_step 1 5 "准备环境与检查版本"
   ensure_deps_for_installer || { pause; return 1; }
@@ -10086,6 +11330,22 @@ install_or_update_singbox() {
     sync_user_usage_counters || { pause; return 1; }
   fi
 
+  # 清理上次意外中断可能残留的临时安装包、回滚文件与旧备份，释放小硬盘空间
+  rm -rf /var/tmp/sb-install.* /tmp/sb-install.* "${SINGBOX_BIN}.new."* "${SINGBOX_BIN}.rollback."* "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
+
+  # 预检磁盘剩余空间（解压与替换至少需约 200 MB）
+  local _avail_mb="" _check_path="/var/tmp"
+  [ -d "$_check_path" ] || _check_path="/tmp"
+  if has_cmd df; then
+    _avail_mb="$(df -Pm "$_check_path" 2>/dev/null | awk 'NR==2 {print $4}')"
+    if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && [ "$_avail_mb" -lt 200 ]; then
+      err "磁盘剩余空间不足（当前仅剩 ${_avail_mb} MB，安装/更新 sing-box 至少需要约 200 MB）。"
+      warn "建议：清理系统日志或无用文件（如 journalctl --vacuum-size=50M）后再试。"
+      pause
+      return 1
+    fi
+  fi
+
   tmp_dir="$(make_disk_tmp_dir sb-install)" || {
     err "创建临时目录失败。"
     pause
@@ -10095,10 +11355,10 @@ install_or_update_singbox() {
   download_url="${base_url}/${file}"
   sha_url="${base_url}/sha256sum.txt"
 
-  ui_step 2 5 "下载 sing-box 内核"
+  ui_step 2 5 "下载 sing-box"
   if ! download_file "$download_url" "$tmp_dir/$file" 20 3 "下载 sing-box"; then
     rm -rf "$tmp_dir"
-    err "内核下载失败，请检查网络连接后重试。"
+    err "sing-box 下载失败，请检查网络连接后重试。"
     pause
     return 1
   fi
@@ -10125,10 +11385,12 @@ install_or_update_singbox() {
 
   tar -xzf "$tmp_dir/$file" -C "$tmp_dir" || {
     rm -rf "$tmp_dir"
-    err "安装包解压失败。"
+    err "安装包解压失败（可能是磁盘剩余空间不足）。"
     pause
     return 1
   }
+  # 解压完成立刻删掉压缩包，省出约 50MB 空间
+  rm -f "$tmp_dir/$file" "$tmp_dir/sha256sum.txt" >/dev/null 2>&1 || true
 
   [ -f "$tmp_dir/sing-box" ] || {
     rm -rf "$tmp_dir"
@@ -10140,7 +11402,7 @@ install_or_update_singbox() {
   chmod +x "$tmp_dir/sing-box" 2>/dev/null || true
   if ! "$tmp_dir/sing-box" version 2>/dev/null | grep -q 'with_v2ray_api'; then
     rm -rf "$tmp_dir"
-    err "下载的内核不支持流量统计，已取消替换。"
+    err "下载的 sing-box 不支持流量统计，已取消替换。"
     if [ "$PKG_MANAGER" = "apk" ]; then
       warn "Alpine 系统如果提示无法运行，请先执行：apk add gcompat"
     fi
@@ -10156,8 +11418,8 @@ install_or_update_singbox() {
     return 1
   fi
 
-  ui_step 5 5 "写入内核并启动服务"
-  if ! run_with_spinner "正在部署内核并验证服务运行..." with_manager_lock install_candidate_singbox "$tmp_dir/sing-box" "$tag"; then
+  ui_step 5 5 "写入 sing-box 并启动服务"
+  if ! run_with_spinner "正在部署 sing-box 并验证服务运行..." with_manager_lock install_candidate_singbox "$tmp_dir/sing-box" "$tag"; then
     rm -rf "$tmp_dir"
     pause
     return 1
@@ -10166,8 +11428,8 @@ install_or_update_singbox() {
 
   ensure_sb_shortcut || true
   ensure_user_manager_ready || warn "用户数据初始化未完成，进入用户管理时会自动重试。"
-  install_periodic_sync_cron || warn "实时同步定时任务未能自动写入，稍后可在“安装与更新”中修复。"
-  install_daily_maintenance_cron || warn "日常维护定时任务未能自动写入，稍后可在“安装与更新”中修复。"
+  install_periodic_sync_cron || warn "后台定时任务未能自动写入，稍后可在「更新与卸载」中修复。"
+  remove_daily_maintenance_cron || true
   remove_user_watch_cron || true
   remove_log_maintain_cron || true
   remove_tg_agent_cron || true
@@ -10183,7 +11445,7 @@ install_or_update_singbox() {
   if [ "${inbound_cnt:-0}" -eq 0 ]; then
     echo ""
     if ask_confirm_default_yes "当前还没有任何节点，是否现在添加第一个节点？[Y/n]: "; then
-      protocol_manager || true
+      protocol_install_menu "$(config_load)" || true
       return 0
     fi
   else
@@ -10207,7 +11469,7 @@ install_candidate_singbox() {
   fi
   if ! "$candidate" check -c "$next_config"; then
     rm -f "$next_config"
-    err "新内核不接受当前配置，正式文件未替换。"
+    err "新版 sing-box 不接受当前配置，正式文件未替换。"
     return 1
   fi
   sync_user_usage_counters || { rm -f "$next_config"; return 1; }
@@ -10215,30 +11477,40 @@ install_candidate_singbox() {
   if [ "$had_config" = 1 ]; then
     cp -p "$CONFIG_FILE" "$old_config" || { rm -f "$old_config" "$next_config"; return 1; }
   fi
-  next_bin="$(mktemp "${SINGBOX_BIN}.new.XXXXXX")" || { rm -f "$old_config" "$next_config"; return 1; }
-  old_bin="$(mktemp "${SINGBOX_BIN}.rollback.XXXXXX")" || { rm -f "$next_bin" "$old_config" "$next_config"; return 1; }
-  if [ -x "$SINGBOX_BIN" ]; then
-    had_bin=1
-    cp -p "$SINGBOX_BIN" "$old_bin" || { rm -f "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1; }
-  fi
-  if ! install -m 755 "$candidate" "$next_bin"; then
-    rm -f "$old_bin" "$next_bin" "$old_config" "$next_config"
-    return 1
-  fi
+  old_bin="${SINGBOX_BIN}.rollback.$$"
+  rm -f "$old_bin" "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
   stamp_tmp="$(mktemp "${SINGBOX_VERSION_STAMP}.tmp.XXXXXX")" || {
-    rm -f "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1;
+    rm -f "$old_config" "$next_config"; return 1;
   }
   if ! printf '%s\n' "$tag" > "$stamp_tmp"; then
-    rm -f "$stamp_tmp" "$old_bin" "$next_bin" "$old_config" "$next_config"; return 1
+    rm -f "$stamp_tmp" "$old_config" "$next_config"; return 1
   fi
-  if mv -f "$next_bin" "$SINGBOX_BIN" && mv -f "$next_config" "$CONFIG_FILE" &&
-      prepare_script_runtime && _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
-      mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then
-    if [ "$had_bin" = 1 ]; then
-      mv -f "$old_bin" "${SINGBOX_BIN}.bak" || warn "旧内核保留于 $old_bin"
-    else
-      rm -f "$old_bin"
+
+  # 零拷贝替换：同分区直接 mv 旧版到回滚位、mv 新版到正式位（不额外复制 100MB+ 占用小硬盘）
+  if [ -x "$SINGBOX_BIN" ]; then
+    had_bin=1
+    if ! mv -f "$SINGBOX_BIN" "$old_bin"; then
+      rm -f "$stamp_tmp" "$old_config" "$next_config"
+      return 1
     fi
+  fi
+
+  chmod 755 "$candidate" 2>/dev/null || true
+  local _place_ok=0
+  case "$candidate" in
+    */sb-install.*/*)
+      { mv -f "$candidate" "$SINGBOX_BIN" 2>/dev/null || install -m 755 "$candidate" "$SINGBOX_BIN"; } && _place_ok=1
+      ;;
+    *)
+      install -m 755 "$candidate" "$SINGBOX_BIN" && _place_ok=1
+      ;;
+  esac
+  if [ "$_place_ok" -eq 1 ] &&
+      mv -f "$next_config" "$CONFIG_FILE" &&
+      prepare_script_runtime && _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe &&
+      mv -f "$stamp_tmp" "$SINGBOX_VERSION_STAMP"; then
+    # 验证成功即释放旧版程序，不在磁盘常驻百兆 .bak
+    rm -f "$old_bin" "${SINGBOX_BIN}.bak" >/dev/null 2>&1 || true
     if [ "$had_config" = 1 ]; then
       mv -f "$old_config" "${CONFIG_FILE}.bak.upgrade" || warn "旧配置保留于 $old_config"
     else
@@ -10250,16 +11522,16 @@ install_candidate_singbox() {
     esac
     return 0
   fi
-  err "升级未通过运行检查，正在恢复旧内核及配置。"
-  rm -f "$next_bin" "$next_config" "$stamp_tmp"
+  err "升级未通过运行检查，正在恢复旧版 sing-box 及配置。"
+  rm -f "$next_config" "$stamp_tmp"
   if [ "$had_config" = 1 ]; then
     mv -f "$old_config" "$CONFIG_FILE" || { err "配置回滚失败，备份：$old_config"; return 1; }
   else
     rm -f "$CONFIG_FILE" "$old_config"
   fi
   if [ "$had_bin" = 1 ]; then
-    mv -f "$old_bin" "$SINGBOX_BIN" || { err "内核回滚失败，备份：$old_bin"; return 1; }
-    _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧内核恢复后启动失败，请检查服务日志。"
+    mv -f "$old_bin" "$SINGBOX_BIN" || { err "sing-box 回滚失败，备份：$old_bin"; return 1; }
+    _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧版 sing-box 恢复后启动失败，请检查服务日志。"
   else
     case "$INIT_SYSTEM" in
       systemd) systemctl stop sing-box >/dev/null 2>&1 || true ;;
@@ -10489,7 +11761,7 @@ chrony_repair_service() {
 sync_system_time_chrony() {
   require_root
   clear
-  echo -e "${R}--- 一键同步系统时间 ---${NC}"
+  print_rect_title "同步系统时间" 46
   if ! has_cmd chronyc; then
     warn "未检测到 chrony，开始安装..."
     install_pkg chrony || { err "chrony 安装失败。"; pause; return 1; }
@@ -10611,14 +11883,13 @@ _uninstall_core_runtime() {
 uninstall_singbox_keep_config() {
   require_root
   clear
-  print_rect_title "卸载 sing-box"
+  print_rect_title "卸载 sing-box" 46
+  echo -e "  ${C}1.${NC} ${UI_TXT}仅卸载程序（保留配置与用户数据）${NC}"
+  echo -e "  ${R}2.${NC} ${UI_TXT}彻底卸载并清空全部数据${NC}"
+  echo -e "  ${D}0. 返回${NC}"
   echo ""
-  echo -e "  ${C}1.${NC} 仅卸载程序（保留节点配置与用户数据，方便重装）"
-  echo -e "  ${R}2.${NC} 彻底卸载并清空全部数据（删除配置、用户、日志、防火墙规则与脚本）"
-  echo -e "  ${D}0. 返回上一级${NC}"
-  ui_hr
   local mode
-  read -r -p "请选择卸载方式（回车返回）: " mode
+  read -r -p "  请选择卸载方式（回车返回）: " mode
   case "${mode:-}" in
     1)
       echo ""
@@ -10632,7 +11903,7 @@ uninstall_singbox_keep_config() {
       echo ""
       warn "彻底卸载将永久删除所有节点配置、用户与流量记录、TG 配置、日志、端口跳跃规则及本脚本。"
       ask_confirm_yes "输入 yes 确认彻底卸载（回车取消）: " || return 0
-      run_with_spinner "正在清理服务、防火墙规则与全部数据..." _uninstall_core_runtime 0
+      run_with_spinner "正在清理服务、端口跳跃规则与全部数据..." _uninstall_core_runtime 0
       rm -rf /etc/sing-box /etc/sing-box-manager /var/lib/sing-box /var/log/sing-box \
              /var/lock/singbox-manager.lock /var/lock/singbox-tg-agent.lock /var/lock/singbox-tg-agent.lock.d \
              "$SB_SHORTCUT" "$SB_TARGET_SCRIPT" /root/sing-box.sh >/dev/null 2>&1 || true
@@ -10649,18 +11920,28 @@ uninstall_singbox_keep_config() {
 install_and_uninstall_menu() {
   while true; do
     clear
-    print_rect_title "安装 / 更新 / 卸载"
+    local page_title="安装与卸载" core_action_label="安装 sing-box"
+    if singbox_command_exists; then
+      page_title="更新与卸载"
+      core_action_label="更新 sing-box"
+    fi
+    print_rect_title "$page_title" 46
+    ui_thin_hr 46
+    ui_kv_line "脚本版本" "${C}v${SCRIPT_VERSION}${NC}"
     singbox_status_summary
-    ui_hr
-    echo -e "  ${C}1.${NC} 安装或更新 sing-box"
-    echo -e "  ${R}2.${NC} 卸载 sing-box"
-    echo -e "  ${D}0. 返回主菜单${NC}"
-    ui_hr
+    ui_thin_hr 46
+    echo ""
+    echo -e "  ${C}1.${NC} ${UI_TXT}${core_action_label}${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}更新脚本${NC}"
+    echo -e "  ${R}3.${NC} ${UI_TXT}卸载 sing-box${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
     local opt
-    read -r -p "请选择操作（回车返回）: " opt
+    read -r -p "  请选择操作（回车返回）: " opt
     case "${opt:-}" in
       1) install_or_update_singbox || true ;;
-      2) uninstall_singbox_keep_config || true ;;
+      2) update_management_script || true ;;
+      3) uninstall_singbox_keep_config || true ;;
       ""|0|q|Q) return 0 ;;
       *) warn "无效输入：$opt"; sleep 1 ;;
     esac
@@ -10680,7 +11961,7 @@ install_and_uninstall_menu() {
 
 protocol_status_summary() {
   local json="$1"
-  local all_lines proto label ports
+  local all_lines proto label ports is_installable p
   all_lines="$(protocol_entry_inventory "$json")"
 
   for proto in "${SUPPORTED_PROTOCOLS[@]}"; do
@@ -10690,7 +11971,16 @@ protocol_status_summary() {
     if [ -n "$ports" ]; then
       printf '%s\t%s\t%s\n' "$label" "已安装" "$ports"
     else
-      printf '%s\t%s\t%s\n' "$label" "未安装" ""
+      is_installable=0
+      for p in "${INSTALLABLE_PROTOCOLS[@]}"; do
+        if [ "$p" = "$proto" ]; then
+          is_installable=1
+          break
+        fi
+      done
+      if [ "$is_installable" -eq 1 ]; then
+        printf '%s\t%s\t%s\n' "$label" "未安装" ""
+      fi
     fi
   done
 }
@@ -10704,6 +11994,7 @@ protocol_entry_table() {
 
 prompt_password_or_return() {
   local prompt="${1:-Password（回车随机生成）: }" outvar="$2" val
+  [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   read -r -p "$prompt" val
   printf -v "$outvar" '%s' "${val:-}"
   return 0
@@ -10711,7 +12002,7 @@ prompt_password_or_return() {
 
 prompt_ss2022_password_or_return() {
   local outvar="$1" val
-  read -r -p "Password（回车随机生成）: " val
+  read -r -p "  Password（回车随机生成）: " val
   if [ -n "${val:-}" ] && ! ss2022_prepare_password_pair "$val" >/dev/null 2>&1; then
     warn "Shadowsocks 2022 Password 必须是解码后 16 字节的 base64；如需分别设置服务端/用户密码，请使用 base64:base64。"
     return 1
@@ -10758,40 +12049,75 @@ port_is_free_for_protocol() {
   return 0
 }
 
-# 自动挑选可用端口：优先默认端口，被占用则在 10000-50000 之间随机挑空闲端口
+# 按协议类别返回优先尝试的常用端口顺位（全占满后才退回高位随机端口）
+protocol_preferred_ports() {
+  local proto="$1"
+  case "$proto" in
+    anytls|hysteria2|vless-reality|tuic|trojan)
+      echo "443 8443 2053 2083 2087 2096"
+      ;;
+    shadowsocks)
+      echo "80 8080 8880 2052 2082 2086 2095"
+      ;;
+    socks)
+      echo "1080 8080 8880 2052 2082 2086 2095"
+      ;;
+    vmess-ws)
+      echo "8001"
+      ;;
+    vless-ws)
+      echo "8002"
+      ;;
+    *)
+      echo ""
+      ;;
+  esac
+}
+
+# 自动挑选真正空闲的端口：优先默认端口与同类别常用端口池，全占满再在 10000-50000 之间随机挑空闲端口
+# 不排除已有同协议节点，绝不静默占回旧端口；候选耗尽返回 1。
 auto_pick_free_port() {
-  local json="$1" proto="$2" preferred="$3"
-  local entry_key candidate tries=0
-  entry_key="$(entry_key_from_parts "$proto" "$preferred")" || return 1
-  if port_is_free_for_protocol "$json" "$proto" "$preferred" "$entry_key"; then
+  local json="$1" proto="$2" preferred="${3:-}"
+  local candidate tries=0
+  if [ -n "$preferred" ] && port_is_free_for_protocol "$json" "$proto" "$preferred" ""; then
     echo "$preferred"
     return 0
   fi
+  for candidate in $(protocol_preferred_ports "$proto"); do
+    [ "$candidate" = "$preferred" ] && continue
+    if port_is_free_for_protocol "$json" "$proto" "$candidate" ""; then
+      echo "$candidate"
+      return 0
+    fi
+  done
   while [ "$tries" -lt 40 ]; do
     candidate=$(( 10000 + (RANDOM * 32768 + RANDOM) % 40000 ))
-    entry_key="$(entry_key_from_parts "$proto" "$candidate")" || return 1
-    if port_is_free_for_protocol "$json" "$proto" "$candidate" "$entry_key"; then
+    if port_is_free_for_protocol "$json" "$proto" "$candidate" ""; then
       echo "$candidate"
       return 0
     fi
     tries=$((tries + 1))
   done
-  echo "$preferred"
+  return 1
 }
 
 # 选端口并做冲突检查（含外部进程占用诊断与自动推荐端口）：
-# 成功设置 _INSTALL_PORT/_INSTALL_ENTRY_KEY，返回 0；用户中途返回返回 1。
+# 仅允许真正空闲的端口，避免意外覆盖已有节点；成功设置 _INSTALL_PORT/_INSTALL_ENTRY_KEY，返回 0。
 install_pick_port() {
   local proto="$1" prompt="$2" default="$3" conflict_desc="${4:-已被占用}"
   local port entry_key suggested owner layer t cur_prompt="$prompt" cur_default="$default"
   while true; do
     ask_port_or_return "$cur_prompt" "$cur_default" port || return 1
     entry_key="$(entry_key_from_parts "$proto" "$port")" || return 1
-    if port_conflict_for_protocol "$_INSTALL_JSON" "$proto" "$port" "$entry_key"; then
-      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port")"
-      warn "端口 ${port} ${conflict_desc}，已为你推荐空闲端口 ${suggested}。"
-      cur_default="$suggested"
-      cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+    if port_conflict_for_protocol "$_INSTALL_JSON" "$proto" "$port" ""; then
+      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port" 2>/dev/null || true)"
+      if [ -n "$suggested" ]; then
+        warn "端口 ${port} ${conflict_desc}（已有节点正在使用），已为你推荐空闲端口 ${suggested}。"
+        cur_default="$suggested"
+        cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      else
+        warn "端口 ${port} ${conflict_desc}，请手动输入其他空闲端口（输入 0 返回）。"
+      fi
       continue
     fi
     owner=""
@@ -10804,10 +12130,14 @@ install_pick_port() {
       owner=""
     done
     if [ -n "$owner" ]; then
-      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port")"
-      warn "端口 ${port} 正被系统进程 ${owner} 占用，已为你推荐空闲端口 ${suggested}。"
-      cur_default="$suggested"
-      cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      suggested="$(auto_pick_free_port "$_INSTALL_JSON" "$proto" "$port" 2>/dev/null || true)"
+      if [ -n "$suggested" ]; then
+        warn "端口 ${port} 正被系统进程 ${owner} 占用，已为你推荐空闲端口 ${suggested}。"
+        cur_default="$suggested"
+        cur_prompt="请输入新端口（回车使用推荐端口 ${suggested}，输入 0 返回）: "
+      else
+        warn "端口 ${port} 正被系统进程 ${owner} 占用，请手动输入其他空闲端口（输入 0 返回）。"
+      fi
       continue
     fi
     break
@@ -10857,15 +12187,15 @@ protocol_install_menu() {
   local -a hy2_meta_ranges=()
   local -a hy2_old_ranges=()
   local i=1 proto desc
-  echo -e "\n${W}可安装的协议${NC} ${D}（支持多选，用 + 连接，如 1+3）${NC}"
-  ui_hr
-  for proto in "${SUPPORTED_PROTOCOLS[@]}"; do
+  echo -e "\n  ${W}可安装的协议${NC} ${D}（支持多选，用 + 连接，如 1+3）${NC}"
+  ui_thin_hr 46
+  for proto in "${INSTALLABLE_PROTOCOLS[@]}"; do
     desc="${PROTO_DESC[$proto]:-}"
     printf '  %b%d.%b %-15s %b%s%b\n' "$C" "$i" "$NC" "$proto" "$D" "$desc" "$NC"
     i=$((i+1))
   done
-  ui_hr
-  read -r -p "请输入协议编号（回车返回）: " sel
+  ui_thin_hr 46
+  read -r -p "  请输入协议编号（回车返回）: " sel
   [ -z "${sel:-}" ] && return 0
   mapfile -t choice_arr < <(parse_plus_selections "${sel:-}")
   [ ${#choice_arr[@]} -eq 0 ] && return 0
@@ -10873,7 +12203,7 @@ protocol_install_menu() {
   local c port listen sni path priv sid entry_key inbound pub generated_pair uuid pass method server_pass user_pass username
   local obfs_type obfs_pass obfs_choice hop_answer hop_range hop_enabled hop_start hop_end
   for c in "${choice_arr[@]}"; do
-    if ! [[ "$c" =~ ^[0-9]+$ ]] || [ "$c" -lt 1 ] || [ "$c" -gt "${#SUPPORTED_PROTOCOLS[@]}" ]; then
+    if ! [[ "$c" =~ ^[0-9]+$ ]] || [ "$c" -lt 1 ] || [ "$c" -gt "${#INSTALLABLE_PROTOCOLS[@]}" ]; then
       warn "编号无效：$c"
       sleep 1
       return 0
@@ -10889,20 +12219,21 @@ protocol_install_menu() {
 
   local install_mode="fast" mode_ans
   echo ""
-  read -r -p "直接回车 = 极速配置（全自动选端口/密钥/推荐域名），输入 c = 自定义参数: " mode_ans
+  read -r -p "  直接回车 = 极速配置（全自动选端口/密钥/推荐域名），输入 c = 自定义参数: " mode_ans
   mode_ans="$(trim_ws "${mode_ans:-}")"
   if [[ "${mode_ans,,}" == "c" ]]; then
     install_mode="custom"
   fi
 
-  local -a fw_hints=()
-
   for c in "${choice_arr[@]}"; do
-    proto="${SUPPORTED_PROTOCOLS[$((c-1))]}"
+    proto="${INSTALLABLE_PROTOCOLS[$((c-1))]}"
     case "$proto" in
       vless-reality)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" vless-reality 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" vless-reality 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts vless-reality "$port")"
           generated_pair="$(generate_reality_keypair_auto 2>/dev/null || true)"
           priv="${generated_pair%%$'\t'*}"
@@ -10929,7 +12260,7 @@ protocol_install_menu() {
         else
           install_pick_port vless-reality "Reality 监听端口 (默认: 443): " "443" || { warn "已返回上一级。"; pause; return 0; }
           port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
-          read -r -p "Private Key（回车自动生成）: " priv
+          read -r -p "  Private Key（回车自动生成）: " priv
           pub=""
           if [ -z "$priv" ]; then
             generated_pair="$(generate_reality_keypair_auto 2>/dev/null || true)"
@@ -10943,14 +12274,14 @@ protocol_install_menu() {
             param_echo "Private Key" "$priv"
             param_echo "Public Key" "$pub"
           else
-            read -r -p "Public Key（必填，与 Private Key 配对，回车返回）: " pub
+            read -r -p "  Public Key（必填，与 Private Key 配对，回车返回）: " pub
             if [ -z "$pub" ]; then
               warn "手动输入 Private Key 时必须同时提供 Public Key，已返回上一级。"
               pause
               return 0
             fi
           fi
-          read -r -p "Short ID (回车随机生成8位hex): " sid
+          read -r -p "  Short ID (回车随机生成8位hex): " sid
           if [ -z "$sid" ]; then
             sid="$(openssl rand -hex 4 2>/dev/null || true)"
             if [ -z "$sid" ]; then sid="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"; fi
@@ -10962,7 +12293,6 @@ protocol_install_menu() {
         uuid="$(echo "$inbound" | jq -r '.users[0].uuid // empty')"
         param_echo "UUID" "$uuid"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP ${port}")
         if [ -n "$pub" ]; then
           reality_meta_tags+=("$entry_key")
           reality_meta_pubs+=("$pub")
@@ -10970,7 +12300,10 @@ protocol_install_menu() {
         ;;
       anytls)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" anytls 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" anytls 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts anytls "$port")"
           sni="$(random_pick_tls_domain)"
           pass=""
@@ -10989,16 +12322,18 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP ${port}")
         ;;
       hysteria2)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" hysteria2 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" hysteria2 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts hysteria2 "$port")"
           sni="$(random_pick_tls_domain)"
           pass=""
           obfs_type="gecko"
-          obfs_pass="$(random_b64_password 16)"
+          obfs_pass="$(random_url_safe_password 16)"
           hop_enabled=1
           hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
           if ! hy2_hop_range_valid "$hop_start" "$hop_end" "$port" || hy2_hop_range_in_use_by_meta "$_meta_snapshot" "$hop_start" "$hop_end" "$entry_key"; then
@@ -11011,7 +12346,7 @@ protocol_install_menu() {
           sni="$(choose_tls_domain "Hysteria2" "selfsigned")" || return 0
           prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
           # 混淆：默认 gecko，可切 salamander 或不启用；混淆密码与认证密码分开两个。
-          read -r -p "混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
+          read -r -p "  混淆类型（1=gecko 默认，2=salamander，3=不启用，回车默认1）: " obfs_choice
           case "${obfs_choice:-1}" in
             2) obfs_type="salamander" ;;
             3) obfs_type="" ;;
@@ -11020,19 +12355,19 @@ protocol_install_menu() {
           obfs_pass=""
           if [ -n "$obfs_type" ]; then
             prompt_password_or_return "混淆密码（回车随机生成）: " obfs_pass || { pause; return 0; }
-            [ -n "$obfs_pass" ] || obfs_pass="$(random_b64_password 16)"
+            [ -n "$obfs_pass" ] || obfs_pass="$(random_url_safe_password 16)"
             param_echo "混淆类型" "$obfs_type"
             param_echo "混淆密码" "$obfs_pass"
           fi
           # 端口跳跃：默认开，范围默认 42310-45545；sing-box 只监听 UDP 443，跳跃靠防火墙重定向。
           hop_enabled=1
           hop_start="$HY2_HOP_DEFAULT_START"; hop_end="$HY2_HOP_DEFAULT_END"
-          read -r -p "启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
+          read -r -p "  启用端口跳跃（默认开，输入 n 关闭，回车默认开）: " hop_answer
           if [[ "${hop_answer:-}" =~ ^[Nn]$ ]]; then
             hop_enabled=0
           else
             while true; do
-              read -r -p "端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
+              read -r -p "  端口跳跃范围 (默认: ${hop_start}-${hop_end}，回车用默认): " hop_range
               hop_range="${hop_range:-${hop_start}-${hop_end}}"
               if ! hy2_parse_hop_range "$hop_range"; then
                 warn "范围格式不对，应为 起始-结束，如 42310-45545。"
@@ -11062,10 +12397,8 @@ protocol_install_menu() {
         hy2_meta_tags+=("$entry_key")
         if [ "$hop_enabled" -eq 1 ]; then
           hy2_meta_ranges+=("${hop_start}-${hop_end}")
-          fw_hints+=("UDP ${port}" "UDP ${hop_start}-${hop_end}")
         else
           hy2_meta_ranges+=("")
-          fw_hints+=("UDP ${port}")
         fi
         hy2_old_ranges+=("$(hy2_hop_range_from_meta "$_meta_snapshot" "$entry_key")")
         ;;
@@ -11073,12 +12406,15 @@ protocol_install_menu() {
         # SS2022 对时间敏感，自动校准时间
         ensure_system_time_accurate_lightweight "Shadowsocks 2022" || true
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" shadowsocks 8080)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" shadowsocks 80)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts shadowsocks "$port")"
           pass=""
           say "极速配置 Shadowsocks 2022：端口 ${port}"
         else
-          install_pick_port shadowsocks "Shadowsocks 监听端口 (默认: 8080): " "8080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
+          install_pick_port shadowsocks "Shadowsocks 监听端口 (默认: 80): " "80" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
           port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
           prompt_ss2022_password_or_return pass || { pause; return 0; }
         fi
@@ -11098,19 +12434,21 @@ protocol_install_menu() {
         param_echo "Method" "$method"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP/UDP ${port}")
         ;;
       socks)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" socks 1080)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" socks 1080)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts socks "$port")"
-          pass="$(random_b64_password 12)"
+          pass="$(random_url_safe_password 16)"
           say "极速配置 SOCKS5（落地机）：端口 ${port}"
         else
           install_pick_port socks "SOCKS 监听端口 (默认: 1080): " "1080" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
           port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
           prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
-          [ -n "$pass" ] || pass="$(random_b64_password 12)"
+          [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
         fi
         if ! inbound="$(build_socks_inbound "$port" "$pass")"; then
           err "生成 SOCKS 配置失败，已返回上一级。"
@@ -11122,11 +12460,13 @@ protocol_install_menu() {
         param_echo "Username" "$username"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP ${port}")
         ;;
       trojan)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" trojan 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" trojan 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts trojan "$port")"
           sni="$(random_pick_tls_domain)"
           pass=""
@@ -11145,14 +12485,16 @@ protocol_install_menu() {
         pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("TCP ${port}")
         ;;
       vmess-ws)
         # VMess 对时间敏感，自动校准时间
         ensure_system_time_accurate_lightweight "VMess" || true
         if [ "$install_mode" = "fast" ]; then
           listen="127.0.0.1"
-          port="$(auto_pick_free_port "$_INSTALL_JSON" vmess-ws 8001)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" vmess-ws 8001)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts vmess-ws "$port")"
           path="$(normalize_ws_path "")"
           say "极速配置 vmess-ws：127.0.0.1:${port}，Path ${path}"
@@ -11171,7 +12513,10 @@ protocol_install_menu() {
       vless-ws)
         if [ "$install_mode" = "fast" ]; then
           listen="127.0.0.1"
-          port="$(auto_pick_free_port "$_INSTALL_JSON" vless-ws 8002)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" vless-ws 8002)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts vless-ws "$port")"
           path="$(normalize_ws_path "")"
           say "极速配置 vless-ws：127.0.0.1:${port}，Path ${path}"
@@ -11189,7 +12534,10 @@ protocol_install_menu() {
         ;;
       tuic)
         if [ "$install_mode" = "fast" ]; then
-          port="$(auto_pick_free_port "$_INSTALL_JSON" tuic 443)"
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" tuic 443)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
           entry_key="$(entry_key_from_parts tuic "$port")"
           sni="$(random_pick_tls_domain)"
           pass=""
@@ -11210,7 +12558,6 @@ protocol_install_menu() {
         param_echo "UUID" "$uuid"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
-        fw_hints+=("UDP ${port}")
         ;;
     esac
   done
@@ -11259,16 +12606,18 @@ protocol_install_menu() {
     for node_key in "${added_node_keys[@]}"; do
       db_json="$(user_db_on_node_added "$db_json" "$node_key")"
     done
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$updated_json" "$candidate_meta"; then
+    _proto_apply_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2" "$3"; }
+    if run_with_spinner "正在应用节点配置..." _proto_apply_with_db "$db_json" "$updated_json" "$candidate_meta"; then
       _install_ok=1
     else
-      warn "协议安装/更新失败，已返回上一级。"
+      warn "节点安装/更新失败，已返回。"
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$updated_json" "$candidate_meta"; then
+    _proto_apply_plain() { _CONFIG_APPLY_QUIET_OK=1 config_and_meta_apply "$1" "$2"; }
+    if run_with_spinner "正在应用节点配置..." _proto_apply_plain "$updated_json" "$candidate_meta"; then
       _install_ok=1
     else
-      warn "协议安装/更新失败，已返回上一级。"
+      warn "节点安装/更新失败，已返回。"
     fi
   fi
   if [ "$_install_ok" -eq 1 ]; then
@@ -11285,7 +12634,6 @@ protocol_install_menu() {
         if hy2_hop_apply "$_HOP_START" "$_HOP_END" "$_hy2_port"; then
           if hy2_hop_rule_verified "$_HOP_START" "$_HOP_END" "$_hy2_port"; then
             ok "端口跳跃已启用：UDP ${_HOP_START}-${_HOP_END} -> ${_hy2_port}（${_hy2_tag}）。"
-            say "云安全组还需放行 UDP ${_HOP_START}-${_HOP_END} 和 UDP ${_hy2_port}，脚本无法代劳。"
           else
             warn "端口跳跃重定向已执行，但验证未通过（防火墙里查不到 UDP ${_HOP_START}-${_HOP_END} -> ${_hy2_port} 的规则），请手动检查 iptables 后重试。"
           fi
@@ -11320,21 +12668,11 @@ protocol_install_menu() {
       hy2_hop_restore_sync || warn "开机自恢复服务同步失败：重启后跳跃规则可能丢失，请手动检查。"
     fi
 
-    # 装完即用：直接展示本次新增节点的配置（通用链接 + Clash + QX + 二维码）与安全组放行清单
-    local _fresh_json _fresh_meta _added_k
+    # 装完即用：展示本次新增节点的链接（默认不刷二维码，按 m 进入独立二维码页）
+    local _fresh_json _fresh_meta
     _fresh_json="$(config_load 2>/dev/null || echo "$updated_json")"
     _fresh_meta="$(meta_load 2>/dev/null || echo "$candidate_meta")"
-    for _added_k in "${added_node_keys[@]}"; do
-      export_single_node_after_install "$_fresh_json" "$_added_k" "$_fresh_meta" || true
-    done
-    if [ "${#fw_hints[@]}" -gt 0 ]; then
-      local _fw_list
-      _fw_list="$(printf '%s\n' "${fw_hints[@]}" | awk '!seen[$0]++' | paste -sd '、' -)"
-      echo ""
-      say "云厂商安全组请确保放行：${W}${_fw_list}${NC}"
-    fi
-    echo ""
-    pause
+    export_nodes_after_install "$_fresh_json" "$_fresh_meta" "${added_node_keys[@]}" || true
     return 0
   fi
   pause
@@ -11357,14 +12695,15 @@ protocol_remove_menu() {
     pause
     return 0
   fi
-  echo -e "\n${R}已安装协议如下（多个用 + 连接，如 1+2）:${NC}"
+  echo -e "\n  ${R}已安装节点（多个用 + 连接，如 1+2）${NC}"
   local i=1
   for line in "${lines[@]}"; do
     IFS=$'\x01' read -r entry_key type port <<< "$line"
-    echo -e " [$i] ${entry_key}"
+    echo -e "  ${C}${i}.${NC} ${UI_TXT}${entry_key}${NC}"
     i=$((i+1))
   done
-  read -r -p "请输入要卸载的协议编号（回车返回）: " sel
+  echo ""
+  read -r -p "  请输入要卸载的编号（回车返回）: " sel
   mapfile -t choice_arr < <(parse_plus_selections "${sel:-}")
   [ ${#choice_arr[@]} -eq 0 ] && { warn "未选择任何协议。"; pause; return 0; }
 
@@ -11416,16 +12755,18 @@ protocol_remove_menu() {
     local db_json
     sync_user_usage_counters || true
     db_json="$(user_db_load)"
-    if _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$db_json" "$updated_json"; then
+    _proto_rm_with_db() { _USER_KEEP_LATEST_DB=1 _USER_MANAGER_APPLY_QUIET_OK=1 user_manager_apply_changes "$1" "$2"; }
+    if run_with_spinner "正在卸载节点并应用配置..." _proto_rm_with_db "$db_json" "$updated_json"; then
       _apply_ok=1
     else
-      warn "协议卸载失败，已返回上一级。"
+      warn "节点卸载失败，已返回。"
     fi
   else
-    if _CONFIG_APPLY_QUIET_OK=1 config_apply "$updated_json"; then
+    _proto_rm_plain() { _CONFIG_APPLY_QUIET_OK=1 config_apply "$1"; }
+    if run_with_spinner "正在卸载节点并应用配置..." _proto_rm_plain "$updated_json"; then
       _apply_ok=1
     else
-      warn "协议卸载失败，已返回上一级。"
+      warn "节点卸载失败，已返回。"
     fi
   fi
   if [ "$_apply_ok" -eq 1 ] && [ ${#_cert_files_to_clean[@]} -gt 0 ]; then
@@ -11456,36 +12797,46 @@ protocol_manager() {
     clear
     local json
     json="$(config_load)"
-    print_rect_title "协议管理"
+    print_rect_title "节点管理" 44
     local _proto_tmp
     _proto_tmp="$(mktemp)"
     if protocol_status_summary "$json" >"$_proto_tmp" && [ -s "$_proto_tmp" ]; then
-      local proto_width=15 proto_pad status_color port_text
-      echo -e "${C}当前状态${NC}"
-      echo -e "${B}--------------------------------------------------------${NC}"
+      local c1 c2 c3 row_line row_w tbl_w=44
+      local -a proto_rows=()
       while IFS=$'\t' read -r proto status ports; do
-        proto_pad=$(printf "%-${proto_width}s" "$proto")
         if [ "$status" = "已安装" ]; then
-          status_color="$G"
+          c1="$(pad_display_text "${W}${proto}${NC}" 18)"
+          c2="$(pad_display_text "${G}● 已安装${NC}" 14)"
+          c3="${C}${ports//|/, }${NC}"
         else
-          status_color="$Y"
+          c1="$(pad_display_text "${D}${proto}${NC}" 18)"
+          c2="$(pad_display_text "${D}○ 未安装${NC}" 14)"
+          c3="${D}—${NC}"
         fi
-        if [ -n "$ports" ]; then
-          port_text="（端口${ports//|/|端口}）"
-          printf "  - %b%s%b  %b【%s】%b%b%s%b\n" "$W" "$proto_pad" "$NC" "$status_color" "$status" "$NC" "$C" "$port_text" "$NC"
-        else
-          printf "  - %b%s%b  %b【%s】%b\n" "$W" "$proto_pad" "$NC" "$status_color" "$status" "$NC"
-        fi
+        row_line="$(printf '  %b%b%b' "$c1" "$c2" "$c3")"
+        proto_rows+=("$row_line")
+        row_w="$(text_display_width "$row_line")"
+        row_w=$((row_w - 2))
+        [ "$row_w" -gt "$tbl_w" ] && tbl_w="$row_w"
       done < "$_proto_tmp"
+      c1="$(pad_display_text "${D}协议${NC}" 18)"
+      c2="$(pad_display_text "${D}状态${NC}" 14)"
+      printf '  %b%b%b\n' "$c1" "$c2" "${D}端口${NC}"
+      ui_thin_hr "$tbl_w"
+      for row_line in "${proto_rows[@]}"; do
+        printf '%s\n' "$row_line"
+      done
+      ui_thin_hr "$tbl_w"
     else
-      echo -e "${Y}当前没有任何协议。${NC}"
+      echo -e "  ${Y}这台机器还没有节点，输入 1 即可快速添加。${NC}"
     fi
     rm -f "$_proto_tmp" >/dev/null 2>&1 || true
-    echo -e "${B}--------------------------------------------------------${NC}"
-    echo -e "  ${C}1.${NC} 安装协议"
-    echo -e "  ${C}2.${NC} 卸载协议"
-    echo -e "  ${R}0.${NC} 返回主菜单"
-    read -r -p "请选择操作: " act
+    echo ""
+    echo -e "  ${C}1.${NC} ${UI_TXT}安装节点${NC}"
+    echo -e "  ${R}2.${NC} ${UI_TXT}卸载节点${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1) protocol_install_menu "$json" || true ;;
       2) protocol_remove_menu "$json" || true ;;
@@ -11500,8 +12851,9 @@ protocol_manager() {
 clear_config_json() {
   init_manager_env || { pause; return 0; }
   clear
-  echo -e "${Y}--- 清空/重置配置文件 ---${NC}"
-  echo -e "${Y}注意：该操作将清空当前 config.json。${NC}"
+  print_rect_title "重置全部节点配置" 48
+  echo -e "  ${Y}注意：该操作将清空当前所有节点配置与分流状态。${NC}"
+  echo ""
   ask_confirm_yes || { warn "已取消清空/重置。"; pause; return 0; }
   # 原子提交：config 重置 + meta 删 .warp/.relay 在同一把锁内一起做，避免分裂
   local empty_config empty_meta
@@ -11531,14 +12883,14 @@ clear_config_json() {
 
 view_realtime_log() {
   clear
-  print_rect_title "查看实时日志"
+  print_rect_title "查看实时日志" 48
   if [ ! -f "$SCRIPT_LOG_FILE" ]; then
     warn "当前暂无日志文件：$SCRIPT_LOG_FILE"
     pause
     return 0
   fi
 
-  echo -e "${Y}正在显示最近 10 行日志，并进入实时跟踪；按 Ctrl+C 返回菜单。${NC}"
+  echo -e "  ${Y}正在显示最近 10 行日志，并进入实时跟踪；按 Ctrl+C 返回菜单。${NC}"
 
   local old_trap
   old_trap="$(trap -p INT || true)"
@@ -11558,10 +12910,12 @@ view_realtime_log() {
 view_config_formatted() {
   init_manager_env || { pause; return 0; }
   clear
-  echo -e "${C}--- 查看格式化配置 ---${NC}"
+  print_rect_title "当前配置文件" 48
   sing-box format -c "$CONFIG_FILE" || err "sing-box format 执行失败。"
   echo ""
   pause
+  # 清空当前屏与历史滚动缓冲区，避免长配置返回后残留在终端上方
+  printf '\033[2J\033[3J\033[H'
 }
 
 singbox_status_summary() {
@@ -11614,19 +12968,44 @@ singbox_status_summary() {
   fi
 
   if [ "$_version" = "未安装" ]; then
-    printf '  %b运行状态：%b%b  %b(未安装内核)%b\n' "$D" "$NC" "$_status" "$Y" "$NC"
+    ui_kv_line "运行状态" "${_status}  ${Y}(未安装 sing-box)${NC}"
   else
-    printf '  %b运行状态：%b%b  %bv%s%b%b\n' "$D" "$NC" "$_status" "$C" "$_version" "$NC" "$_suffix"
+    ui_kv_line "运行状态" "${_status}  ${C}v${_version}${NC}${_suffix}"
   fi
 }
 
-# 主界面轻量概览：零网络请求，纯本地快速统计节点/中转/用户/扩展状态
-# 优化：合并多次 jq 调用为单次处理
+# 主界面轻量概览：零网络请求，4 行等宽状态圆点对齐摘要（严格贴合 56 列顶栏）
 singbox_dashboard_summary() {
-  singbox_status_summary
-  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0 w_cnt=0 tg_en="" tg_role=""
+  local _status _version="" _state
+  case "$INIT_SYSTEM" in
+    systemd)
+      _state="$(systemctl is-active sing-box 2>/dev/null || true)"
+      case "$_state" in
+        active) _status="${G}● 运行中${NC}" ;;
+        failed) _status="${Y}● 异常${NC}" ;;
+        activating) _status="${Y}● 启动中${NC}" ;;
+        *) _status="${R}○ 已停止${NC}" ;;
+      esac
+      ;;
+    openrc)
+      _state="$(rc-service sing-box status 2>&1 || true)"
+      case "$_state" in
+        *crashed*) _status="${Y}● 异常${NC}" ;;
+        *started*|*running*) _status="${G}● 运行中${NC}" ;;
+        *stopped*) _status="${R}○ 已停止${NC}" ;;
+        *) singbox_service_active && _status="${G}● 运行中${NC}" || _status="${R}○ 已停止${NC}" ;;
+      esac
+      ;;
+    *)
+      singbox_service_active && _status="${G}● 运行中${NC}" || _status="${R}○ 已停止${NC}"
+      ;;
+  esac
 
-  # 单次 jq 读取所有配置数据
+  if [ -x "$SINGBOX_BIN" ]; then
+    _version="$("$SINGBOX_BIN" version 2>/dev/null | awk '/^sing-box version / {print $3; exit}')"
+  fi
+
+  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0 w_mode="off" w_cnt=0 tg_en="" tg_role=""
   if [ -s "$CONFIG_FILE" ] && [ -s "$USER_DB_FILE" ] && has_cmd jq; then
     read -r node_cnt relay_cnt user_cnt disabled_cnt < <(
       jq -s -r '
@@ -11647,33 +13026,59 @@ singbox_dashboard_summary() {
     )
   fi
 
-  local user_txt="${user_cnt} 位用户"
-  [ "${disabled_cnt:-0}" -gt 0 ] && user_txt="${user_cnt} 位用户 (${disabled_cnt} 停用)"
-  printf '  %b节点概览：%b%b%s%b 个节点 · %b%s%b 条中转 · %b%s%b\n' \
-    "$D" "$NC" "$W" "${node_cnt:-0}" "$NC" "$W" "${relay_cnt:-0}" "$NC" "$W" "$user_txt" "$NC"
-
-  local warp_txt="${D}未开启${NC}" tg_txt="${D}未启用${NC}"
-  if [ -s "$META_FILE" ] && has_cmd jq; then
-    w_cnt="$(jq -r 'if (.warp.mode // "off") == "rules" then ((.warp.rules // []) | length) else 0 end' "$META_FILE" 2>/dev/null || echo 0)"
-    [ "${w_cnt:-0}" -gt 0 ] && warp_txt="${G}已开启(${w_cnt}条)${NC}"
+  local ver_txt res_dot warp_val tg_val
+  if [ -z "$_version" ]; then
+    ver_txt="${Y}(未安装 sing-box)${NC}"
+  else
+    ver_txt="${D}v${_version}${NC}"
   fi
-  if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
-    read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
-    if [ "$tg_en" = "true" ]; then
-      case "$tg_role" in
-        center) tg_txt="${G}中心端${NC}" ;;
-        agent)  tg_txt="${G}节点端${NC}" ;;
-        *)      tg_txt="${G}已启用${NC}" ;;
-      esac
+
+  if [ "${node_cnt:-0}" -gt 0 ]; then
+    res_dot="${G}●${NC}"
+  else
+    res_dot="${D}○${NC}"
+  fi
+
+  warp_val="${D}○ 未启用${NC}"
+  if [ -s "$META_FILE" ] && has_cmd jq; then
+    read -r w_mode w_cnt < <(
+      jq -r '[(.warp.mode // "off"), ((.warp.rules // []) | length | tostring)] | @tsv' "$META_FILE" 2>/dev/null || printf 'off\t0\n'
+    )
+    if [ "$w_mode" = "all" ]; then
+      warp_val="${G}● 已启用${NC}  ${C}全局${NC}"
+    elif [ "$w_mode" = "rules" ] && [ "${w_cnt:-0}" -gt 0 ]; then
+      warp_val="${G}● 已启用${NC}  ${C}${w_cnt}条${NC}"
     fi
   fi
-  printf '  %b扩展功能：%bWARP 分流 %b  ·  Telegram %b\n' "$D" "$NC" "$warp_txt" "$tg_txt"
+
+  tg_val="${D}○ 未启用${NC}"
+  if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
+    read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
+    local _tg_role_txt=""
+    case "$tg_role" in
+      center) _tg_role_txt="主控机" ;;
+      agent)  _tg_role_txt="被控机" ;;
+    esac
+    if [ "$tg_en" = "true" ]; then
+      tg_val="${G}● 已启用${NC}${_tg_role_txt:+  ${W}${_tg_role_txt}${NC}}"
+    elif [ -n "$_tg_role_txt" ]; then
+      tg_val="${Y}○ 已停用${NC}  ${D}${_tg_role_txt}${NC}"
+    fi
+  fi
+
+  ui_kv_line "运行状态" "${_status}  ${ver_txt}" 10
+  ui_kv_line "资源概览" "${res_dot} ${D}节点${NC}${C}${node_cnt:-0}${NC} ${D}·${NC} ${D}中转${NC}${B}${relay_cnt:-0}${NC} ${D}·${NC} ${D}用户${NC}${W}${user_cnt:-0}${NC}" 10
+  ui_kv_line "WARP分流" "$warp_val" 10
+  ui_kv_line "TG Bot" "$tg_val" 10
 }
 
 singbox_restart() {
   clear
   print_rect_title "重启 sing-box"
-  if run_with_spinner "正在重启 sing-box 并检查状态..." reload_or_restart_singbox_safe; then
+  if singbox_service_active && declare -F user_db_exists >/dev/null 2>&1 && user_db_exists; then
+    run_with_spinner "重启前结算当前流量..." sync_user_usage_counters || true
+  fi
+  if _CONFIG_FORCE_RESTART=1 run_with_spinner "正在重启 sing-box 并检查状态..." reload_or_restart_singbox_safe; then
     ui_flash_ok "sing-box 已重启并运行正常。"
   else
     err "重启失败，请查看实时日志排查原因。"
@@ -11704,6 +13109,9 @@ singbox_start() {
 singbox_stop() {
   clear
   print_rect_title "停止 sing-box"
+  if singbox_service_active && declare -F user_db_exists >/dev/null 2>&1 && user_db_exists; then
+    run_with_spinner "停止前结算当前流量..." sync_user_usage_counters || true
+  fi
   local ok_stop=0
   case "$INIT_SYSTEM" in
     systemd) run_with_spinner "正在停止 sing-box..." systemctl stop sing-box && ok_stop=1 || ok_stop=0 ;;
@@ -11719,29 +13127,110 @@ singbox_stop() {
   fi
 }
 
+# 精简只读诊断页（零网络请求、天然脱敏：不含链接/密码/UUID/IP/密钥/私钥）
+show_system_diagnostics() {
+  clear
+  print_rect_title "运行诊断与反馈摘要" 52
+
+  local core_ver="未安装" svc_state="已停止" cfg_state="未找到"
+  local node_cnt=0 relay_cnt=0 user_cnt=0 disabled_cnt=0
+  local sync_ok_at="暂无记录" sync_err="无" warp_state="未开启" tg_state="未启用"
+  local cron_bg="未安装"
+
+  if [ -x "$SINGBOX_BIN" ]; then
+    core_ver="$("$SINGBOX_BIN" version 2>/dev/null | awk '/^sing-box version / {print $3; exit}')"
+    [ -n "$core_ver" ] || core_ver="未知"
+  fi
+  if singbox_service_active 2>/dev/null; then
+    svc_state="运行中"
+  fi
+  if [ -s "$CONFIG_FILE" ] && has_cmd sing-box; then
+    if sing-box check -c "$CONFIG_FILE" >/dev/null 2>&1; then
+      cfg_state="校验通过"
+    else
+      cfg_state="校验失败"
+    fi
+  elif [ -e "$CONFIG_FILE" ]; then
+    cfg_state="文件异常或为空"
+  fi
+  if [ -s "$CONFIG_FILE" ] && has_cmd jq; then
+    read -r node_cnt relay_cnt < <(
+      jq -r '[((.inbounds // []) | length), ([.outbounds[]? | select((.tag // "") | startswith("to-"))] | length)] | @tsv' \
+        "$CONFIG_FILE" 2>/dev/null || printf '0\t0\n'
+    )
+  fi
+  if [ -s "$USER_DB_FILE" ] && has_cmd jq; then
+    if jq -e '.enabled == true and (.users.admin != null)' "$USER_DB_FILE" >/dev/null 2>&1; then
+      IFS=$'\x01' read -r user_cnt disabled_cnt sync_ok_at sync_err < <(
+        jq -r '[
+          ((.users // {}) | length | tostring),
+          ([.users // {} | .[] | select(.enabled != true)] | length | tostring),
+          (.meta.last_sync_ok_at // .meta.data_updated_at_text // "暂无记录"),
+          (.meta.last_sync_error // "")
+        ] | join("\u0001")' "$USER_DB_FILE" 2>/dev/null || printf '0\x010\x01暂无记录\x01\n'
+      )
+      [ -n "$sync_ok_at" ] || sync_ok_at="暂无记录"
+      [ -n "$sync_err" ] || sync_err="无"
+    else
+      sync_err="用户数据库格式异常（$USER_DB_FILE）"
+    fi
+  fi
+  if [ -s "$META_FILE" ] && has_cmd jq; then
+    local w_mode w_cnt
+    read -r w_mode w_cnt < <(
+      jq -r '[(.warp.mode // "off"), ((.warp.rules // []) | length | tostring)] | @tsv' "$META_FILE" 2>/dev/null || printf 'off\t0\n'
+    )
+    if [ "$w_mode" = "all" ]; then
+      warp_state="全部出口流量走 WARP"
+    elif [ "$w_mode" = "rules" ] && [ "${w_cnt:-0}" -gt 0 ]; then
+      warp_state="已配置（${w_cnt} 条规则）"
+    fi
+  fi
+  if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
+    local tg_en tg_role
+    read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
+    [ "$tg_en" = "true" ] && tg_state="已启用（${tg_role:-未知}）"
+  fi
+  _cron_job_installed "$PERIODIC_SYNC_CRON_MARK" 2>/dev/null && cron_bg="已安装"
+
+  ui_kv_line "脚本版本" "v${SCRIPT_VERSION}"
+  ui_kv_line "sing-box" "${core_ver}"
+  ui_kv_line "系统环境" "$(uname -s)/$(uname -m) | init=${INIT_SYSTEM:-unknown} | pkg=${PKG_MANAGER:-unknown}"
+  ui_kv_line "服务状态" "${svc_state} | 配置检查: ${cfg_state}"
+  ui_kv_line "后台任务" "${cron_bg}"
+  ui_kv_line "最近同步" "${sync_ok_at}"
+  ui_kv_line "同步异常" "${sync_err}"
+  ui_kv_line "节点概况" "节点=${node_cnt} | 中转=${relay_cnt} | 用户=${user_cnt}（停用 ${disabled_cnt}）"
+  ui_kv_line "扩展功能" "WARP=${warp_state} | Telegram=${tg_state}"
+  echo ""
+  pause
+}
+
 system_tools_menu() {
   while true; do
     clear
-    print_rect_title "系统工具"
+    print_rect_title "系统工具" 46
+    ui_thin_hr 46
     singbox_status_summary
-    cron_job_status_line "实时同步" "$PERIODIC_SYNC_CRON_MARK"
-    cron_job_status_line "日常维护" "$DAILY_MAINTENANCE_CRON_MARK"
-    ui_hr
+    cron_job_status_line "后台任务" "$PERIODIC_SYNC_CRON_MARK"
+    ui_thin_hr 46
+    echo ""
     local toggle_label
     if singbox_service_active; then
       toggle_label="停止 sing-box 服务"
     else
       toggle_label="启动 sing-box 服务"
     fi
-    echo -e "  ${C}1.${NC} 重启 sing-box 服务"
-    echo -e "  ${C}2.${NC} ${toggle_label}"
-    echo -e "  ${C}3.${NC} 查看实时运行日志"
-    echo -e "  ${C}4.${NC} 查看当前配置文件"
-    echo -e "  ${Y}5.${NC} 重置全部节点配置 ${D}(清空 config.json)${NC}"
-    echo -e "  ${D}0. 返回主菜单${NC}"
-    ui_hr
+    echo -e "  ${C}1.${NC} ${UI_TXT}重启 sing-box 服务${NC}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}${toggle_label}${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}查看实时运行日志${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}查看当前配置文件${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}运行诊断与反馈摘要${NC}"
+    echo -e "  ${R}6.${NC} ${UI_TXT}重置全部节点配置${NC}"
+    echo -e "  ${D}0. 返回${NC}"
+    echo ""
     local act
-    read -r -p "请选择操作（回车返回）: " act
+    read -r -p "  请选择操作（回车返回）: " act
     case "${act:-}" in
       1) singbox_restart ;;
       2)
@@ -11753,7 +13242,8 @@ system_tools_menu() {
         ;;
       3) view_realtime_log ;;
       4) view_config_formatted ;;
-      5) clear_config_json ;;
+      5) show_system_diagnostics ;;
+      6) clear_config_json ;;
       0|q|Q|"") return 0 ;;
       *) warn "无效输入：$act"; sleep 1 ;;
     esac
@@ -11772,78 +13262,82 @@ system_tools_menu() {
 main_menu() {
   ensure_local_script_entrypoint_once
 
-  # 首次运行冷启动引导：检测到未安装内核时提供快速入口
-  if [ -t 0 ] && [ -t 1 ] && { ! singbox_command_exists || ! is_script_managed_environment; }; then
-    clear
-    print_rect_title "欢迎使用 Sing-box 管理面板  v${SCRIPT_VERSION}"
-    echo ""
-    echo -e "  ${Y}检测到本机尚未安装 sing-box 内核${NC}"
-    echo -e "  ${D}安装完成后将自动引导你添加第一个节点${NC}"
-    echo ""
-    local choice
-    read -r -p "  按回车立即安装（输入 m 进入完整菜单，q 退出）: " choice
-    choice="$(trim_ws "${choice:-}")"
-    case "$choice" in
-      q|Q) exit 0 ;;
-      m|M) ;;
-      *)
-        install_or_update_singbox || true
-        # 安装流程内部已引导添加第一个节点；完成后继续进入主菜单，不直接退出
-        ;;
-    esac
+  # 首次运行冷启动引导：仅在未安装 sing-box 且本地无保留配置/用户数据时弹出，避免“仅卸载程序保留数据”后误导新装
+  if [ -t 0 ] && [ -t 1 ] && { ! singbox_command_exists || ! is_script_managed_environment; } \
+     && [ ! -s "$CONFIG_FILE" ] && [ ! -s "$USER_DB_FILE" ]; then
+    while true; do
+      clear
+      print_rect_title "SING-BOX 管理脚本 v${SCRIPT_VERSION}" 56
+      echo -e "  ${Y}检测到本机尚未安装 sing-box${NC}"
+      echo ""
+      local choice
+      read -r -p "  直接按回车立即安装（输入 m 进入完整菜单，q 退出）: " choice || exit 0
+      choice="$(trim_ws "${choice:-}")"
+      case "$choice" in
+        q|Q) exit 0 ;;
+        m|M) break ;;
+        "")
+          install_or_update_singbox || true
+          break
+          ;;
+        *)
+          warn "输入无效：${choice}。请直接按回车安装，或输入 m 进入菜单 / q 退出。"
+          sleep 1
+          ;;
+      esac
+    done
   fi
 
   while true; do
     clear
-    print_rect_title "Sing-box 管理面板  v${SCRIPT_VERSION}"
+    print_rect_title "SING-BOX 管理脚本 v${SCRIPT_VERSION}" 56
+    ui_thin_hr 56
     singbox_dashboard_summary
-    ui_hr
+    ui_thin_hr 56
 
     # 计算状态角标
-    local user_badge="" install_badge="" service_badge=""
+    local user_badge="" install_badge=""
     if [ -s "$USER_DB_FILE" ] && has_cmd jq; then
       local disabled_cnt
       disabled_cnt="$(jq -r '[.users // {} | .[] | select(.enabled != true)] | length' "$USER_DB_FILE" 2>/dev/null || echo 0)"
-      [ "${disabled_cnt:-0}" -gt 0 ] && user_badge=" ${Y}(! ${disabled_cnt}人已停用)${NC}"
+      [ "${disabled_cnt:-0}" -gt 0 ] && user_badge="   ${Y}! ${disabled_cnt}停用${NC}"
     fi
     if [ -s "$UPSTREAM_TAG_CACHE_FILE" ] && has_cmd jq; then
       local cached_ver installed_ver
       cached_ver="$(get_cached_upstream_version 2>/dev/null || true)"
       installed_ver="$(get_installed_version 2>/dev/null || true)"
       if [ -n "$cached_ver" ] && [ -n "$installed_ver" ] && version_ge "$cached_ver" "$installed_ver" && [ "$cached_ver" != "$installed_ver" ]; then
-        install_badge=" ${Y}(↑ v${cached_ver})${NC}"
+        install_badge="   ${Y}↑ v${cached_ver}${NC}"
       fi
     fi
-    if ! singbox_service_active 2>/dev/null; then
-      service_badge=" ${Y}(! 服务未运行)${NC}"
+
+    local install_label="安装与卸载"
+    if singbox_command_exists; then
+      install_label="更新与卸载"
     fi
 
-    ui_section "核心功能"
-    echo -e "    ${C}1.${NC} 节点管理       ${D}安装 / 查看 / 删除协议节点${NC}"
-    echo -e "    ${C}2.${NC} 中转管理       ${D}全流量转发 / 按网站分流中转${NC}"
-    echo -e "    ${C}3.${NC} 用户管理       ${D}多用户管理 / 套餐限额 / 流量统计${NC}${user_badge}"
-    echo -e "    ${C}4.${NC} 导出配置       ${D}通用链接 / Clash / QX / 二维码${NC}"
-
-    ui_section "系统维护"
-    echo -e "    ${C}5.${NC} 安装与卸载     ${D}安装内核 / 检查更新 / 一键卸载${NC}${install_badge}"
-    echo -e "    ${C}6.${NC} 系统工具       ${D}重启服务 / 实时日志 / 配置管理${NC}${service_badge}"
-
-    ui_section "扩展功能（可选）"
-    echo -e "    ${C}7.${NC} WARP 分流      ${D}内置 Cloudflare WARP 指定网站分流${NC}"
-    echo -e "    ${C}8.${NC} Telegram Bot   ${D}查流量 / 到期提醒 / 远程管理${NC}"
     echo ""
-    echo -e "    ${D}0. 退出${NC}"
-    ui_hr
-    read -r -p "请选择操作: " opt
+    echo -e "  ${C}1.${NC} ${UI_TXT}${install_label}${NC}${install_badge}"
+    echo -e "  ${C}2.${NC} ${UI_TXT}节点管理${NC}"
+    echo -e "  ${C}3.${NC} ${UI_TXT}中转管理${NC}"
+    echo -e "  ${C}4.${NC} ${UI_TXT}导出配置${NC}"
+    echo -e "  ${C}5.${NC} ${UI_TXT}用户管理${NC}${user_badge}"
+    echo -e "  ${C}6.${NC} ${UI_TXT}WARP 分流${NC}"
+    echo -e "  ${C}7.${NC} ${UI_TXT}Telegram Bot${NC}"
+    echo -e "  ${C}8.${NC} ${UI_TXT}系统工具${NC}"
+    echo ""
+    echo -e "  ${D}0. 退出${NC}"
+    echo ""
+    read -r -p "  请选择操作: " opt
     case "${opt:-}" in
-      1) protocol_manager || true ;;
-      2) manage_relay_nodes || true ;;
-      3) user_manager_menu || true ;;
+      1) install_and_uninstall_menu || true ;;
+      2) protocol_manager || true ;;
+      3) manage_relay_nodes || true ;;
       4) export_configs || true ;;
-      5) install_and_uninstall_menu || true ;;
-      6) system_tools_menu || true ;;
-      7) warp_manager_menu || true ;;
-      8) telegram_bot_manager_menu || true ;;
+      5) user_manager_menu || true ;;
+      6) warp_manager_menu || true ;;
+      7) telegram_bot_manager_menu || true ;;
+      8) system_tools_menu || true ;;
       0|q|Q) exit 0 ;;
       "") continue ;;
       *) warn "无效输入：$opt"; sleep 1 ;;
