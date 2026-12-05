@@ -118,4 +118,14 @@ if [[ "${1:-}" == "--restore-hy2-hops" ]]; then
   exit $?
 fi
 
+# 更新脚本后同步刷新主控机内嵌 Python 机器人（仅主控机运行中时生效，无交互）。
+if [[ "${1:-}" == "--refresh-tg-center" ]]; then
+  if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq \
+     && jq -e '.enabled == true and .role == "center"' "$TG_CONFIG_FILE" >/dev/null 2>&1; then
+    tg_install_center_service
+    exit $?
+  fi
+  exit 0
+fi
+
 main_menu

@@ -249,6 +249,11 @@ ensure_local_script_entrypoint_once() {
     fi
   fi
   write_local_script_entrypoint >/dev/null 2>&1 || true
+  # 通过新脚本文件覆盖升级时，若本机正运行 TG 主控机则顺手同步刷新后台机器人
+  if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq \
+     && jq -e '.enabled == true and .role == "center"' "$TG_CONFIG_FILE" >/dev/null 2>&1; then
+    tg_install_center_service >/dev/null 2>&1 || true
+  fi
 }
 
 # 独立原子更新管理脚本（临时文件下载 + 语法校验 + 备份旧版 + 原子切换，不影响运行中的 sing-box）
@@ -298,6 +303,12 @@ update_management_script() {
     return 1
   fi
   install_sb_shortcut
+  # 若本机正在运行 TG 主控机，自动调用刚下载的新脚本同步刷新后台机器人（不影响 sing-box 节点）
+  if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq \
+     && jq -e '.enabled == true and .role == "center"' "$TG_CONFIG_FILE" >/dev/null 2>&1; then
+    run_with_spinner "正在同步刷新 TG 主控机器人..." bash "$SB_TARGET_SCRIPT" --refresh-tg-center \
+      || warn "TG 主控机器人自动刷新失败，可稍后进入「Telegram Bot → 修改主控机设置」手动刷新。"
+  fi
   ok "管理脚本已更新为 v${remote_ver}（旧版备份在 ${SB_TARGET_SCRIPT}.bak）。"
   say "下次输入 s 将使用新版本脚本，运行中的节点不受影响。"
   pause
