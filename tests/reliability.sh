@@ -413,6 +413,15 @@ test_v72_fixes() {
   if is_valid_landing_id "bad@name"; then return 1; fi
   if is_valid_landing_id "a-to-b"; then return 1; fi
 
+  # 3.11 并发扣减流量不低于 0（H09）& 固定东八区不依赖 tzdata（C01）
+  local add_cur add_bef add_aft add_merged
+  add_cur='{"users":{"alice":{"used_up_bytes":100,"used_down_bytes":0,"manual_added_bytes":-80}}}'
+  add_bef='{"users":{"alice":{"used_up_bytes":100,"used_down_bytes":0,"manual_added_bytes":0}}}'
+  add_aft='{"users":{"alice":{"used_up_bytes":100,"used_down_bytes":0,"manual_added_bytes":-80}}}'
+  add_merged="$(merge_user_edit "$add_cur" "$add_bef" "$add_aft" add alice)"
+  assert_json "$add_merged" '(.users.alice.used_up_bytes + .users.alice.used_down_bytes + .users.alice.manual_added_bytes) == 0'
+  [[ "$(user_today_date)" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+
   # 4. SOCKS5 停用再恢复保留原密码（凭据持久化在 user_db）
   if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
     source "$ROOT/lib/20_protocol.sh"

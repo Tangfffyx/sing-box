@@ -21,6 +21,7 @@ import urllib.request
 CONFIG_PATH = sys.argv[1] if len(sys.argv) > 1 else "/etc/sing-box-manager/telegram.json"
 LOCK_PATH = os.environ.get("SB_LOCK_FILE") or "/var/lock/singbox-manager.lock"
 REPORT_ONLINE_SECONDS = 900
+TASK_TTL_SECONDS = 600
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB ceiling against malformed/oversized POST payloads
 TASK_EVENTS_LOCK = threading.Lock()
 TASK_EVENTS = {}
@@ -266,8 +267,13 @@ def find_report_user(cfg, binding):
     if not report:
         return None, None
     username = binding.get("username") or ""
+    bound_uid = binding.get("account_uid") or ""
     for user in report.get("users") or []:
         if user.get("username") == username:
+            user_uid = user.get("uid") or ""
+            # 若账号带唯一身份且与绑定记录不符，说明原账号已被删并重建同名新号，阻止串号
+            if bound_uid and user_uid and bound_uid != user_uid:
+                return report, None
             return report, user
     return report, None
 
@@ -338,6 +344,7 @@ def bind_token(chat_id, tg_id, token):
             if str(b.get("tg_user_id")) == str(tg_id) and b.get("vps_id") == item.get("vps_id") and b.get("username") == item.get("username"):
                 b["active"] = True
                 b["chat_id"] = chat_id
+                b["account_uid"] = item.get("account_uid") or ""
                 exists = True
                 break
         if not exists:
@@ -347,6 +354,7 @@ def bind_token(chat_id, tg_id, token):
                 "vps_id": item.get("vps_id"),
                 "vps_name": item.get("vps_name"),
                 "username": item.get("username"),
+                "account_uid": item.get("account_uid") or "",
                 "active": True,
                 "created_at": now,
             })
@@ -449,6 +457,7 @@ def ask_unbind(chat_id, tg_id, idx, message_id=None):
 
 
 def do_unbind(chat_id, tg_id, idx, message_id=None):
+    remaining = 0
     with cfg_lock():
         cfg = load_config()
         real_indices = [
@@ -460,8 +469,12 @@ def do_unbind(chat_id, tg_id, idx, message_id=None):
             binding_list(chat_id, tg_id, message_id)
             return
         cfg["bindings"][real_indices[idx]]["active"] = False
+        remaining = len(real_indices) - 1
         save_config_unlocked(cfg)
-    render_unbound_user_state(chat_id, message_id, "绑定已解除。\n当前没有绑定。")
+    if remaining > 0:
+        binding_list(chat_id, tg_id, message_id)
+    else:
+        render_unbound_user_state(chat_id, message_id, "绑定已解除。\n当前没有绑定。\n请联系管理员生成绑定链接。\n生成绑定链接后发送到此")
 
 
 def quota_text(quota):
@@ -675,11 +688,12 @@ def admin_vps(chat_id, vps_id, message_id=None):
     if offline:
         action_row.append({"text": "移除本机", "callback_data": f"a:ask_remove_vps:{vps_id}"})
     if len(users) == 1:
+        u_ref = make_user_ref(vps_id, 0, users[0])
         lines = user_detail_lines(report_user_title(report, vps_id, users[0]), report, users[0])
         if offline:
             lines.append("机器状态：已离线")
         lines.append(f"失联提醒：{'已开启' if offline_on else '已关闭'}")
-        kb = admin_user_keyboard(vps_id, 0, users[0], "a:home")
+        kb = admin_user_keyboard(vps_id, u_ref, users[0], "a:home")
         kb.insert(-1, action_row)
         render_page(chat_id, "\n".join(lines), kb, message_id)
         return
@@ -692,7 +706,8 @@ def admin_vps(chat_id, vps_id, message_id=None):
     row = []
     for idx, user in enumerate(users):
         lines.append(user_summary_line(user))
-        row.append({"text": str(user.get("username") or idx), "callback_data": f"a:user:{vps_id}:{idx}"})
+        u_ref = make_user_ref(vps_id, idx, user)
+        row.append({"text": str(user.get("username") or idx), "callback_data": f"a:user:{vps_id}:{u_ref}"})
         if len(row) == 2:
             keyboard.append(row)
             row = []
@@ -739,14 +754,28 @@ def toggle_vps_offline_notify(chat_id, vps_id, message_id=None):
     admin_vps(chat_id, vps_id, message_id)
 
 
-def find_report_user_by_index(cfg, vps_id, idx):
+def make_user_ref(vps_id, idx, user):
+    uname = str((user or {}).get("username") or "")
+    # 优先使用真实用户名作为按钮标识（彻底避免行号飘移改错人）；超长或含冒号时退回下标
+    if uname and ":" not in uname and len(f"a:reset_day_set:{vps_id}:{uname}") <= 62:
+        return uname
+    return str(idx)
+
+
+def find_report_user_by_index(cfg, vps_id, ref):
     report = (cfg.get("reports") or {}).get(vps_id)
     if not report:
         return None, None
     users = report.get("users") or []
-    if idx < 0 or idx >= len(users):
-        return report, None
-    return report, users[idx]
+    ref_str = str(ref)
+    for user in users:
+        if str(user.get("username") or "") == ref_str:
+            return report, user
+    if ref_str.isdigit():
+        idx = int(ref_str)
+        if 0 <= idx < len(users):
+            return report, users[idx]
+    return report, None
 
 
 def admin_user_back_data(report, vps_id):
@@ -945,10 +974,10 @@ def handle_waiting_input(chat_id, tg_id, text):
         return True
     action = waiting.get("action")
     vps_id = waiting.get("vps_id")
-    idx = int(waiting.get("idx") or 0)
+    uref = str(waiting.get("idx") if waiting.get("idx") is not None else (waiting.get("username") or "0"))
     username = waiting.get("username")
-    back_data = f"a:user:{vps_id}:{idx}"
-    report, user = find_report_user_by_index(cfg, vps_id, idx)
+    back_data = f"a:user:{vps_id}:{uref}"
+    report, user = find_report_user_by_index(cfg, vps_id, username or uref)
     title = f"{vps_id} / {username}" if not report or not user else report_user_title(report, vps_id, user)
     if action == "set_quota":
         quota = parse_quota_input(text)
@@ -1118,73 +1147,68 @@ def handle_callback(cb):
         admin_vps(chat_id, data.split(":", 2)[2], message_id)
     elif admin and data.startswith("a:user:"):
         clear_waiting_input(tg_id)
-        _, _, vps_id, idx = data.split(":", 3)
-        admin_user_detail(chat_id, vps_id, int(idx), message_id)
+        _, _, vps_id, uref = data.split(":", 3)
+        admin_user_detail(chat_id, vps_id, uref, message_id)
     elif admin and data.startswith("a:toggle:"):
         clear_waiting_input(tg_id)
-        _, _, vps_id, idx = data.split(":", 3)
-        idx = int(idx)
+        _, _, vps_id, uref = data.split(":", 3)
         cfg = load_config()
-        report, user = find_report_user_by_index(cfg, vps_id, idx)
+        report, user = find_report_user_by_index(cfg, vps_id, uref)
         if user:
             target = not bool(user.get("enabled") is True)
             if target:
                 exp = parse_date(user.get("expire_at") or "0")
                 quota = int(user.get("quota_gb") or 0)
                 if exp is not None and today() >= exp:
-                    render_page(chat_id, f"无法启用：该用户已过期（{exp.isoformat()}），请先续期或修改到期日。", back_keyboard(f"a:user:{vps_id}:{idx}"), message_id)
+                    render_page(chat_id, f"无法启用：该用户已过期（{exp.isoformat()}），请先续期或修改到期日。", back_keyboard(f"a:user:{vps_id}:{uref}"), message_id)
                     return
                 if quota > 0 and user_total(user) >= quota * (1024 ** 3):
-                    render_page(chat_id, "无法启用：该用户已超流量，请先清零流量或调大套餐。", back_keyboard(f"a:user:{vps_id}:{idx}"), message_id)
+                    render_page(chat_id, "无法启用：该用户已超流量，请先清零流量或调大套餐。", back_keyboard(f"a:user:{vps_id}:{uref}"), message_id)
                     return
             word = "启用" if target else "停用"
-            create_admin_confirmation(chat_id, tg_id, f"确认{word}用户 {report.get('vps_name') or vps_id} / {user.get('username')}？", "set_enabled", vps_id, user.get("username"), {"enabled": target}, f"a:user:{vps_id}:{idx}", message_id)
+            create_admin_confirmation(chat_id, tg_id, f"确认{word}用户 {report.get('vps_name') or vps_id} / {user.get('username')}？", "set_enabled", vps_id, user.get("username"), {"enabled": target}, f"a:user:{vps_id}:{uref}", message_id)
     elif admin and data.startswith("a:renew_menu:"):
         clear_waiting_input(tg_id)
-        _, _, vps_id, idx = data.split(":", 3)
-        admin_renew_menu(chat_id, vps_id, int(idx), message_id)
+        _, _, vps_id, uref = data.split(":", 3)
+        admin_renew_menu(chat_id, vps_id, uref, message_id)
     elif admin and data.startswith("a:renew:"):
         clear_waiting_input(tg_id)
-        _, _, vps_id, idx, months = data.split(":", 4)
-        idx = int(idx)
+        _, _, vps_id, uref, months = data.split(":", 4)
         cfg = load_config()
-        report, user = find_report_user_by_index(cfg, vps_id, idx)
+        report, user = find_report_user_by_index(cfg, vps_id, uref)
         if user:
             confirm_text = renew_confirm_text(report, vps_id, user, int(months))
             if confirm_text is None:
-                render_page(chat_id, "永久用户无需续期。", back_keyboard(f"a:user:{vps_id}:{idx}"), message_id)
+                render_page(chat_id, "永久用户无需续期。", back_keyboard(f"a:user:{vps_id}:{uref}"), message_id)
             else:
-                create_admin_confirmation(chat_id, tg_id, confirm_text, "renew", vps_id, user.get("username"), {"months": int(months)}, f"a:user:{vps_id}:{idx}", message_id)
+                create_admin_confirmation(chat_id, tg_id, confirm_text, "renew", vps_id, user.get("username"), {"months": int(months)}, f"a:user:{vps_id}:{uref}", message_id)
     elif admin and data.startswith("a:renew_custom:"):
-        _, _, vps_id, idx = data.split(":", 3)
-        idx = int(idx)
+        _, _, vps_id, uref = data.split(":", 3)
         cfg = load_config()
-        report, user = find_report_user_by_index(cfg, vps_id, idx)
+        report, user = find_report_user_by_index(cfg, vps_id, uref)
         if user:
-            start_waiting_input(chat_id, tg_id, "renew", vps_id, idx, user.get("username"), "请输入需要续期的月数，例如 2。", message_id)
+            start_waiting_input(chat_id, tg_id, "renew", vps_id, uref, user.get("username"), "请输入需要续期的月数，例如 2。", message_id)
     elif admin and data.startswith("a:quota_menu:"):
         clear_waiting_input(tg_id)
-        _, _, vps_id, idx = data.split(":", 3)
-        admin_quota_menu(chat_id, vps_id, int(idx), message_id)
+        _, _, vps_id, uref = data.split(":", 3)
+        admin_quota_menu(chat_id, vps_id, uref, message_id)
     elif admin and data.startswith("a:quota:"):
         clear_waiting_input(tg_id)
-        _, _, vps_id, idx, quota = data.split(":", 4)
-        idx = int(idx)
+        _, _, vps_id, uref, quota = data.split(":", 4)
         quota = int(quota)
         cfg = load_config()
-        report, user = find_report_user_by_index(cfg, vps_id, idx)
+        report, user = find_report_user_by_index(cfg, vps_id, uref)
         if user:
             create_admin_confirmation(chat_id, tg_id, "\n".join([
                 f"确认将 {report_user_title(report, vps_id, user)}",
                 f"套餐改为 {quota_text(quota)}？",
-            ]), "set_quota", vps_id, user.get("username"), {"quota_gb": quota}, f"a:user:{vps_id}:{idx}", message_id)
+            ]), "set_quota", vps_id, user.get("username"), {"quota_gb": quota}, f"a:user:{vps_id}:{uref}", message_id)
     elif admin and data.startswith("a:quota_custom:"):
-        _, _, vps_id, idx = data.split(":", 3)
-        idx = int(idx)
+        _, _, vps_id, uref = data.split(":", 3)
         cfg = load_config()
-        report, user = find_report_user_by_index(cfg, vps_id, idx)
+        report, user = find_report_user_by_index(cfg, vps_id, uref)
         if user:
-            start_waiting_input(chat_id, tg_id, "set_quota", vps_id, idx, user.get("username"), "\n".join([
+            start_waiting_input(chat_id, tg_id, "set_quota", vps_id, uref, user.get("username"), "\n".join([
                 "折算成单向流量填入。",
                 "双向800G流量填写400。",
                 "单向500G流量填写500。",
@@ -1193,14 +1217,13 @@ def handle_callback(cb):
             ]), message_id)
     elif admin and data.startswith("a:more:"):
         clear_waiting_input(tg_id)
-        _, _, vps_id, idx = data.split(":", 3)
-        admin_more_menu(chat_id, vps_id, int(idx), message_id)
+        _, _, vps_id, uref = data.split(":", 3)
+        admin_more_menu(chat_id, vps_id, uref, message_id)
     elif admin and data.startswith("a:reset:"):
         clear_waiting_input(tg_id)
-        _, _, vps_id, idx = data.split(":", 3)
-        idx = int(idx)
+        _, _, vps_id, uref = data.split(":", 3)
         cfg = load_config()
-        report, user = find_report_user_by_index(cfg, vps_id, idx)
+        report, user = find_report_user_by_index(cfg, vps_id, uref)
         if user:
             create_admin_confirmation(chat_id, tg_id, "\n".join(
                 usage_summary(user) + [
@@ -1208,14 +1231,13 @@ def handle_callback(cb):
                     f"确认清零 {report_user_title(report, vps_id, user)}",
                     "的已用流量？",
                 ]
-            ), "reset_usage", vps_id, user.get("username"), {}, f"a:user:{vps_id}:{idx}", message_id)
+            ), "reset_usage", vps_id, user.get("username"), {}, f"a:user:{vps_id}:{uref}", message_id)
     elif admin and data.startswith("a:add_usage:"):
-        _, _, vps_id, idx = data.split(":", 3)
-        idx = int(idx)
+        _, _, vps_id, uref = data.split(":", 3)
         cfg = load_config()
-        report, user = find_report_user_by_index(cfg, vps_id, idx)
+        report, user = find_report_user_by_index(cfg, vps_id, uref)
         if user:
-            start_waiting_input(chat_id, tg_id, "add_usage", vps_id, idx, user.get("username"), "\n".join(
+            start_waiting_input(chat_id, tg_id, "add_usage", vps_id, uref, user.get("username"), "\n".join(
                 usage_summary(user) + [
                     "",
                     "单位 G，精确到小数点后 1 位",
@@ -1225,24 +1247,22 @@ def handle_callback(cb):
                 ]
             ), message_id)
     elif admin and data.startswith("a:expire_set:"):
-        _, _, vps_id, idx = data.split(":", 3)
-        idx = int(idx)
+        _, _, vps_id, uref = data.split(":", 3)
         cfg = load_config()
-        report, user = find_report_user_by_index(cfg, vps_id, idx)
+        report, user = find_report_user_by_index(cfg, vps_id, uref)
         if user:
-            start_waiting_input(chat_id, tg_id, "set_expire", vps_id, idx, user.get("username"), "\n".join([
+            start_waiting_input(chat_id, tg_id, "set_expire", vps_id, uref, user.get("username"), "\n".join([
                 f"当前到期日：{expire_display(user.get('expire_at') or '0')}",
                 "",
                 "请输入新的到期日：",
                 "YYYY-MM-DD（支持自动补零），输入 0 表示永久。",
             ]), message_id)
     elif admin and data.startswith("a:reset_day_set:"):
-        _, _, vps_id, idx = data.split(":", 3)
-        idx = int(idx)
+        _, _, vps_id, uref = data.split(":", 3)
         cfg = load_config()
-        report, user = find_report_user_by_index(cfg, vps_id, idx)
+        report, user = find_report_user_by_index(cfg, vps_id, uref)
         if user:
-            start_waiting_input(chat_id, tg_id, "set_reset_day", vps_id, idx, user.get("username"), "\n".join([
+            start_waiting_input(chat_id, tg_id, "set_reset_day", vps_id, uref, user.get("username"), "\n".join([
                 f"当前重置日：{reset_day_text(user.get('reset_day') or 0)}",
                 "0. 不重置",
                 "1-29. 指定日期",
@@ -1260,16 +1280,22 @@ def handle_callback(cb):
 def process_updates():
     offset = None
     while True:
-        payload = {"timeout": 25}
-        if offset is not None:
-            payload["offset"] = offset
-        resp = bot_api("getUpdates", payload)
-        for upd in resp.get("result") or []:
-            offset = max(offset or 0, int(upd.get("update_id", 0)) + 1)
-            if "message" in upd:
-                handle_message(upd["message"])
-            elif "callback_query" in upd:
-                handle_callback(upd["callback_query"])
+        try:
+            payload = {"timeout": 25}
+            if offset is not None:
+                payload["offset"] = offset
+            resp = bot_api("getUpdates", payload)
+            for upd in resp.get("result") or []:
+                offset = max(offset or 0, int(upd.get("update_id", 0)) + 1)
+                try:
+                    if "message" in upd:
+                        handle_message(upd["message"])
+                    elif "callback_query" in upd:
+                        handle_callback(upd["callback_query"])
+                except Exception as exc:
+                    logger.exception("Error handling update %s: %s", upd.get("update_id"), exc)
+        except Exception as exc:
+            logger.exception("Error polling Telegram updates: %s", exc)
         time.sleep(1)
 
 
@@ -1308,23 +1334,29 @@ def write_json(handler, code, payload):
     handler.wfile.write(data)
 
 
-def evaluate_reminders(cfg, report):
+def collect_reminders(cfg, report):
+    """纯内存计算待发提醒与需清除标记（绝不在持锁时发网络请求）。"""
     threshold = int(cfg.get("notify_threshold") or 90)
     expire_days = int(cfg.get("expire_warn_days") or 3)
-    notify_state = cfg.setdefault("notify_state", {})
-    settings = cfg.setdefault("user_settings", {})
-    changed = False
+    notify_state = cfg.get("notify_state") or {}
+    settings = cfg.get("user_settings") or {}
     vps_id = report.get("vps_id") or ""
     vps_name = report.get("vps_name") or vps_id or "节点"
     users_by_name = {u.get("username"): u for u in report.get("users") or []}
+    pending = []   # [(chat_id, text, state_key_or_none)]
+    clear_keys = []
 
-    # 1. 机器从失联恢复上线提醒（受全局开关与单机失联开关双重控制）
+    def _queue_admin(text, state_key=None):
+        for admin_id in cfg.get("admin_chat_ids") or []:
+            if admin_notify_enabled(cfg, admin_id):
+                pending.append((admin_id, text, state_key))
+
+    # 1. 机器从失联恢复上线提醒
     offline_key = f"admin:offline:{vps_id}"
     if vps_id and notify_state.get(offline_key):
-        notify_state.pop(offline_key, None)
-        changed = True
+        clear_keys.append(offline_key)
         if vps_offline_notify_enabled(cfg, vps_id):
-            send_admin_alert(cfg, f"✅ 机器恢复在线：{vps_name}")
+            _queue_admin(f"✅ 机器恢复在线：{vps_name}", None)
 
     # 2. 绑定普通用户的提醒（90% 流量 / 3 天临期 / 到期）
     for b in cfg.get("bindings") or []:
@@ -1335,6 +1367,10 @@ def evaluate_reminders(cfg, report):
             continue
         user = users_by_name.get(b.get("username"))
         if not user:
+            continue
+        bound_uid = b.get("account_uid") or ""
+        user_uid = user.get("uid") or ""
+        if bound_uid and user_uid and bound_uid != user_uid:
             continue
         if user.get("disabled_reason") == "manual":
             continue
@@ -1347,24 +1383,18 @@ def evaluate_reminders(cfg, report):
                 period = user.get("last_reset_period") or today().strftime("%Y-%m")
                 key = f"{tg_id}:{vps_id}:{b.get('username')}:traffic:{threshold}:{period}"
                 if not notify_state.get(key):
-                    send_message(b.get("chat_id"), f"{title}\n流量已使用 {ratio}%，请留意。")
-                    notify_state[key] = int(time.time())
-                    changed = True
+                    pending.append((b.get("chat_id"), f"{title}\n流量已使用 {ratio}%，请留意。", key))
         exp = parse_date(user.get("expire_at") or "0")
         if exp is not None:
             days = (exp - today()).days
             if 1 <= days <= expire_days:
                 key = f"{tg_id}:{vps_id}:{b.get('username')}:expire:{exp.isoformat()}:{days}"
                 if not notify_state.get(key):
-                    send_message(b.get("chat_id"), f"{title}\n距离到期还有 {days} 天。")
-                    notify_state[key] = int(time.time())
-                    changed = True
+                    pending.append((b.get("chat_id"), f"{title}\n距离到期还有 {days} 天。", key))
             elif days <= 0 and user.get("disabled_reason") == "expired":
                 key = f"{tg_id}:{vps_id}:{b.get('username')}:expired:{exp.isoformat()}"
                 if not notify_state.get(key):
-                    send_message(b.get("chat_id"), f"{title}\n用户已到期。")
-                    notify_state[key] = int(time.time())
-                    changed = True
+                    pending.append((b.get("chat_id"), f"{title}\n用户已到期。", key))
 
     # 3. 管理员预警：用户超流量停用 / 临期（前3天、前1天）/ 已到期停用
     for uname, user in users_by_name.items():
@@ -1378,35 +1408,65 @@ def evaluate_reminders(cfg, report):
             period = user.get("last_reset_period") or today().strftime("%Y-%m")
             akey = f"admin:{vps_id}:{uname}:quota_stopped:{period}"
             if not notify_state.get(akey):
-                send_admin_alert(cfg, f"⚠️ 超流量停用：{title}\n已用流量达到套餐上限，系统已自动停用。")
-                notify_state[akey] = int(time.time())
-                changed = True
+                _queue_admin(f"⚠️ 超流量停用：{title}\n已用流量达到套餐上限，系统已自动停用。", akey)
         exp = parse_date(user.get("expire_at") or "0")
         if exp is not None:
             days = (exp - today()).days
             if days in {3, 1}:
                 akey = f"admin:{vps_id}:{uname}:expire_warn:{exp.isoformat()}:{days}"
                 if not notify_state.get(akey):
-                    send_admin_alert(cfg, f"⏰ 即将到期：{title}\n距离到期还有 {days} 天（到期日 {exp.isoformat()}）。")
-                    notify_state[akey] = int(time.time())
-                    changed = True
+                    _queue_admin(f"⏰ 即将到期：{title}\n距离到期还有 {days} 天（到期日 {exp.isoformat()}）。", akey)
             elif days <= 0 and reason == "expired":
                 akey = f"admin:{vps_id}:{uname}:expired:{exp.isoformat()}"
                 if not notify_state.get(akey):
-                    send_admin_alert(cfg, f"🔴 已到期停用：{title}\n到期日 {exp.isoformat()}，系统已自动停用。")
-                    notify_state[akey] = int(time.time())
-                    changed = True
+                    _queue_admin(f"🔴 已到期停用：{title}\n到期日 {exp.isoformat()}，系统已自动停用。", akey)
+
+    return pending, clear_keys
+
+
+def dispatch_pending_alerts(pending):
+    """在锁外发送所有待发提醒，仅对实际发送成功的条目写入 notify_state。"""
+    succeeded_keys = set()
+    for chat_id, text, state_key in pending:
+        resp = send_message(chat_id, text)
+        if isinstance(resp, dict) and resp.get("ok") and state_key:
+            succeeded_keys.add(state_key)
+    if succeeded_keys:
+        now = int(time.time())
+        with cfg_lock():
+            cfg = load_config()
+            notify_state = cfg.setdefault("notify_state", {})
+            for key in succeeded_keys:
+                notify_state[key] = now
+            save_config_unlocked(cfg)
+    return len(succeeded_keys)
+
+
+def evaluate_reminders(cfg, report):
+    """兼容直接调用：计算并在锁外发送提醒，仅成功发送才记入 notify_state。"""
+    pending, clear_keys = collect_reminders(cfg, report)
+    notify_state = cfg.setdefault("notify_state", {})
+    changed = False
+    for k in clear_keys:
+        if k in notify_state:
+            notify_state.pop(k, None)
+            changed = True
+    for chat_id, text, state_key in pending:
+        resp = send_message(chat_id, text)
+        if isinstance(resp, dict) and resp.get("ok") and state_key:
+            notify_state[state_key] = int(time.time())
+            changed = True
     return changed
 
 
 def check_offline_nodes_once(now=None):
     now = int(time.time()) if now is None else int(now)
-    alerts = []
+    pending = []
+    silent_keys = []
     with cfg_lock():
         cfg = load_config()
         reports = cfg.get("reports") or {}
         notify_state = cfg.setdefault("notify_state", {})
-        changed = False
         for vps_id, report in reports.items():
             received_at = int(report.get("received_at") or 0)
             if received_at <= 0:
@@ -1414,16 +1474,23 @@ def check_offline_nodes_once(now=None):
             if now - received_at > REPORT_ONLINE_SECONDS:
                 offline_key = f"admin:offline:{vps_id}"
                 if not notify_state.get(offline_key):
-                    notify_state[offline_key] = now
-                    changed = True
                     if vps_offline_notify_enabled(cfg, vps_id):
                         vps_name = report.get("vps_name") or vps_id
-                        alerts.append((cfg, f"🔴 机器失联：{vps_name}\n已超过 15 分钟未上报数据，请检查服务器或网络。"))
-        if changed:
+                        msg = f"🔴 机器失联：{vps_name}\n已超过 15 分钟未上报数据，请检查服务器或网络。"
+                        admin_targets = [aid for aid in (cfg.get("admin_chat_ids") or []) if admin_notify_enabled(cfg, aid)]
+                        if admin_targets:
+                            for aid in admin_targets:
+                                pending.append((aid, msg, offline_key))
+                        else:
+                            silent_keys.append(offline_key)
+                    else:
+                        silent_keys.append(offline_key)
+        if silent_keys:
+            for k in silent_keys:
+                notify_state[k] = now
             save_config_unlocked(cfg)
-    for cfg_snap, msg in alerts:
-        send_admin_alert(cfg_snap, msg)
-    return len(alerts)
+    # 锁外发送，仅成功发送后才落盘标记（短时断网失败下次自动补发）
+    return dispatch_pending_alerts(pending)
 
 
 def monitor_offline_nodes():
@@ -1453,6 +1520,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/report":
+            pending_alerts = []
             with cfg_lock():
                 cfg = load_config()
                 reports = cfg.setdefault("reports", {})
@@ -1461,9 +1529,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 payload["received_at_text"] = now_utc8.strftime("%Y-%m-%d %H:%M:%S")
                 payload["updated_at_text"] = payload.get("data_updated_at_text") or ""
                 reports[payload.get("vps_id") or "unknown"] = payload
-                evaluate_reminders(cfg, payload)
+                pending_alerts, clear_keys = collect_reminders(cfg, payload)
+                notify_state = cfg.setdefault("notify_state", {})
+                for k in clear_keys:
+                    notify_state.pop(k, None)
                 save_config_unlocked(cfg)
             write_json(self, 200, {"ok": True})
+            if pending_alerts:
+                threading.Thread(target=dispatch_pending_alerts, args=(pending_alerts,), daemon=True).start()
             return
 
         if self.path == "/api/tasks/poll":
@@ -1492,8 +1565,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         if task.get("vps_id") != vps_id:
                             continue
                         status = task.get("status")
+                        created_at = int(task.get("created_at") or now)
                         picked_at = int(task.get("picked_at") or 0)
                         attempts = int(task.get("attempts") or 0)
+                        if status == "pending" and now - created_at > TASK_TTL_SECONDS:
+                            message = "指令超过 10 分钟未执行已自动过期，请重新操作。"
+                            task["status"] = "failed"
+                            task["message"] = message
+                            task["completed_at"] = now
+                            expired_notifications.append((
+                                task.get("created_chat_id"),
+                                f"{vps_id} / {task.get('username') or ''}".strip(" /"),
+                                message,
+                            ))
+                            continue
                         if status == "running" and picked_at and now - picked_at > 120 and attempts >= 3:
                             message = "节点超过重试次数仍未回传结果，任务已停止重试。"
                             task["status"] = "failed"
@@ -1572,6 +1657,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "vps_id": payload.get("vps_id"),
                     "vps_name": payload.get("vps_name"),
                     "username": payload.get("username"),
+                    "account_uid": payload.get("account_uid") or "",
                     "expires_at": int(time.time()) + 600,
                 }
                 username = get_bot_username(cfg)

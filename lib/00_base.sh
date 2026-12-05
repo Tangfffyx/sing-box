@@ -7,7 +7,7 @@
 set -Eeuo pipefail
 
 # -------------------- 版本 --------------------
-SCRIPT_VERSION="8.0.0"
+SCRIPT_VERSION="8.0.1"
 
 # -------------------- 路径常量 --------------------
 CONFIG_FILE="/etc/sing-box/config.json"
@@ -48,9 +48,9 @@ TG_CENTER_SERVICE="sb-tg-bot"
 SB_LOCK_FILE="/var/lock/singbox-manager.lock"
 TG_AGENT_LOCK_FILE="/var/lock/singbox-tg-agent.lock"
 
-# 业务时区：所有"今天/本月"判断（重置日、到期日、续期）都按它算，
-# 与 OS 时区无关，避免跨 VPS 因 OS 时区不同导致重置/到期时刻分裂。
-BUSINESS_TZ="Asia/Shanghai"
+# 业务时区：使用 POSIX 固定东八区 CST-8（等价 Asia/Shanghai 且不依赖 tzdata 包），
+# 确保无 tzdata 的精简 Alpine 与 Debian/Ubuntu 和 TG Python 端日期完全一致。
+BUSINESS_TZ="CST-8"
 
 # -------------------- 颜色（256色克制高级调色板） --------------------
 B='\033[1;38;5;111m'         # 柔和蓝紫（分组标题）

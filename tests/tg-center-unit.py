@@ -152,6 +152,56 @@ class TestTgCenterBot(unittest.TestCase):
         finally:
             self.bot.render_page = orig_render
 
+    def test_h12_h13_e01_e07_fixes(self):
+        # H12: 同名新用户 uid 不同不串号
+        cfg = {
+            "reports": {
+                "v1": {
+                    "vps_id": "v1",
+                    "vps_name": "HK",
+                    "users": [
+                        {"username": "bob", "uid": "uid_bob"},
+                        {"username": "alice", "uid": "uid_new"},
+                    ],
+                }
+            }
+        }
+        _, found_mismatch = self.bot.find_report_user(cfg, {"vps_id": "v1", "username": "alice", "account_uid": "uid_old"})
+        self.assertIsNone(found_mismatch)
+        _, found_match = self.bot.find_report_user(cfg, {"vps_id": "v1", "username": "alice", "account_uid": "uid_new"})
+        self.assertIsNotNone(found_match)
+
+        # H13: 按真实用户名寻址，不受前面增删行影响
+        _, u = self.bot.find_report_user_by_index(cfg, "v1", "alice")
+        self.assertEqual(u["uid"], "uid_new")
+
+        # E01: 发送失败时不写入 notify_state
+        orig_send = self.bot.send_message
+        self.bot.send_message = lambda cid, text, keyboard=None: {"ok": False}
+        try:
+            self.bot.save_config({"notify_state": {}})
+            sent_n = self.bot.dispatch_pending_alerts([("1001", "hello", "k:fail")])
+            self.assertEqual(sent_n, 0)
+            self.assertNotIn("k:fail", (self.bot.load_config().get("notify_state") or {}))
+        finally:
+            self.bot.send_message = orig_send
+
+        # E07: 多机解绑其中一台后展示剩余列表，不误报“当前没有绑定”
+        rendered = []
+        orig_render = self.bot.render_page
+        self.bot.render_page = lambda cid, text, kb=None, mid=None: rendered.append((text, kb))
+        try:
+            self.bot.save_config({
+                "bindings": [
+                    {"tg_user_id": 77, "chat_id": 77, "vps_id": "v1", "vps_name": "HK", "username": "u1", "active": True},
+                    {"tg_user_id": 77, "chat_id": 77, "vps_id": "v2", "vps_name": "JP", "username": "u2", "active": True},
+                ]
+            })
+            self.bot.do_unbind(77, 77, 0)
+            self.assertNotIn("当前没有绑定", rendered[-1][0])
+        finally:
+            self.bot.render_page = orig_render
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestTgCenterBot)
