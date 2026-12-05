@@ -3235,10 +3235,10 @@ split_rule_overview_lines() {
   ' 2>/dev/null)" || combined='[]'
   count="$(echo "$combined" | jq 'length' 2>/dev/null)" || count=0
   if [ "$count" -eq 0 ]; then
-    echo "分流总览：暂无规则"
+    echo "直连节点分流：暂无规则"
     return 0
   fi
-  echo "分流总览：（共 ${count} 条）"
+  echo "直连节点分流：（共 ${count} 条）"
   sorted="$(echo "$combined" | jq -r '
     def preset_index($file):
       if   $file == "geosite-category-ai-!cn.srs" then 0
@@ -3352,27 +3352,21 @@ relay_full_summary_lines() {
       NF >= 2 {
         node = node_part($2)
         if (node !~ /-to-/) next
-        entry = node
-        sub(/-to-.*/, "", entry)
         land = land_part(node)
-        key = entry SUBSEP land
-        if (!(key in seen)) {
-          seen[key] = 1
-          if (!(entry in entry_seen)) {
-            entry_seen[entry] = 1
-            entries[++entry_count] = entry
-          }
-          lands[entry] = lands[entry] (lands[entry] == "" ? "" : "、") land
+        if (!(node in seen)) {
+          seen[node] = 1
+          nodes[++node_count] = node
+          node_land[node] = land
         }
       }
       END {
-        if (entry_count == 0) {
-          print "全部流量转发：未启用"
+        if (node_count == 0) {
+          print "中转节点（全部流量转发）：未启用"
         } else {
-          print "全部流量转发："
-          for (i = 1; i <= entry_count; i++) {
-            entry = entries[i]
-            printf "  - %-18s → 落地机：%s\n", entry, lands[entry]
+          print "中转节点（全部流量转发）："
+          for (i = 1; i <= node_count; i++) {
+            node = nodes[i]
+            printf "  - %-22s → 落地机：%s\n", node, node_land[node]
           }
         }
       }
@@ -3391,12 +3385,24 @@ relay_socks_outbound_json() {
   '
 }
 
+is_valid_landing_id() {
+  local v="${1:-}"
+  [ -n "$v" ] || return 1
+  # 支持中文、字母、数字、点、下划线、短横线；禁止空白、控制字符、分隔/引号保留字符以及 -to- 子串
+  [[ "$v" =~ [[:space:][:cntrl:]] ]] && return 1
+  case "$v" in
+    *@*|*/*|*:*|*\"*|*\'*|*\\*|*-to-*) return 1 ;;
+  esac
+  return 0
+}
+
 relay_prompt_landing_id() {
   local land_var="$1" _land
-  read -r -p "  落地标识（回车返回，如 sg01）: " _land
-  [ -z "${_land:-}" ] && { warn "已取消，返回上一级。"; return 1; }
-  if ! [[ "$_land" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-    warn "落地标识仅允许字母、数字、点、下划线、短横线。"
+  read -r -p "  落地标识（回车返回，支持中文，如 阿里香港1 或 sg01）: " _land
+  _land="$(trim_ws "${_land:-}")"
+  [ -z "${_land:-}" ] && { warn "已取消，返回。"; return 1; }
+  if ! is_valid_landing_id "$_land"; then
+    warn "落地标识不能包含空格、@ / : 引号或 -to-。"
     return 1
   fi
   printf -v "$land_var" '%s' "$_land"
@@ -3449,25 +3455,6 @@ relay_prompt_landing_details() {
       fi
 
       param_echo "解析成功" "IP=${_ip}，端口=${_relay_port}，用户=${_username:-无}"
-
-      # TCP 连通性测试（使用参数数组，防止特殊密码字符拆词；套 spinner，4 秒超时）
-      if has_cmd curl; then
-        local _test_host
-        _test_host="$(format_host_for_uri "$_ip")"
-        _relay_test_socks() {
-          local -a args=(curl -fsS --max-time 4 --connect-timeout 3 --socks5 "${_test_host}:${_relay_port}")
-          if [ -n "$_username" ]; then
-            args+=(--proxy-user "${_username}:${_password}")
-          fi
-          args+=(https://www.cloudflare.com/cdn-cgi/trace)
-          "${args[@]}" >/dev/null 2>&1
-        }
-        if run_with_spinner "正在测试落地机 SOCKS5 TCP 连通性..." _relay_test_socks; then
-          ok "落地机 TCP 连通正常（注：未单独测试 UDP）。"
-        else
-          warn "TCP 连通性测试未通过（仍可保存，请检查落地机防火墙是否放行 TCP ${_relay_port}）。"
-        fi
-      fi
 
       printf -v "$ip_var" '%s' "$_ip"
       printf -v "$port_var" '%s' "$_relay_port"
@@ -4445,7 +4432,7 @@ account_usage_snapshot() {
     | (($prev.process // "") != $snap.process or (($prev.start // 0) - $snap.start | fabs) > 2) as $new_epoch
     | (reduce ($snap.stats[]? | select((.name // "")|test("^user>>>.+>>>traffic>>>(uplink|downlink)$"))) as $s
         ({}; ($s.name|capture("^user>>>(?<user>.+)>>>traffic>>>(?<dir>uplink|downlink)$")) as $m
-          | .[$m.user][$m.dir] = ($s.value|tonumber))) as $live
+          | .[$m.user][$m.dir] = (($s.value // 0)|tonumber))) as $live
     | (reduce ($live|to_entries[]) as $item ({};
         business($item.key) as $u
         | ($item.value.uplink // 0) as $up | ($item.value.downlink // 0) as $down
@@ -6787,7 +6774,7 @@ def user_home_keyboard(bindings=None):
 def render_unbound_user_state(chat_id, message_id=None, text=None):
     render_page(
         chat_id,
-        text or "当前没有绑定。\n请联系管理员生成绑定链接。",
+        text or "当前没有绑定。\n请联系管理员生成绑定链接。\n生成绑定链接后发送到此",
         None,
         message_id,
     )
@@ -7143,6 +7130,12 @@ def admin_overview(chat_id, message_id=None):
     render_page(chat_id, "\n".join(lines), admin_machine_keyboard(reports), message_id)
 
 
+def is_report_offline(report, now=None):
+    now = int(time.time()) if now is None else int(now)
+    received_at = int((report or {}).get("received_at") or 0)
+    return received_at > 0 and (now - received_at > REPORT_ONLINE_SECONDS)
+
+
 def admin_vps(chat_id, vps_id, message_id=None):
     cfg = load_config()
     report = (cfg.get("reports") or {}).get(vps_id)
@@ -7150,20 +7143,26 @@ def admin_vps(chat_id, vps_id, message_id=None):
         admin_overview(chat_id, message_id)
         return
     users = report.get("users") or []
+    offline = is_report_offline(report)
     offline_on = vps_offline_notify_enabled(cfg, vps_id)
     offline_btn = {
         "text": "关闭本机失联提醒" if offline_on else "开启本机失联提醒",
         "callback_data": f"a:toggle_vps_offline:{vps_id}",
     }
+    action_row = [offline_btn]
+    if offline:
+        action_row.append({"text": "移除本机", "callback_data": f"a:ask_remove_vps:{vps_id}"})
     if len(users) == 1:
         lines = user_detail_lines(report_user_title(report, vps_id, users[0]), report, users[0])
+        if offline:
+            lines.append("机器状态：已离线")
         lines.append(f"失联提醒：{'已开启' if offline_on else '已关闭'}")
         kb = admin_user_keyboard(vps_id, 0, users[0], "a:home")
-        kb.insert(-1, [offline_btn])
+        kb.insert(-1, action_row)
         render_page(chat_id, "\n".join(lines), kb, message_id)
         return
     lines = [
-        report.get("vps_name") or vps_id,
+        f"{report.get('vps_name') or vps_id}{'（已离线）' if offline else ''}",
         f"失联提醒：{'已开启' if offline_on else '已关闭'}",
         "",
     ]
@@ -7177,9 +7176,35 @@ def admin_vps(chat_id, vps_id, message_id=None):
             row = []
     if row:
         keyboard.append(row)
-    keyboard.append([offline_btn])
+    keyboard.append(action_row)
     keyboard.append([{"text": "返回", "callback_data": "a:home"}])
     render_page(chat_id, "\n".join(lines), keyboard, message_id)
+
+
+def ask_remove_vps(chat_id, vps_id, message_id=None):
+    cfg = load_config()
+    report = (cfg.get("reports") or {}).get(vps_id)
+    if not report:
+        admin_overview(chat_id, message_id)
+        return
+    vps_name = report.get("vps_name") or vps_id
+    text = f"确认移除离线机器「{vps_name}」？\n移除后将从列表清除；若该机器仍在线，下次上报会自动重新显示。"
+    keyboard = [[
+        {"text": "确认移除", "callback_data": f"a:do_remove_vps:{vps_id}"},
+        {"text": "取消", "callback_data": f"a:vps:{vps_id}"},
+    ]]
+    render_page(chat_id, text, keyboard, message_id)
+
+
+def do_remove_vps(chat_id, vps_id, message_id=None):
+    with cfg_lock():
+        cfg = load_config()
+        (cfg.get("reports") or {}).pop(vps_id, None)
+        (cfg.get("vps_settings") or {}).pop(vps_id, None)
+        notify_state = cfg.get("notify_state") or {}
+        notify_state.pop(f"admin:offline:{vps_id}", None)
+        save_config_unlocked(cfg)
+    admin_overview(chat_id, message_id)
 
 
 def toggle_vps_offline_notify(chat_id, vps_id, message_id=None):
@@ -7560,6 +7585,12 @@ def handle_callback(cb):
     elif admin and data.startswith("a:toggle_vps_offline:"):
         clear_waiting_input(tg_id)
         toggle_vps_offline_notify(chat_id, data.split(":", 2)[2], message_id)
+    elif admin and data.startswith("a:ask_remove_vps:"):
+        clear_waiting_input(tg_id)
+        ask_remove_vps(chat_id, data.split(":", 2)[2], message_id)
+    elif admin and data.startswith("a:do_remove_vps:"):
+        clear_waiting_input(tg_id)
+        do_remove_vps(chat_id, data.split(":", 2)[2], message_id)
     elif admin and data.startswith("a:vps:"):
         clear_waiting_input(tg_id)
         admin_vps(chat_id, data.split(":", 2)[2], message_id)
@@ -8937,7 +8968,7 @@ tg_prune_offline_reports() {
 
 tg_disable_menu() {
   clear
-  print_rect_title "停用或卸载 TG Bot" 48
+  print_rect_title "卸载 TG Bot" 48
   echo -e "  ${C}1.${NC} ${UI_TXT}仅停用（保留配置与用户绑定）${NC}"
   echo -e "  ${R}2.${NC} ${UI_TXT}彻底卸载（清空全部 TG 配置）${NC}"
   echo -e "  ${D}0. 返回${NC}"
@@ -9056,7 +9087,7 @@ telegram_bot_manager_menu() {
       echo -e "  ${C}1.${NC} ${UI_TXT}${opt1_label}${NC}"
       echo -e "  ${C}2.${NC} ${UI_TXT}生成用户查流量链接${NC}"
       echo -e "  ${C}3.${NC} ${UI_TXT}给管理员发测试消息${NC}"
-      echo -e "  ${R}4.${NC} ${UI_TXT}停用或卸载 TG Bot${NC}"
+      echo -e "  ${R}4.${NC} ${UI_TXT}卸载 TG Bot${NC}"
       echo -e "  ${D}0. 返回${NC}"
       echo ""
       read -r -p "  请选择操作（回车返回）: " act
@@ -10057,19 +10088,24 @@ hy2_export_hop_range() {
 # ---------- 终端二维码 ----------
 
 print_terminal_qr() {
-  local uri="${1:-}"
+  local uri="${1:-}" qr_pkg="qrencode"
   [ -n "$uri" ] || return 1
+  [ "${PKG_MANAGER:-}" = "apk" ] && qr_pkg="libqrencode-tools"
   if ! has_cmd qrencode; then
     if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "${PKG_MANAGER:-unknown}" != "unknown" ]; then
       local _PKG_INSTALL_QUIET=1
-      run_with_spinner "正在安装二维码工具 (qrencode)..." install_pkg qrencode || true
+      run_with_spinner "正在安装二维码工具 (${qr_pkg})..." install_pkg "$qr_pkg" || true
     fi
   fi
   if has_cmd qrencode; then
     qrencode -t ANSIUTF8 -m 1 "$uri" 2>/dev/null || qrencode -t UTF8 -m 1 "$uri" 2>/dev/null
     return $?
   fi
-  warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apt/apk install qrencode）。"
+  if [ "${PKG_MANAGER:-}" = "apk" ]; then
+    warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apk add libqrencode-tools）。"
+  else
+    warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apt install -y qrencode）。"
+  fi
   return 1
 }
 
@@ -12837,6 +12873,8 @@ view_config_formatted() {
   sing-box format -c "$CONFIG_FILE" || err "sing-box format 执行失败。"
   echo ""
   pause
+  # 清空当前屏与历史滚动缓冲区，避免长配置返回后残留在终端上方
+  printf '\033[2J\033[3J\033[H'
 }
 
 singbox_status_summary() {

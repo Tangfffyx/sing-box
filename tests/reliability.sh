@@ -58,6 +58,10 @@ test_accounting() {
   snap='{"process":"p2","start":30,"stats":[{"name":"user>>>node@alice>>>traffic>>>uplink","value":"170"}]}'
   db="$(account_usage_snapshot "$db" "$snap")"
   assert_json "$db" '.users.alice.used_up_bytes == 440'
+  # 缺失 value 字段（sing-box 对 0 流量省略 value）不报错且按 0 处理
+  snap='{"process":"p2","start":30,"stats":[{"name":"user>>>node@alice>>>traffic>>>uplink"},{"name":"user>>>node@alice>>>traffic>>>downlink","value":"50"}]}'
+  db="$(account_usage_snapshot "$db" "$snap")"
+  assert_json "$db" '.users.alice.used_down_bytes == 50'
   # Removing a node must not subtract the aggregate baseline from surviving nodes.
   db='{"meta":{"usage":{"process":"p1","start":10,"counters":{"a@alice":{"uplink":100},"b@alice":{"uplink":100}}}},"users":{"alice":{"used_up_bytes":200}}}'
   snap='{"process":"p1","start":10,"stats":[{"name":"user>>>b@alice>>>traffic>>>uplink","value":"150"}]}'
@@ -400,6 +404,14 @@ test_v72_fixes() {
   tg_parse_join_uri "sb-tgs://key99@bot.example.com:443"
   [ "$_TG_PARSED_URL" = "https://bot.example.com:443" ]
   [ "$_TG_PARSED_SECRET" = "key99" ]
+
+  # 3.10 落地标识支持中文，拒绝空格/保留字符/-to-
+  source "$ROOT/lib/40_relay.sh"
+  is_valid_landing_id "阿里香港1"
+  is_valid_landing_id "sg01-hk_2.a"
+  if is_valid_landing_id "bad space"; then return 1; fi
+  if is_valid_landing_id "bad@name"; then return 1; fi
+  if is_valid_landing_id "a-to-b"; then return 1; fi
 
   # 4. SOCKS5 停用再恢复保留原密码（凭据持久化在 user_db）
   if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then

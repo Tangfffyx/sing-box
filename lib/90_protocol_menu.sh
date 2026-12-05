@@ -958,6 +958,8 @@ view_config_formatted() {
   sing-box format -c "$CONFIG_FILE" || err "sing-box format 执行失败。"
   echo ""
   pause
+  # 清空当前屏与历史滚动缓冲区，避免长配置返回后残留在终端上方
+  printf '\033[2J\033[3J\033[H'
 }
 
 singbox_status_summary() {

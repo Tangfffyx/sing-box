@@ -141,7 +141,7 @@ account_usage_snapshot() {
     | (($prev.process // "") != $snap.process or (($prev.start // 0) - $snap.start | fabs) > 2) as $new_epoch
     | (reduce ($snap.stats[]? | select((.name // "")|test("^user>>>.+>>>traffic>>>(uplink|downlink)$"))) as $s
         ({}; ($s.name|capture("^user>>>(?<user>.+)>>>traffic>>>(?<dir>uplink|downlink)$")) as $m
-          | .[$m.user][$m.dir] = ($s.value|tonumber))) as $live
+          | .[$m.user][$m.dir] = (($s.value // 0)|tonumber))) as $live
     | (reduce ($live|to_entries[]) as $item ({};
         business($item.key) as $u
         | ($item.value.uplink // 0) as $up | ($item.value.downlink // 0) as $down

@@ -120,19 +120,24 @@ hy2_export_hop_range() {
 # ---------- 终端二维码 ----------
 
 print_terminal_qr() {
-  local uri="${1:-}"
+  local uri="${1:-}" qr_pkg="qrencode"
   [ -n "$uri" ] || return 1
+  [ "${PKG_MANAGER:-}" = "apk" ] && qr_pkg="libqrencode-tools"
   if ! has_cmd qrencode; then
     if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "${PKG_MANAGER:-unknown}" != "unknown" ]; then
       local _PKG_INSTALL_QUIET=1
-      run_with_spinner "正在安装二维码工具 (qrencode)..." install_pkg qrencode || true
+      run_with_spinner "正在安装二维码工具 (${qr_pkg})..." install_pkg "$qr_pkg" || true
     fi
   fi
   if has_cmd qrencode; then
     qrencode -t ANSIUTF8 -m 1 "$uri" 2>/dev/null || qrencode -t UTF8 -m 1 "$uri" 2>/dev/null
     return $?
   fi
-  warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apt/apk install qrencode）。"
+  if [ "${PKG_MANAGER:-}" = "apk" ]; then
+    warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apk add libqrencode-tools）。"
+  else
+    warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apt install -y qrencode）。"
+  fi
   return 1
 }
 

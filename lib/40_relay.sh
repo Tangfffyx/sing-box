@@ -81,27 +81,21 @@ relay_full_summary_lines() {
       NF >= 2 {
         node = node_part($2)
         if (node !~ /-to-/) next
-        entry = node
-        sub(/-to-.*/, "", entry)
         land = land_part(node)
-        key = entry SUBSEP land
-        if (!(key in seen)) {
-          seen[key] = 1
-          if (!(entry in entry_seen)) {
-            entry_seen[entry] = 1
-            entries[++entry_count] = entry
-          }
-          lands[entry] = lands[entry] (lands[entry] == "" ? "" : "、") land
+        if (!(node in seen)) {
+          seen[node] = 1
+          nodes[++node_count] = node
+          node_land[node] = land
         }
       }
       END {
-        if (entry_count == 0) {
-          print "全部流量转发：未启用"
+        if (node_count == 0) {
+          print "中转节点（全部流量转发）：未启用"
         } else {
-          print "全部流量转发："
-          for (i = 1; i <= entry_count; i++) {
-            entry = entries[i]
-            printf "  - %-18s → 落地机：%s\n", entry, lands[entry]
+          print "中转节点（全部流量转发）："
+          for (i = 1; i <= node_count; i++) {
+            node = nodes[i]
+            printf "  - %-22s → 落地机：%s\n", node, node_land[node]
           }
         }
       }
@@ -120,12 +114,24 @@ relay_socks_outbound_json() {
   '
 }
 
+is_valid_landing_id() {
+  local v="${1:-}"
+  [ -n "$v" ] || return 1
+  # 支持中文、字母、数字、点、下划线、短横线；禁止空白、控制字符、分隔/引号保留字符以及 -to- 子串
+  [[ "$v" =~ [[:space:][:cntrl:]] ]] && return 1
+  case "$v" in
+    *@*|*/*|*:*|*\"*|*\'*|*\\*|*-to-*) return 1 ;;
+  esac
+  return 0
+}
+
 relay_prompt_landing_id() {
   local land_var="$1" _land
-  read -r -p "  落地标识（回车返回，如 sg01）: " _land
-  [ -z "${_land:-}" ] && { warn "已取消，返回上一级。"; return 1; }
-  if ! [[ "$_land" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-    warn "落地标识仅允许字母、数字、点、下划线、短横线。"
+  read -r -p "  落地标识（回车返回，支持中文，如 阿里香港1 或 sg01）: " _land
+  _land="$(trim_ws "${_land:-}")"
+  [ -z "${_land:-}" ] && { warn "已取消，返回。"; return 1; }
+  if ! is_valid_landing_id "$_land"; then
+    warn "落地标识不能包含空格、@ / : 引号或 -to-。"
     return 1
   fi
   printf -v "$land_var" '%s' "$_land"
@@ -178,25 +184,6 @@ relay_prompt_landing_details() {
       fi
 
       param_echo "解析成功" "IP=${_ip}，端口=${_relay_port}，用户=${_username:-无}"
-
-      # TCP 连通性测试（使用参数数组，防止特殊密码字符拆词；套 spinner，4 秒超时）
-      if has_cmd curl; then
-        local _test_host
-        _test_host="$(format_host_for_uri "$_ip")"
-        _relay_test_socks() {
-          local -a args=(curl -fsS --max-time 4 --connect-timeout 3 --socks5 "${_test_host}:${_relay_port}")
-          if [ -n "$_username" ]; then
-            args+=(--proxy-user "${_username}:${_password}")
-          fi
-          args+=(https://www.cloudflare.com/cdn-cgi/trace)
-          "${args[@]}" >/dev/null 2>&1
-        }
-        if run_with_spinner "正在测试落地机 SOCKS5 TCP 连通性..." _relay_test_socks; then
-          ok "落地机 TCP 连通正常（注：未单独测试 UDP）。"
-        else
-          warn "TCP 连通性测试未通过（仍可保存，请检查落地机防火墙是否放行 TCP ${_relay_port}）。"
-        fi
-      fi
 
       printf -v "$ip_var" '%s' "$_ip"
       printf -v "$port_var" '%s' "$_relay_port"

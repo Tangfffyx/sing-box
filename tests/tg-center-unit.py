@@ -129,6 +129,29 @@ class TestTgCenterBot(unittest.TestCase):
         self.assertIsNone(self.bot.extract_bind_token_from_text("/start"))
         self.assertIsNone(self.bot.extract_bind_token_from_text("hello"))
 
+    def test_remove_offline_vps_and_unbound_text(self):
+        rendered = []
+        orig_render = self.bot.render_page
+        self.bot.render_page = lambda cid, text, kb=None, mid=None: rendered.append((text, kb))
+        try:
+            self.bot.render_unbound_user_state(123)
+            self.assertIn("生成绑定链接后发送到此", rendered[-1][0])
+
+            cfg = {
+                "reports": {"dead1": {"vps_id": "dead1", "vps_name": "旧测试机", "received_at": 100, "users": []}},
+                "vps_settings": {"dead1": {"offline_notify": False}},
+                "notify_state": {"admin:offline:dead1": 2000},
+            }
+            self.bot.save_config(cfg)
+            self.assertTrue(self.bot.is_report_offline(cfg["reports"]["dead1"], now=3000))
+            self.bot.do_remove_vps(123, "dead1")
+            after = self.bot.load_config()
+            self.assertNotIn("dead1", after.get("reports") or {})
+            self.assertNotIn("dead1", after.get("vps_settings") or {})
+            self.assertNotIn("admin:offline:dead1", after.get("notify_state") or {})
+        finally:
+            self.bot.render_page = orig_render
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestTgCenterBot)

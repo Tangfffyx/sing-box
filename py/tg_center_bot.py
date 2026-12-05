@@ -296,7 +296,7 @@ def user_home_keyboard(bindings=None):
 def render_unbound_user_state(chat_id, message_id=None, text=None):
     render_page(
         chat_id,
-        text or "当前没有绑定。\n请联系管理员生成绑定链接。",
+        text or "当前没有绑定。\n请联系管理员生成绑定链接。\n生成绑定链接后发送到此",
         None,
         message_id,
     )
@@ -652,6 +652,12 @@ def admin_overview(chat_id, message_id=None):
     render_page(chat_id, "\n".join(lines), admin_machine_keyboard(reports), message_id)
 
 
+def is_report_offline(report, now=None):
+    now = int(time.time()) if now is None else int(now)
+    received_at = int((report or {}).get("received_at") or 0)
+    return received_at > 0 and (now - received_at > REPORT_ONLINE_SECONDS)
+
+
 def admin_vps(chat_id, vps_id, message_id=None):
     cfg = load_config()
     report = (cfg.get("reports") or {}).get(vps_id)
@@ -659,20 +665,26 @@ def admin_vps(chat_id, vps_id, message_id=None):
         admin_overview(chat_id, message_id)
         return
     users = report.get("users") or []
+    offline = is_report_offline(report)
     offline_on = vps_offline_notify_enabled(cfg, vps_id)
     offline_btn = {
         "text": "关闭本机失联提醒" if offline_on else "开启本机失联提醒",
         "callback_data": f"a:toggle_vps_offline:{vps_id}",
     }
+    action_row = [offline_btn]
+    if offline:
+        action_row.append({"text": "移除本机", "callback_data": f"a:ask_remove_vps:{vps_id}"})
     if len(users) == 1:
         lines = user_detail_lines(report_user_title(report, vps_id, users[0]), report, users[0])
+        if offline:
+            lines.append("机器状态：已离线")
         lines.append(f"失联提醒：{'已开启' if offline_on else '已关闭'}")
         kb = admin_user_keyboard(vps_id, 0, users[0], "a:home")
-        kb.insert(-1, [offline_btn])
+        kb.insert(-1, action_row)
         render_page(chat_id, "\n".join(lines), kb, message_id)
         return
     lines = [
-        report.get("vps_name") or vps_id,
+        f"{report.get('vps_name') or vps_id}{'（已离线）' if offline else ''}",
         f"失联提醒：{'已开启' if offline_on else '已关闭'}",
         "",
     ]
@@ -686,9 +698,35 @@ def admin_vps(chat_id, vps_id, message_id=None):
             row = []
     if row:
         keyboard.append(row)
-    keyboard.append([offline_btn])
+    keyboard.append(action_row)
     keyboard.append([{"text": "返回", "callback_data": "a:home"}])
     render_page(chat_id, "\n".join(lines), keyboard, message_id)
+
+
+def ask_remove_vps(chat_id, vps_id, message_id=None):
+    cfg = load_config()
+    report = (cfg.get("reports") or {}).get(vps_id)
+    if not report:
+        admin_overview(chat_id, message_id)
+        return
+    vps_name = report.get("vps_name") or vps_id
+    text = f"确认移除离线机器「{vps_name}」？\n移除后将从列表清除；若该机器仍在线，下次上报会自动重新显示。"
+    keyboard = [[
+        {"text": "确认移除", "callback_data": f"a:do_remove_vps:{vps_id}"},
+        {"text": "取消", "callback_data": f"a:vps:{vps_id}"},
+    ]]
+    render_page(chat_id, text, keyboard, message_id)
+
+
+def do_remove_vps(chat_id, vps_id, message_id=None):
+    with cfg_lock():
+        cfg = load_config()
+        (cfg.get("reports") or {}).pop(vps_id, None)
+        (cfg.get("vps_settings") or {}).pop(vps_id, None)
+        notify_state = cfg.get("notify_state") or {}
+        notify_state.pop(f"admin:offline:{vps_id}", None)
+        save_config_unlocked(cfg)
+    admin_overview(chat_id, message_id)
 
 
 def toggle_vps_offline_notify(chat_id, vps_id, message_id=None):
@@ -1069,6 +1107,12 @@ def handle_callback(cb):
     elif admin and data.startswith("a:toggle_vps_offline:"):
         clear_waiting_input(tg_id)
         toggle_vps_offline_notify(chat_id, data.split(":", 2)[2], message_id)
+    elif admin and data.startswith("a:ask_remove_vps:"):
+        clear_waiting_input(tg_id)
+        ask_remove_vps(chat_id, data.split(":", 2)[2], message_id)
+    elif admin and data.startswith("a:do_remove_vps:"):
+        clear_waiting_input(tg_id)
+        do_remove_vps(chat_id, data.split(":", 2)[2], message_id)
     elif admin and data.startswith("a:vps:"):
         clear_waiting_input(tg_id)
         admin_vps(chat_id, data.split(":", 2)[2], message_id)

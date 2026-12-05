@@ -1165,7 +1165,7 @@ tg_prune_offline_reports() {
 
 tg_disable_menu() {
   clear
-  print_rect_title "停用或卸载 TG Bot" 48
+  print_rect_title "卸载 TG Bot" 48
   echo -e "  ${C}1.${NC} ${UI_TXT}仅停用（保留配置与用户绑定）${NC}"
   echo -e "  ${R}2.${NC} ${UI_TXT}彻底卸载（清空全部 TG 配置）${NC}"
   echo -e "  ${D}0. 返回${NC}"
@@ -1284,7 +1284,7 @@ telegram_bot_manager_menu() {
       echo -e "  ${C}1.${NC} ${UI_TXT}${opt1_label}${NC}"
       echo -e "  ${C}2.${NC} ${UI_TXT}生成用户查流量链接${NC}"
       echo -e "  ${C}3.${NC} ${UI_TXT}给管理员发测试消息${NC}"
-      echo -e "  ${R}4.${NC} ${UI_TXT}停用或卸载 TG Bot${NC}"
+      echo -e "  ${R}4.${NC} ${UI_TXT}卸载 TG Bot${NC}"
       echo -e "  ${D}0. 返回${NC}"
       echo ""
       read -r -p "  请选择操作（回车返回）: " act
