@@ -1016,7 +1016,7 @@ singbox_status_summary() {
   fi
 }
 
-# 主界面轻量概览：零网络请求，纯本地单行彩色状态摘要
+# 主界面轻量概览：零网络请求，4 行等宽状态圆点对齐摘要（严格贴合 56 列顶栏）
 singbox_dashboard_summary() {
   local _status _version="" _state
   case "$INIT_SYSTEM" in
@@ -1068,41 +1068,50 @@ singbox_dashboard_summary() {
     )
   fi
 
-  local warp_seg="" tg_seg=""
-  if [ -s "$META_FILE" ] && has_cmd jq; then
-    read -r w_mode w_cnt < <(
-      jq -r '[(.warp.mode // "off"), ((.warp.rules // []) | length | tostring)] | @tsv' "$META_FILE" 2>/dev/null || printf 'off\t0\n'
-    )
-    if [ "$w_mode" = "all" ]; then
-      warp_seg=" ${D}·${NC} ${G}WARP 全局${NC}"
-    elif [ "$w_mode" = "rules" ] && [ "${w_cnt:-0}" -gt 0 ]; then
-      warp_seg=" ${D}·${NC} ${G}WARP ${w_cnt}条${NC}"
-    fi
-  fi
-  if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
-    read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
-    if [ "$tg_en" = "true" ]; then
-      case "$tg_role" in
-        center) tg_seg=" ${D}·${NC} ${G}TG 中心${NC}" ;;
-        agent)  tg_seg=" ${D}·${NC} ${G}TG 节点${NC}" ;;
-        *)      tg_seg=" ${D}·${NC} ${G}TG 已开${NC}" ;;
-      esac
-    fi
-  fi
-
-  local ver_txt
+  local ver_txt res_dot warp_val tg_val
   if [ -z "$_version" ]; then
     ver_txt="${Y}(未安装 sing-box)${NC}"
   else
     ver_txt="${D}v${_version}${NC}"
   fi
 
-  printf '  %b %b   %b节点%b %b%s%b %b·%b %b中转%b %b%s%b %b·%b %b用户%b %b%s%b%b%b\n' \
-    "$_status" "$ver_txt" \
-    "$D" "$NC" "$C" "${node_cnt:-0}" "$NC" \
-    "$D" "$NC" "$D" "$NC" "$B" "${relay_cnt:-0}" "$NC" \
-    "$D" "$NC" "$D" "$NC" "$W" "${user_cnt:-0}" "$NC" \
-    "$warp_seg" "$tg_seg"
+  if [ "${node_cnt:-0}" -gt 0 ]; then
+    res_dot="${G}●${NC}"
+  else
+    res_dot="${D}○${NC}"
+  fi
+
+  warp_val="${D}○ 未启用${NC}"
+  if [ -s "$META_FILE" ] && has_cmd jq; then
+    read -r w_mode w_cnt < <(
+      jq -r '[(.warp.mode // "off"), ((.warp.rules // []) | length | tostring)] | @tsv' "$META_FILE" 2>/dev/null || printf 'off\t0\n'
+    )
+    if [ "$w_mode" = "all" ]; then
+      warp_val="${G}● 已启用${NC}  ${C}全局${NC}"
+    elif [ "$w_mode" = "rules" ] && [ "${w_cnt:-0}" -gt 0 ]; then
+      warp_val="${G}● 已启用${NC}  ${C}${w_cnt}条${NC}"
+    fi
+  fi
+
+  tg_val="${D}○ 未启用${NC}"
+  if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq; then
+    read -r tg_en tg_role < <(jq -r '[(.enabled // false | tostring), (.role // "")] | @tsv' "$TG_CONFIG_FILE" 2>/dev/null || printf 'false\t\n')
+    local _tg_role_txt=""
+    case "$tg_role" in
+      center) _tg_role_txt="主控机" ;;
+      agent)  _tg_role_txt="被控机" ;;
+    esac
+    if [ "$tg_en" = "true" ]; then
+      tg_val="${G}● 已启用${NC}${_tg_role_txt:+  ${W}${_tg_role_txt}${NC}}"
+    elif [ -n "$_tg_role_txt" ]; then
+      tg_val="${Y}○ 已停用${NC}  ${D}${_tg_role_txt}${NC}"
+    fi
+  fi
+
+  ui_kv_line "运行状态" "${_status}  ${ver_txt}" 10
+  ui_kv_line "资源概览" "${res_dot} ${D}节点${NC}${C}${node_cnt:-0}${NC} ${D}·${NC} ${D}中转${NC}${B}${relay_cnt:-0}${NC} ${D}·${NC} ${D}用户${NC}${W}${user_cnt:-0}${NC}" 10
+  ui_kv_line "WARP分流" "$warp_val" 10
+  ui_kv_line "TG Bot" "$tg_val" 10
 }
 
 singbox_restart() {

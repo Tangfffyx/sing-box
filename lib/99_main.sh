@@ -37,14 +37,9 @@ main_menu() {
   while true; do
     clear
     print_rect_title "SING-BOX 管理脚本 v${SCRIPT_VERSION}" 56
-    local _dash_line _dash_w
-    _dash_line="$(singbox_dashboard_summary)"
-    _dash_w="$(text_display_width "$_dash_line")"
-    _dash_w=$((_dash_w - 2))
-    [ "$_dash_w" -lt 56 ] && _dash_w=56
-    ui_thin_hr "$_dash_w"
-    printf '%s\n' "$_dash_line"
-    ui_thin_hr "$_dash_w"
+    ui_thin_hr 56
+    singbox_dashboard_summary
+    ui_thin_hr 56
 
     # 计算状态角标
     local user_badge="" install_badge=""
