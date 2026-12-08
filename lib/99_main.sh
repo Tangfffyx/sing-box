@@ -128,4 +128,13 @@ if [[ "${1:-}" == "--refresh-tg-center" ]]; then
   exit 0
 fi
 
+# 更新脚本后同步刷新订阅服务程序（仅已开启时生效，无交互）。
+if [[ "${1:-}" == "--refresh-subscription" ]]; then
+  if sub_service_installed; then
+    sub_install_service
+    exit $?
+  fi
+  exit 0
+fi
+
 main_menu

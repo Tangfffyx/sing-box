@@ -9,7 +9,7 @@
 
 _install_core_deps_quiet() {
   local _PKG_INSTALL_QUIET=1
-  local -a pkgs=(curl jq openssl tar) missing=()
+  local -a pkgs=(curl jq openssl tar python3) missing=()
   case "$PKG_MANAGER" in
     apt) pkgs+=(ca-certificates gnupg gzip util-linux) ;;
     apk) pkgs+=(ca-certificates gcompat flock) ;;
@@ -254,6 +254,10 @@ ensure_local_script_entrypoint_once() {
      && jq -e '.enabled == true and .role == "center"' "$TG_CONFIG_FILE" >/dev/null 2>&1; then
     tg_install_center_service >/dev/null 2>&1 || true
   fi
+  # 订阅服务已开启时同步刷新订阅程序
+  if sub_service_installed; then
+    sub_install_service >/dev/null 2>&1 || true
+  fi
 }
 
 # 独立原子更新管理脚本（临时文件下载 + 语法校验 + 备份旧版 + 原子切换，不影响运行中的 sing-box）
@@ -308,6 +312,10 @@ update_management_script() {
      && jq -e '.enabled == true and .role == "center"' "$TG_CONFIG_FILE" >/dev/null 2>&1; then
     run_with_spinner "正在同步刷新 TG 主控机器人..." bash "$SB_TARGET_SCRIPT" --refresh-tg-center \
       || warn "TG 主控机器人自动刷新失败，可稍后进入「Telegram Bot → 修改主控机设置」手动刷新。"
+  fi
+  if sub_service_installed; then
+    run_with_spinner "正在同步刷新订阅服务..." bash "$SB_TARGET_SCRIPT" --refresh-subscription \
+      || warn "订阅服务自动刷新失败，进入「导出配置」时会自动重试。"
   fi
   ok "管理脚本已更新为 v${remote_ver}（旧版备份在 ${SB_TARGET_SCRIPT}.bak）。"
   say "下次输入 s 将使用新版本脚本，运行中的节点不受影响。"
@@ -487,6 +495,7 @@ remove_daily_maintenance_cron() { _remove_cron_job "$DAILY_MAINTENANCE_CRON_MARK
 # 统一后台守护任务（每 3 分钟一次）：先执行所有瞬时任务（结算/日志/24h版本检测），最后进入 TG 长轮询待命
 periodic_sync_run() {
   user_watch_run || true
+  sub_refresh_if_enabled >/dev/null 2>&1 || true
   maintain_logs || true
   refresh_upstream_tag_cache_if_stale >/dev/null 2>&1 || true
   tg_agent_sync || true
@@ -808,6 +817,8 @@ install_or_update_singbox() {
 
   ensure_sb_shortcut || true
   ensure_user_manager_ready || warn "用户数据初始化未完成，进入用户管理时会自动重试。"
+  run_with_spinner "正在开启订阅服务..." sub_install_service \
+    || warn "订阅服务开启失败，进入「导出配置」时会自动重试。"
   install_periodic_sync_cron || warn "后台定时任务未能自动写入，稍后可在「更新与卸载」中修复。"
   remove_daily_maintenance_cron || true
   remove_user_watch_cron || true
@@ -1223,6 +1234,7 @@ _uninstall_core_runtime() {
   remove_upstream_refresh_cron || true
   rm -f "$UPSTREAM_TAG_CACHE_FILE" >/dev/null 2>&1 || true
   tg_stop_center_service || true
+  sub_stop_service || true
   if [ "$keep_data" = "1" ]; then
     tg_mark_disabled_keep_config || true
   fi

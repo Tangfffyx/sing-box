@@ -315,7 +315,7 @@ export_single_node_after_install() {
     | ($in.users // [])[0]? // {}
     | [
         ($in.tag // ""), $proto, (($in.listen_port // 0) | tostring),
-        ($in.tls.server_name // "www.icloud.com"), ($in.transport.path // "/"),
+        ($in.tls.server_name // "www.icloud.com"), (if ($in.transport | type) == "object" then $in.transport.path else null end // "/"),
         ($in.tls.reality.short_id[0] // ""), ($in.method // "2022-blake3-aes-128-gcm"),
         ($in.password // ""), ($in.obfs.type // ""), ($in.obfs.password // ""),
         (.name // .username // ""), (.uuid // ""), (.password // ""), (.flow // "xtls-rprx-vision")
@@ -362,6 +362,18 @@ export_nodes_after_install() {
     rm -f "$qr_tmp" "$body_tmp" >/dev/null 2>&1 || true
   }
   trap '_after_install_cleanup; trap - RETURN' RETURN
+
+  # 管理员订阅链接：放在最上面，二维码页排第一
+  local sub_url=""
+  ensure_public_ip_cached 0
+  sub_url="$(sub_url_for_user admin || true)"
+  if [ -n "$sub_url" ]; then
+    {
+      echo -e "\n  ${C}▸ 订阅链接${NC}"
+      echo -e "    ${G}${sub_url}${NC}"
+    } >> "$body_tmp"
+    printf '0\x01%s\x01%s\n' "订阅链接" "$sub_url" >> "$qr_tmp"
+  fi
 
   for k in "${keys[@]}"; do
     export_single_node_after_install "$json" "$k" "$meta_json" "$qr_tmp" >> "$body_tmp" || true
@@ -506,6 +518,19 @@ export_configs() {
       printf '%s\x01%s\x01%s\n' "$qr_seq" "$label" "$uri" >> "$qr_idx_file"
     }
 
+    # 订阅链接：放在最上面，二维码页排第一
+    if [ -n "$filter_user" ]; then
+      local sub_url=""
+      sub_url="$(sub_url_for_user "$filter_user" || true)"
+      echo -e "\n  ${C}▸ 订阅链接${NC}"
+      if [ -n "$sub_url" ]; then
+        echo -e "    ${G}${sub_url}${NC}"
+        _register_qr_entry "订阅链接" "$sub_url"
+      else
+        echo -e "    ${Y}! 订阅服务暂未开启成功，稍后重新进入本页会自动重试。${NC}"
+      fi
+    fi
+
     # 单次 jq 展开全部 inbound × user，减少高频子进程 fork
     while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do
       [ -z "$name" ] && continue
@@ -568,7 +593,7 @@ export_configs() {
             $proto,
             (($in.listen_port // 0) | tostring),
             ($in.tls.server_name // "www.icloud.com"),
-            ($in.transport.path // "/"),
+            (if ($in.transport | type) == "object" then $in.transport.path else null end // "/"),
             ($in.tls.reality.short_id[0] // ""),
             ($in.method // "2022-blake3-aes-128-gcm"),
             ($in.password // ""),

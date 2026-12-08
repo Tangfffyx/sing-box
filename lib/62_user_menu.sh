@@ -758,6 +758,7 @@ user_manage_single() {
     echo -e "  ${C}5.${NC} ${UI_TXT}修正流量${NC}"
     echo -e "  ${C}6.${NC} ${UI_TXT}一键续期${NC}"
     echo -e "  ${C}7.${NC} ${UI_TXT}导出配置${NC}"
+    echo -e "  ${C}8.${NC} ${UI_TXT}重置订阅${NC}"
     echo -e "  ${D}0. 返回${NC}"
     echo ""
     read -r -p "  请选择操作（回车返回）: " act
@@ -861,6 +862,14 @@ user_manage_single() {
         ;;
       7)
         export_configs "$username" || true
+        ;;
+      8)
+        ask_confirm_yn "  重置后旧订阅链接立即失效，确认重置 ${username} 的订阅吗？[y/N]: " || continue
+        if run_with_spinner "正在重置订阅链接..." sub_reset_token "$username"; then
+          ui_flash_ok "订阅链接已重置，旧链接已失效，新链接可在「导出配置」中查看。"
+        else
+          pause
+        fi
         ;;
       0|q|Q|"") return 0 ;;
       *) warn "无效输入：$act"; sleep 1 ;;
