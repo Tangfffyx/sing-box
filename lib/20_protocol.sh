@@ -477,6 +477,36 @@ build_hysteria2_inbound() {
   '
 }
 
+# mieru：免证书、走 TCP（QX 只支持 TCP）；不设流量模式与强制用户提示，客户端兼容面最广。
+build_mieru_inbound() {
+  local port="$1" pass="${2:-}"
+  local entry_key
+  entry_key="$(entry_key_from_parts mieru "$port")"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
+  jq -n --arg tag "$entry_key" --arg pass "$pass" --argjson port "$port" '
+    {
+      "type":"mieru",
+      "tag":$tag,
+      "listen":"::",
+      "listen_port":$port,
+      "transport":"TCP",
+      "users":[{"name":$tag,"password":$pass}]
+    }
+  '
+}
+
+# 当前 sing-box 是否内置 mieru（旧版本没有）：用 sing-box check 校验一个最小 mieru 配置
+singbox_supports_mieru() {
+  local bin="${1:-$SINGBOX_BIN}" tmp rc
+  [ -x "$bin" ] || return 1
+  tmp="$(mktemp /tmp/sb-mieru-check.XXXXXX)" || return 1
+  printf '%s' '{"inbounds":[{"type":"mieru","tag":"mieru-check","listen":"127.0.0.1","listen_port":1,"transport":"TCP","users":[{"name":"check","password":"check"}]}]}' > "$tmp"
+  "$bin" check -c "$tmp" >/dev/null 2>&1
+  rc=$?
+  rm -f "$tmp"
+  return "$rc"
+}
+
 build_socks_inbound() {
   local port="$1" password="${2:-}"
   local entry_key
@@ -513,7 +543,7 @@ build_user_object_from_inbound() {
     shadowsocks)
       jq -n --arg name "$full_name" --arg pass "$(random_b64_password 16)" '{name:$name,password:$pass}'
       ;;
-    anytls|trojan|hysteria2)
+    anytls|trojan|hysteria2|mieru)
       jq -n --arg name "$full_name" --arg pass "$(random_url_safe_password 16)" '{name:$name,password:$pass}'
       ;;
     tuic)

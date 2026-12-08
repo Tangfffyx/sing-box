@@ -20,6 +20,7 @@ echo "$pair"|awk '/PublicKey/ {print $2}' > "$out/public.key"
   build_vmess_ws_inbound "$((base+6))" 127.0.0.1 /fixture
   build_vless_ws_inbound "$((base+7))" 127.0.0.1 /fixture
   build_tuic_inbound "$((base+8))" localhost
+  if singbox_supports_mieru "$(command -v sing-box)"; then build_mieru_inbound "$((base+13))"; fi
 } | jq -s --arg crt "$out/cert.pem" --arg key "$out/key.pem" --argjson handshake "$((base+11))" '
  map(.listen="127.0.0.1" | if .tls.certificate_path? then .tls.certificate_path=$crt | .tls.key_path=$key else . end
  | if .tls.reality? then .tls.reality.handshake={server:"127.0.0.1",server_port:$handshake} else . end)

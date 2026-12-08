@@ -16,7 +16,7 @@
 set -Eeuo pipefail
 
 # -------------------- 版本 --------------------
-SCRIPT_VERSION="8.0.2"
+SCRIPT_VERSION="8.0.3"
 
 # -------------------- 路径常量 --------------------
 CONFIG_FILE="/etc/sing-box/config.json"
@@ -329,9 +329,9 @@ table_print_row() {
 # 协议注册表 — 所有协议定义的唯一权威来源
 # 新增协议：只需在此注册 + 写 builder + 写 exporter
 # ====================================================
-SUPPORTED_PROTOCOLS=(anytls hysteria2 vless-reality shadowsocks tuic trojan socks vmess-ws vless-ws)
+SUPPORTED_PROTOCOLS=(anytls hysteria2 vless-reality mieru shadowsocks tuic trojan socks vmess-ws vless-ws)
 # 安装菜单对外展示的可安装协议（vmess-ws / vless-ws 暂缓，保留在 SUPPORTED_PROTOCOLS 中以兼容已有老节点）
-INSTALLABLE_PROTOCOLS=(anytls hysteria2 vless-reality shadowsocks tuic trojan socks)
+INSTALLABLE_PROTOCOLS=(anytls hysteria2 vless-reality mieru shadowsocks tuic trojan socks)
 
 declare -A PROTO_PREFIX=(
   [vless-reality]=reality
@@ -342,6 +342,7 @@ declare -A PROTO_PREFIX=(
   [vmess-ws]=vmess-ws
   [vless-ws]=vless-ws
   [tuic]=tuic
+  [mieru]=mieru
   [socks]=socks
 )
 
@@ -352,6 +353,7 @@ declare -A PROTO_DESC=(
   [shadowsocks]="SS2022，简单高速"
   [tuic]="QUIC 低延迟 UDP"
   [trojan]="经典 TLS，兼容性好"
+  [mieru]="免证书，抗主动探测"
   [socks]="仅推荐落地机安装，供中转对接"
   [vmess-ws]="配合 CDN 使用"
   [vless-ws]="配合 CDN 使用"
@@ -372,6 +374,7 @@ declare -A PROTO_TRANSPORT=(
   [vmess-ws]=tcp
   [vless-ws]=tcp
   [tuic]=udp
+  [mieru]=tcp
   [socks]=tcp
 )
 
@@ -410,6 +413,7 @@ def detect_protocol:
   elif .type == "vmess" and ((.transport.type // "") == "ws") then "vmess-ws"
   elif .type == "vless" and ((.transport.type // "") == "ws") then "vless-ws"
   elif .type == "tuic" then "tuic"
+  elif .type == "mieru" then "mieru"
   elif .type == "socks" then "socks"
   else ""
   end;
@@ -437,12 +441,13 @@ def protocol_sort_index($tag):
   if ($tag | startswith("anytls-")) then 0
   elif ($tag | startswith("hy2-")) then 1
   elif ($tag | startswith("reality-")) then 2
-  elif ($tag | startswith("ss-")) then 3
-  elif ($tag | startswith("tuic-")) then 4
-  elif ($tag | startswith("trojan-")) then 5
-  elif ($tag | startswith("socks-")) then 6
-  elif ($tag | startswith("vmess-ws-")) then 7
-  elif ($tag | startswith("vless-ws-")) then 8
+  elif ($tag | startswith("mieru-")) then 3
+  elif ($tag | startswith("ss-")) then 4
+  elif ($tag | startswith("tuic-")) then 5
+  elif ($tag | startswith("trojan-")) then 6
+  elif ($tag | startswith("socks-")) then 7
+  elif ($tag | startswith("vmess-ws-")) then 8
+  elif ($tag | startswith("vless-ws-")) then 9
   else 99
   end;
 '
@@ -2306,6 +2311,36 @@ build_hysteria2_inbound() {
   '
 }
 
+# mieru：免证书、走 TCP（QX 只支持 TCP）；不设流量模式与强制用户提示，客户端兼容面最广。
+build_mieru_inbound() {
+  local port="$1" pass="${2:-}"
+  local entry_key
+  entry_key="$(entry_key_from_parts mieru "$port")"
+  [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
+  jq -n --arg tag "$entry_key" --arg pass "$pass" --argjson port "$port" '
+    {
+      "type":"mieru",
+      "tag":$tag,
+      "listen":"::",
+      "listen_port":$port,
+      "transport":"TCP",
+      "users":[{"name":$tag,"password":$pass}]
+    }
+  '
+}
+
+# 当前 sing-box 是否内置 mieru（旧版本没有）：用 sing-box check 校验一个最小 mieru 配置
+singbox_supports_mieru() {
+  local bin="${1:-$SINGBOX_BIN}" tmp rc
+  [ -x "$bin" ] || return 1
+  tmp="$(mktemp /tmp/sb-mieru-check.XXXXXX)" || return 1
+  printf '%s' '{"inbounds":[{"type":"mieru","tag":"mieru-check","listen":"127.0.0.1","listen_port":1,"transport":"TCP","users":[{"name":"check","password":"check"}]}]}' > "$tmp"
+  "$bin" check -c "$tmp" >/dev/null 2>&1
+  rc=$?
+  rm -f "$tmp"
+  return "$rc"
+}
+
 build_socks_inbound() {
   local port="$1" password="${2:-}"
   local entry_key
@@ -2342,7 +2377,7 @@ build_user_object_from_inbound() {
     shadowsocks)
       jq -n --arg name "$full_name" --arg pass "$(random_b64_password 16)" '{name:$name,password:$pass}'
       ;;
-    anytls|trojan|hysteria2)
+    anytls|trojan|hysteria2|mieru)
       jq -n --arg name "$full_name" --arg pass "$(random_url_safe_password 16)" '{name:$name,password:$pass}'
       ;;
     tuic)
@@ -10184,6 +10219,15 @@ build_v2rayn_hysteria2_link() {
     "$(url_encode "$password")" "$server" "$port" "$query" "$(url_encode "$name")"
 }
 
+# mieru 作者定义的"简单分享链接"：mierus://用户名:密码@地址?profile=&port=&protocol=
+# 用户名含 @（如 hann@mieru-80），必须编码；profile 用节点名，导入后一眼认得出。
+build_mierus_link() {
+  local server="$1" port="$2" username="$3" password="$4" name="$5"
+  printf 'mierus://%s:%s@%s?profile=%s&port=%s&protocol=TCP' \
+    "$(url_encode "$username")" "$(url_encode "$password")" "$server" \
+    "$(url_encode "$name")" "$port"
+}
+
 # 从 meta 取某 hy2 节点的跳跃范围 "42310-45545"，没有返回空。
 hy2_export_hop_range() {
   local tag="$1" meta_json="${2:-}"
@@ -10325,6 +10369,13 @@ _export_build_node_lines() {
       [ -z "$pass" ] && return 1
       _EXP_LINK="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$out_name")"
       _EXP_CLASH="- {name: \"${out_name}\", type: tuic, server: \"${ip}\", port: ${port}, uuid: \"${uuid}\", password: \"${pass}\", alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: \"${sni}\"}"
+      ;;
+    mieru)
+      [ -z "$out_name" ] && return 1
+      [ -z "$pass" ] && return 1
+      _EXP_LINK="$(build_mierus_link "$host_fmt" "$port" "$out_name" "$pass" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: mieru, server: \"${ip}\", port: ${port}, transport: TCP, udp: true, username: \"${out_name}\", password: \"${pass}\"}"
+      _EXP_QX="mieru=${host_fmt}:${port}, username=${out_name}, password=${pass}, fast-open=false, udp-relay=true, udp-over-tcp=true, tag=${out_name}"
       ;;
     socks)
       [ -z "$out_name" ] && return 1
@@ -11660,7 +11711,7 @@ install_candidate_singbox() {
   return 1
 }
 
-# ---------- 轻量自动校时（仅在安装 SS2022/VMess 时调用） ----------
+# ---------- 轻量自动校时（仅在安装 SS2022/mieru/VMess 时调用） ----------
 
 # 将 RFC 2822 HTTP Date（如 "Mon, 30 Nov 2026 09:10:11 GMT"）转成 "YYYY-MM-DD HH:MM:SS" 和 UTC epoch
 # 兼容 GNU coreutils、Alpine BusyBox 和 macOS，不依赖 GNU date -d 解析英文月份
@@ -12174,7 +12225,7 @@ protocol_preferred_ports() {
     anytls|hysteria2|vless-reality|tuic|trojan)
       echo "443 8443 2053 2083 2087 2096"
       ;;
-    shadowsocks)
+    shadowsocks|mieru)
       echo "80 8080 8880 2052 2082 2086 2095"
       ;;
     socks)
@@ -12560,6 +12611,33 @@ protocol_install_menu() {
           pass="$user_pass"
         fi
         param_echo "Method" "$method"
+        param_echo "Password" "$pass"
+        install_append_inbound "$entry_key" "$inbound"
+        ;;
+      mieru)
+        if ! singbox_supports_mieru; then
+          err "当前 sing-box 版本还不支持 mieru，请先在「更新与卸载」中更新 sing-box。"
+          pause; return 0
+        fi
+        # mieru 用系统时间生成密钥，对时间敏感，自动校准时间
+        ensure_system_time_accurate_lightweight "mieru" || true
+        if [ "$install_mode" = "fast" ]; then
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" mieru 80)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
+          entry_key="$(entry_key_from_parts mieru "$port")"
+          pass=""
+          say "极速配置 mieru：端口 ${port}"
+        else
+          install_pick_port mieru "mieru 监听端口 (默认: 80): " "80" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        fi
+        inbound="$(build_mieru_inbound "$port" "$pass")"
+        username="$(echo "$inbound" | jq -r '.users[0].name // empty')"
+        pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
+        param_echo "Username" "$username"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
         ;;

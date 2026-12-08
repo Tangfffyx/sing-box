@@ -3,13 +3,13 @@
 import contextlib, functools, http.server, json, os, pathlib, socket, struct, subprocess, sys, tempfile, threading, time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CORE = os.environ.get('SB_TEST_CORE', '/usr/local/bin/sing-box')
-PROTOCOLS = ['reality', 'anytls', 'hysteria2', 'shadowsocks', 'socks', 'trojan', 'vmess-ws', 'vless-ws', 'tuic']
+PROTOCOLS = ['reality', 'anytls', 'hysteria2', 'shadowsocks', 'socks', 'trojan', 'vmess-ws', 'vless-ws', 'tuic', 'mieru']  # mieru 仅在内核支持时生成
 
 def free_base():
     for base in range(32000, 54000, 37):
         sockets = []
         try:
-            for port in range(base, base+13):
+            for port in range(base, base+14):
                 for kind in [socket.SOCK_STREAM, socket.SOCK_DGRAM]:
                     s = socket.socket(socket.AF_INET, kind); sockets.append(s); s.bind(('127.0.0.1', port))
             return base
@@ -41,6 +41,7 @@ def outbound(ib, public):
     if ib['type'] == 'shadowsocks':
         out.update(method=ib['method'], password=ib['password']+':'+user['password'])
     if ib['type'] == 'vmess': out.update(security='auto', alter_id=0)
+    if ib['type'] == 'mieru': out.update(username=user['name'])
     if 'transport' in ib: out['transport'] = ib['transport']
     if 'tls' in ib:
         out['tls'] = {'enabled':True, 'server_name':'localhost', 'insecure':True}

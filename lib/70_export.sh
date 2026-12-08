@@ -110,6 +110,15 @@ build_v2rayn_hysteria2_link() {
     "$(url_encode "$password")" "$server" "$port" "$query" "$(url_encode "$name")"
 }
 
+# mieru 作者定义的"简单分享链接"：mierus://用户名:密码@地址?profile=&port=&protocol=
+# 用户名含 @（如 hann@mieru-80），必须编码；profile 用节点名，导入后一眼认得出。
+build_mierus_link() {
+  local server="$1" port="$2" username="$3" password="$4" name="$5"
+  printf 'mierus://%s:%s@%s?profile=%s&port=%s&protocol=TCP' \
+    "$(url_encode "$username")" "$(url_encode "$password")" "$server" \
+    "$(url_encode "$name")" "$port"
+}
+
 # 从 meta 取某 hy2 节点的跳跃范围 "42310-45545"，没有返回空。
 hy2_export_hop_range() {
   local tag="$1" meta_json="${2:-}"
@@ -251,6 +260,13 @@ _export_build_node_lines() {
       [ -z "$pass" ] && return 1
       _EXP_LINK="$(build_v2rayn_tuic_link "$host_fmt" "$port" "$uuid" "$pass" "$sni" "$out_name")"
       _EXP_CLASH="- {name: \"${out_name}\", type: tuic, server: \"${ip}\", port: ${port}, uuid: \"${uuid}\", password: \"${pass}\", alpn: [h3], disable-sni: false, reduce-rtt: false, udp-relay-mode: native, congestion-controller: bbr, skip-cert-verify: true, sni: \"${sni}\"}"
+      ;;
+    mieru)
+      [ -z "$out_name" ] && return 1
+      [ -z "$pass" ] && return 1
+      _EXP_LINK="$(build_mierus_link "$host_fmt" "$port" "$out_name" "$pass" "$out_name")"
+      _EXP_CLASH="- {name: \"${out_name}\", type: mieru, server: \"${ip}\", port: ${port}, transport: TCP, udp: true, username: \"${out_name}\", password: \"${pass}\"}"
+      _EXP_QX="mieru=${host_fmt}:${port}, username=${out_name}, password=${pass}, fast-open=false, udp-relay=true, udp-over-tcp=true, tag=${out_name}"
       ;;
     socks)
       [ -z "$out_name" ] && return 1

@@ -922,7 +922,7 @@ install_candidate_singbox() {
   return 1
 }
 
-# ---------- 轻量自动校时（仅在安装 SS2022/VMess 时调用） ----------
+# ---------- 轻量自动校时（仅在安装 SS2022/mieru/VMess 时调用） ----------
 
 # 将 RFC 2822 HTTP Date（如 "Mon, 30 Nov 2026 09:10:11 GMT"）转成 "YYYY-MM-DD HH:MM:SS" 和 UTC epoch
 # 兼容 GNU coreutils、Alpine BusyBox 和 macOS，不依赖 GNU date -d 解析英文月份

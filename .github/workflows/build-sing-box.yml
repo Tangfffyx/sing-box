@@ -1,4 +1,4 @@
-name: Build sing-box with v2ray api
+name: Build sing-box with v2ray api and mieru
 
 on:
   workflow_dispatch:
@@ -67,6 +67,31 @@ jobs:
           cache: true
           cache-dependency-path: sing-box-src/go.sum
 
+      # 在官方源码上套用 enfein/mbox 的 mieru 支持：
+      # 作者的改动 = mbox 最新正式标签 相对 同名官方标签 的差异；只取代码文件，依赖清单按作者所用 mieru 版本重新补齐。
+      # 套不上（官方大改）就让本次编译失败、不发布新版，用户继续用上一版。
+      - name: Apply mieru support from enfein/mbox
+        if: steps.current.outputs.should_build == 'true'
+        id: mieru
+        run: |
+          cd sing-box-src
+          mbox_tag=$(curl -fsSL https://api.github.com/repos/enfein/mbox/releases/latest | jq -r '.tag_name // empty')
+          test -n "$mbox_tag"
+          git fetch --no-tags https://github.com/enfein/mbox.git "refs/tags/${mbox_tag}:refs/mbox/${mbox_tag}"
+          git rev-parse --verify "refs/tags/${mbox_tag}" >/dev/null
+          git diff "refs/tags/${mbox_tag}" "refs/mbox/${mbox_tag}" -- . \
+            ':(exclude)go.mod' ':(exclude)go.sum' ':(exclude)docs' ':(exclude).github' ':(exclude)README.md' \
+            > ../mieru.patch
+          test -s ../mieru.patch
+          git apply ../mieru.patch
+          mieru_ver=$(git show "refs/mbox/${mbox_tag}:go.mod" | awk '$1 == "github.com/enfein/mieru/v3" {print $2; exit}')
+          test -n "$mieru_ver"
+          go get "github.com/enfein/mieru/v3@${mieru_ver}"
+          go mod tidy
+          echo "mbox_tag=$mbox_tag" >> "$GITHUB_OUTPUT"
+          echo "mieru_ver=$mieru_ver" >> "$GITHUB_OUTPUT"
+          echo "Applied mieru patch from enfein/mbox ${mbox_tag} (mieru ${mieru_ver})"
+
       - name: Prepare build tags and ldflags
         if: steps.current.outputs.should_build == 'true'
         id: meta
@@ -124,6 +149,8 @@ jobs:
           dist/linux-amd64/sing-box version
           dist/linux-amd64/sing-box version | grep "${{ steps.latest.outputs.version }}"
           dist/linux-amd64/sing-box version | grep with_v2ray_api
+          printf '%s' '{"inbounds":[{"type":"mieru","tag":"mieru-check","listen":"127.0.0.1","listen_port":1,"transport":"TCP","users":[{"name":"check","password":"check"}]}]}' > mieru-check.json
+          dist/linux-amd64/sing-box check -c mieru-check.json
 
       - name: Verify all binaries exist
         if: steps.current.outputs.should_build == 'true'
@@ -165,6 +192,6 @@ jobs:
             release-files/sha256sum.txt \
             --repo "${{ github.repository }}" \
             --title "$tag" \
-            --notes "Auto-built sing-box with with_v2ray_api and with_naive_outbound"
+            --notes "Auto-built sing-box with with_v2ray_api, with_naive_outbound and mieru (from enfein/mbox ${{ steps.mieru.outputs.mbox_tag }}, mieru ${{ steps.mieru.outputs.mieru_ver }})"
 
       # 保留历史 release/tag，供指定版本安装与故障回退。

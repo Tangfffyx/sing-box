@@ -7,7 +7,7 @@
 set -Eeuo pipefail
 
 # -------------------- 版本 --------------------
-SCRIPT_VERSION="8.0.2"
+SCRIPT_VERSION="8.0.3"
 
 # -------------------- 路径常量 --------------------
 CONFIG_FILE="/etc/sing-box/config.json"
@@ -320,9 +320,9 @@ table_print_row() {
 # 协议注册表 — 所有协议定义的唯一权威来源
 # 新增协议：只需在此注册 + 写 builder + 写 exporter
 # ====================================================
-SUPPORTED_PROTOCOLS=(anytls hysteria2 vless-reality shadowsocks tuic trojan socks vmess-ws vless-ws)
+SUPPORTED_PROTOCOLS=(anytls hysteria2 vless-reality mieru shadowsocks tuic trojan socks vmess-ws vless-ws)
 # 安装菜单对外展示的可安装协议（vmess-ws / vless-ws 暂缓，保留在 SUPPORTED_PROTOCOLS 中以兼容已有老节点）
-INSTALLABLE_PROTOCOLS=(anytls hysteria2 vless-reality shadowsocks tuic trojan socks)
+INSTALLABLE_PROTOCOLS=(anytls hysteria2 vless-reality mieru shadowsocks tuic trojan socks)
 
 declare -A PROTO_PREFIX=(
   [vless-reality]=reality
@@ -333,6 +333,7 @@ declare -A PROTO_PREFIX=(
   [vmess-ws]=vmess-ws
   [vless-ws]=vless-ws
   [tuic]=tuic
+  [mieru]=mieru
   [socks]=socks
 )
 
@@ -343,6 +344,7 @@ declare -A PROTO_DESC=(
   [shadowsocks]="SS2022，简单高速"
   [tuic]="QUIC 低延迟 UDP"
   [trojan]="经典 TLS，兼容性好"
+  [mieru]="免证书，抗主动探测"
   [socks]="仅推荐落地机安装，供中转对接"
   [vmess-ws]="配合 CDN 使用"
   [vless-ws]="配合 CDN 使用"
@@ -363,6 +365,7 @@ declare -A PROTO_TRANSPORT=(
   [vmess-ws]=tcp
   [vless-ws]=tcp
   [tuic]=udp
+  [mieru]=tcp
   [socks]=tcp
 )
 
@@ -401,6 +404,7 @@ def detect_protocol:
   elif .type == "vmess" and ((.transport.type // "") == "ws") then "vmess-ws"
   elif .type == "vless" and ((.transport.type // "") == "ws") then "vless-ws"
   elif .type == "tuic" then "tuic"
+  elif .type == "mieru" then "mieru"
   elif .type == "socks" then "socks"
   else ""
   end;
@@ -428,12 +432,13 @@ def protocol_sort_index($tag):
   if ($tag | startswith("anytls-")) then 0
   elif ($tag | startswith("hy2-")) then 1
   elif ($tag | startswith("reality-")) then 2
-  elif ($tag | startswith("ss-")) then 3
-  elif ($tag | startswith("tuic-")) then 4
-  elif ($tag | startswith("trojan-")) then 5
-  elif ($tag | startswith("socks-")) then 6
-  elif ($tag | startswith("vmess-ws-")) then 7
-  elif ($tag | startswith("vless-ws-")) then 8
+  elif ($tag | startswith("mieru-")) then 3
+  elif ($tag | startswith("ss-")) then 4
+  elif ($tag | startswith("tuic-")) then 5
+  elif ($tag | startswith("trojan-")) then 6
+  elif ($tag | startswith("socks-")) then 7
+  elif ($tag | startswith("vmess-ws-")) then 8
+  elif ($tag | startswith("vless-ws-")) then 9
   else 99
   end;
 '

@@ -30,6 +30,17 @@ trojan_link="$(build_v2rayn_trojan_link "127.0.0.1" "443" "pass123" "www.bing.co
 tuic_link="$(build_v2rayn_tuic_link "127.0.0.1" "443" "11111111-1111-1111-1111-111111111111" "pass123" "www.bing.com" "tuic-443")"
 printf '%s\n' "$tuic_link" | grep -q 'udp_relay_mode=native'
 
+# mieru：简单分享链接对含 @ 的用户名编码；Clash 走 TCP+UDP；QX 关 TFO、UDP 走 TCP
+mieru_link="$(build_mierus_link "[2001:db8::1]" "80" "hann@mieru-80" "pass123" "hann@mieru-80")"
+[ "$mieru_link" = 'mierus://hann%40mieru-80:pass123@[2001:db8::1]?profile=hann%40mieru-80&port=80&protocol=TCP' ]
+_export_build_node_lines "mieru-80" "mieru" "80" "" "" "" "" "" "" "" "hann@mieru-80" "" "pass123" "" \
+  "1.2.3.4" "1.2.3.4" "example.com" "example.com" '{}'
+[ "$_EXP_LINK" = 'mierus://hann%40mieru-80:pass123@1.2.3.4?profile=hann%40mieru-80&port=80&protocol=TCP' ]
+[ "$_EXP_CLASH" = '- {name: "hann@mieru-80", type: mieru, server: "1.2.3.4", port: 80, transport: TCP, udp: true, username: "hann@mieru-80", password: "pass123"}' ]
+[ "$_EXP_QX" = 'mieru=1.2.3.4:80, username=hann@mieru-80, password=pass123, fast-open=false, udp-relay=true, udp-over-tcp=true, tag=hann@mieru-80' ]
+[ "$(build_mieru_inbound 80 pw | jq -c '{type,tag,transport,users}')" = '{"type":"mieru","tag":"mieru-80","transport":"TCP","users":[{"name":"mieru-80","password":"pw"}]}' ]
+[ "$(build_user_object_from_inbound '{"type":"mieru"}' 'hann@mieru-80' | jq -r 'keys|join(",")')" = "name,password" ]
+
 # SOCKS5 对接串对含 / 的存量密码进行 URL 编码，且解码还原一致
 socks_uri="$(build_socks_pairing_uri "127.0.0.1" "1080" "socks-1080" "p/w+1=2")"
 printf '%s\n' "$socks_uri" | grep -q '^socks5://socks-1080:p%2Fw%2B1%3D2@127.0.0.1:1080$'
@@ -52,4 +63,4 @@ admin_out="$(export_configs admin)"
 printf '%s\n' "$admin_out" | grep -q 'ss://'
 ! printf '%s\n' "$admin_out" | grep -q 'PUBLIC_KEY_MISSING'
 printf '%s\n' "$admin_out" | grep -q '缺少 Reality 公钥'
-echo 'PASS HY2 insecure=1, SOCKS5 URI encoding, admin export & missing Reality pubkey guard'
+echo 'PASS HY2 insecure=1, mieru export, SOCKS5 URI encoding, admin export & missing Reality pubkey guard'

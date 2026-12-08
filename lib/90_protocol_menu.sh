@@ -104,7 +104,7 @@ protocol_preferred_ports() {
     anytls|hysteria2|vless-reality|tuic|trojan)
       echo "443 8443 2053 2083 2087 2096"
       ;;
-    shadowsocks)
+    shadowsocks|mieru)
       echo "80 8080 8880 2052 2082 2086 2095"
       ;;
     socks)
@@ -490,6 +490,33 @@ protocol_install_menu() {
           pass="$user_pass"
         fi
         param_echo "Method" "$method"
+        param_echo "Password" "$pass"
+        install_append_inbound "$entry_key" "$inbound"
+        ;;
+      mieru)
+        if ! singbox_supports_mieru; then
+          err "当前 sing-box 版本还不支持 mieru，请先在「更新与卸载」中更新 sing-box。"
+          pause; return 0
+        fi
+        # mieru 用系统时间生成密钥，对时间敏感，自动校准时间
+        ensure_system_time_accurate_lightweight "mieru" || true
+        if [ "$install_mode" = "fast" ]; then
+          if ! port="$(auto_pick_free_port "$_INSTALL_JSON" mieru 80)"; then
+            err "未能自动找到空闲端口，请稍后重试或改用自定义参数手动指定端口。"
+            pause; return 0
+          fi
+          entry_key="$(entry_key_from_parts mieru "$port")"
+          pass=""
+          say "极速配置 mieru：端口 ${port}"
+        else
+          install_pick_port mieru "mieru 监听端口 (默认: 80): " "80" "已被同层协议占用" || { warn "已返回上一级。"; pause; return 0; }
+          port="$_INSTALL_PORT"; entry_key="$_INSTALL_ENTRY_KEY"
+          prompt_password_or_return "Password（回车随机生成）: " pass || { pause; return 0; }
+        fi
+        inbound="$(build_mieru_inbound "$port" "$pass")"
+        username="$(echo "$inbound" | jq -r '.users[0].name // empty')"
+        pass="$(echo "$inbound" | jq -r '.users[0].password // empty')"
+        param_echo "Username" "$username"
         param_echo "Password" "$pass"
         install_append_inbound "$entry_key" "$inbound"
         ;;

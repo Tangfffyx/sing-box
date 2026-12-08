@@ -454,9 +454,17 @@ test_v72_fixes() {
     cfg_ports='{"inbounds":[{"type":"anytls","tag":"anytls-443","listen_port":443},{"type":"vless","tag":"reality-8443","listen_port":8443,"tls":{"reality":{"enabled":true}}},{"type":"shadowsocks","tag":"ss-80","listen_port":80}],"outbounds":[],"route":{"rules":[]}}'
     [ "$(auto_pick_free_port "$cfg_ports" trojan 443)" = "2053" ]
     [ "$(auto_pick_free_port "$cfg_ports" shadowsocks 80)" = "8080" ]
+    # mieru 与 SS2022 共用 80 系：80 被 SS2022 占用时顺延到 8080
+    [ "$(auto_pick_free_port "$cfg_ports" mieru 80)" = "8080" ]
+    cfg_ports='{"inbounds":[{"type":"mieru","tag":"mieru-80","listen_port":80,"transport":"TCP"}],"outbounds":[],"route":{"rules":[]}}'
+    [ "$(auto_pick_free_port "$cfg_ports" shadowsocks 80)" = "8080" ]
+    [ "$(auto_pick_free_port "$cfg_ports" anytls 443)" = "443" ]
 
     # 5.5 INSTALLABLE_PROTOCOLS 隐藏 vmess-ws/vless-ws，SUPPORTED_PROTOCOLS 保留兼容
-    [ "${#INSTALLABLE_PROTOCOLS[@]}" -eq 7 ]
+    [ "${#INSTALLABLE_PROTOCOLS[@]}" -eq 8 ]
+    [ "${INSTALLABLE_PROTOCOLS[3]}" = "mieru" ]
+    [ "$(entry_key_from_parts mieru 80)" = "mieru-80" ]
+    [ "$(entry_key_to_protocol_label mieru-80)" = "mieru" ]
     ! printf '%s\n' "${INSTALLABLE_PROTOCOLS[@]}" | grep -Eq '^(vmess-ws|vless-ws)$'
     printf '%s\n' "${SUPPORTED_PROTOCOLS[@]}" | grep -qx 'vmess-ws'
     printf '%s\n' "${SUPPORTED_PROTOCOLS[@]}" | grep -qx 'vless-ws'
