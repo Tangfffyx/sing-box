@@ -133,8 +133,8 @@ config_ensure_exists() {
     if [ -s "$CONFIG_FILE" ]; then
       backup_corrupt_json_file "$CONFIG_FILE" || true
     fi
-    err "检测到节点配置文件异常（为空或 JSON 损坏）：$CONFIG_FILE"
-    warn "为保护已有节点和运行中的服务，已停止自动重置；请检查该文件或从同目录 .corrupt.* / .bak 备份恢复。"
+    err "节点配置文件已损坏，为保护现有节点，已停止自动重置。"
+    tech_detail "请检查 $CONFIG_FILE，或从同目录 .corrupt.* / .bak 备份恢复"
     return 1
   fi
 }
@@ -154,7 +154,7 @@ check_config_or_print() {
   elif has_cmd sing-box; then
     sb_bin="sing-box"
   else
-    err "未找到 sing-box 命令。请先安装。"
+    err "未找到 sing-box，请先安装。"
     return 1
   fi
   if [ ! -f "$CONFIG_FILE" ]; then
@@ -164,7 +164,7 @@ check_config_or_print() {
   if "$sb_bin" check -c "$CONFIG_FILE" >/dev/null 2>&1; then
     return 0
   fi
-  err "配置校验失败：${sb_bin} check -c $CONFIG_FILE"
+  err "配置检查未通过。"; tech_detail "${sb_bin} check -c $CONFIG_FILE"
   "$sb_bin" check -c "$CONFIG_FILE" 2>&1 | sed 's/^/  /'
   return 1
 }
@@ -248,7 +248,7 @@ wait_singbox_ready() {
     fi
     _sb_short_sleep
   done
-  err "sing-box 未在期限内稳定启动或统计 API 不可用。"
+  err "sing-box 未能在规定时间内正常启动。"; tech_detail "服务未就绪或流量统计接口不可用"
   return 1
 }
 
@@ -305,7 +305,7 @@ reload_or_restart_singbox_safe() {
   case "$INIT_SYSTEM" in
     systemd) systemctl restart sing-box >/dev/null 2>&1 || return 1 ;;
     openrc) rc-service sing-box restart >/dev/null 2>&1 || return 1 ;;
-    *) err "未识别的 init 系统，无法重启 sing-box。"; return 1 ;;
+    *) err "无法识别系统的服务管理方式，无法重启 sing-box。"; tech_detail "需要 systemd 或 OpenRC"; return 1 ;;
   esac
   wait_singbox_ready "$old_token" || return 1
   [ "$quiet" = "1" ] || ok "sing-box 已重启并通过运行检查。"
@@ -315,7 +315,7 @@ reload_or_restart_singbox_safe() {
 enable_now_singbox_safe() {
   local quiet="${_SINGBOX_ENABLE_QUIET_OK:-0}"
   if ! check_config_or_print; then
-    err "已阻止启动/自启：请先修复配置。"
+    err "配置有误，已阻止启动 sing-box，请先修复配置。"
     return 1
   fi
   case "$INIT_SYSTEM" in
@@ -332,7 +332,7 @@ enable_now_singbox_safe() {
       openrc_service_running sing-box || return 1
       ;;
     *)
-      err "未识别的 init 系统，无法启动 sing-box。"
+      err "无法识别系统的服务管理方式，无法启动 sing-box。"; tech_detail "需要 systemd 或 OpenRC"
       return 1
       ;;
   esac
@@ -348,7 +348,7 @@ with_manager_lock() {
   fi
 
   if ! has_cmd flock; then
-    err "缺少 flock，已阻止无锁写入；请先安装 util-linux（Alpine: flock）。"
+    err "缺少必要组件 flock，已停止保存以保护配置。"; tech_detail "Debian/Ubuntu：apt install -y util-linux；Alpine：apk add flock"
     return 1
   fi
 
@@ -430,9 +430,9 @@ _config_and_meta_apply_body() {
   # 但直接调 body 更清晰，省一次条件判断）
   _config_apply_body "$config_json" || return 1
   if ! meta_save "$meta_json"; then
-    err "元数据保存失败，正在回滚配置..."
+    err "节点附加信息保存失败，正在恢复原配置..."
     if ! _CONFIG_APPLY_QUIET_OK=1 _CONFIG_SKIP_USAGE_SYNC=1 _config_apply_body "$old_config"; then
-      err "回滚也失败，sing-box 可能运行在新配置上但 meta 是旧的。请手动检查 $CONFIG_FILE 和 $META_FILE"
+      err "恢复原配置也失败了，节点信息可能不一致。"; tech_detail "请检查 $CONFIG_FILE 和 $META_FILE"
     fi
     return 1
   fi
@@ -444,7 +444,7 @@ _config_apply_body() {
   normalized="$(config_normalize "$json")"
 
   if ! echo "$normalized" | jq -e 'type=="object"' >/dev/null 2>&1; then
-    err "内部错误：即将写入的配置不是 JSON object。"
+    err "生成的配置格式有误，已放弃保存。"; tech_detail "config is not a JSON object"
     return 1
   fi
 
@@ -452,7 +452,7 @@ _config_apply_body() {
     (.route.final // "") as $final
     | ($final == "" or ([.outbounds[]? | (.tag // "")] | index($final) != null))
   ' >/dev/null 2>&1; then
-    err "配置校验失败：route.final 指向的 outbound 不存在。"
+    err "配置检查未通过，已放弃保存。"; tech_detail "route.final 指向的 outbound 不存在"
     return 1
   fi
 
@@ -480,7 +480,7 @@ _config_apply_body() {
   }
 
   echo "$normalized" | jq . > "$tmp_file" || {
-    err "JSON 格式化失败，未写入配置。"
+    err "配置格式整理失败，已放弃保存。"
     rm -f "$tmp_file" >/dev/null 2>&1 || true
     return 1
   }
@@ -513,20 +513,20 @@ _config_apply_body() {
 
   if [ -f "$CONFIG_FILE" ]; then
     if ! cp -a "$CONFIG_FILE" "$prev_tmp"; then
-      err "无法备份旧配置：$CONFIG_FILE → $prev_tmp"
+      err "无法备份原配置，已放弃保存。"; tech_detail "$CONFIG_FILE → $prev_tmp"
       rm -f "$tmp_file" "$prev_tmp" >/dev/null 2>&1 || true
       return 1
     fi
   else
     if ! : > "$prev_tmp"; then
-      err "无法初始化回滚备份文件：$prev_tmp"
+      err "无法创建备份文件，已放弃保存。"; tech_detail "$prev_tmp"
       rm -f "$tmp_file" "$prev_tmp" >/dev/null 2>&1 || true
       return 1
     fi
   fi
 
   mv -f "$tmp_file" "$CONFIG_FILE" || {
-    err "配置文件写入失败：$CONFIG_FILE"
+    err "配置文件写入失败。"; tech_detail "$CONFIG_FILE"
     rm -f "$tmp_file" "$prev_tmp" >/dev/null 2>&1 || true
     return 1
   }
@@ -557,25 +557,24 @@ _config_apply_body() {
 
   err "新配置启动失败，正在自动恢复原配置..."
   if [ -f "$prev_tmp" ] && [ -s "$prev_tmp" ]; then
-    cp -a "$prev_tmp" "$backup" || warn "失败现场备份未能保存到 $backup"
+    cp -a "$prev_tmp" "$backup" || warn "出错的配置未能另存备份。"
     if ! cp -a "$prev_tmp" "$CONFIG_FILE"; then
-      err "回滚 cp 失败，sing-box 可能仍运行在坏配置上。手动恢复：cp $prev_tmp $CONFIG_FILE"
+      err "自动恢复原配置失败，sing-box 可能仍在使用出错的配置。"; tech_detail "手动恢复：cp $prev_tmp $CONFIG_FILE"
       return 1
     fi
-    warn "已生成失败备份：$backup"
+    tech_detail "出错的配置已另存：$backup"
   else
     cp -a "$CONFIG_FILE" "$backup" 2>/dev/null || true
-    warn "无旧配置可回滚，已保存失败现场：$backup"
+    warn "没有可恢复的原配置。"; tech_detail "出错的配置已另存：$backup"
   fi
   rm -f "$prev_tmp" >/dev/null 2>&1 || true
   if ! reload_or_restart_singbox_safe; then
-    err "回滚后热载/重启仍失败，sing-box 当前可能处于异常状态。"
-    warn "手动恢复命令："
+    err "恢复原配置后 sing-box 仍未能启动，当前可能无法正常使用。"
     case "$INIT_SYSTEM" in
-      systemd) warn "  systemctl start sing-box" ;;
-      openrc)  warn "  rc-service sing-box start" ;;
+      systemd) tech_detail "手动启动：systemctl start sing-box" ;;
+      openrc)  tech_detail "手动启动：rc-service sing-box start" ;;
     esac
-    warn "如需恢复到失败前的配置，请检查：$backup"
+    tech_detail "出错的配置备份：$backup"
   fi
   return 1
 }
@@ -591,14 +590,14 @@ init_manager_env() {
     err "请使用 root 运行此脚本。"
     return 1
   fi
-  has_cmd jq || { err "未找到 jq，请先安装/更新 sing-box（会自动装依赖）。"; return 1; }
-  has_cmd curl || { err "未找到 curl，请先安装/更新 sing-box（会自动装依赖）。"; return 1; }
-  has_cmd openssl || { err "未找到 openssl，请先安装/更新 sing-box（会自动装依赖）。"; return 1; }
+  has_cmd jq || { err "缺少必要组件 jq，请先在「安装与卸载」中安装或更新 sing-box。"; return 1; }
+  has_cmd curl || { err "缺少必要组件 curl，请先在「安装与卸载」中安装或更新 sing-box。"; return 1; }
+  has_cmd openssl || { err "缺少必要组件 openssl，请先在「安装与卸载」中安装或更新 sing-box。"; return 1; }
   has_cmd sing-box || { err "未找到 sing-box，请先安装。"; return 1; }
   local core_version
   core_version="$(sing-box version | awk '/^sing-box version / {print $3; exit}')"
-  version_ge "$core_version" "1.14.0" || { err "此脚本需要 sing-box 1.14.0 或更新版本，请先在「安装与卸载」中更新 sing-box。"; return 1; }
-  [ "$INIT_SYSTEM" = "unknown" ] && { err "未识别的 init 系统（需要 systemd 或 OpenRC）。"; return 1; }
+  version_ge "$core_version" "1.14.0" || { err "当前 sing-box 版本过旧，请先在「更新与卸载」中更新 sing-box。"; return 1; }
+  [ "$INIT_SYSTEM" = "unknown" ] && { err "无法识别系统的服务管理方式，本脚本仅支持 systemd 或 OpenRC。"; return 1; }
   config_ensure_exists || return 1
   ensure_manager_file_permissions
   _MANAGER_ENV_READY=1

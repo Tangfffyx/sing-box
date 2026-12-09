@@ -618,11 +618,7 @@ warp_add_preset_rules() {
     files+=("$file")
   done
   files_json="$(split_rule_files_json_from_args "${files[@]}")" || return 1
-  split_rule_confirm_relay_to_warp "$files_json" || {
-    warn "已取消，未修改 WARP 分流规则。"
-    pause
-    return 0
-  }
+  split_rule_confirm_relay_to_warp "$files_json" || return 0
   meta_json="$(meta_load)"
   relay_json="$(relay_rule_remove_meta_by_files_json_from "$(relay_meta_json)" "$files_json")" || return 1
   warp_json="$(warp_meta_json)"
@@ -649,7 +645,7 @@ warp_custom_rule_menu() {
   echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将走 WARP。${NC}"
   echo -e "  ${D}规则列表：${WARP_RULE_LOOKUP_URL}${NC}"
   echo ""
-  read -r -p "  请输入规则名（回车返回）：" raw
+  read -r -p "  请输入规则名（回车返回）: " raw
   [ -n "${raw:-}" ] || return 0
   file="$(warp_normalize_rule_file "$raw")" || { pause; return 1; }
   if ! warp_validate_rule_file "$file"; then
@@ -659,11 +655,7 @@ warp_custom_rule_menu() {
   fi
   name="自定义：${file%.srs}"
   files_json="$(split_rule_files_json_from_args "$file")" || return 1
-  split_rule_confirm_relay_to_warp "$files_json" || {
-    warn "已取消，未修改 WARP 分流规则。"
-    pause
-    return 0
-  }
+  split_rule_confirm_relay_to_warp "$files_json" || return 0
   meta_json="$(meta_load)"
   relay_json="$(relay_rule_remove_meta_by_files_json_from "$(relay_meta_json)" "$files_json")" || return 1
   warp_json="$(warp_rule_add_meta_to_json "$(warp_meta_json)" "$name" "$file")" || return 1
@@ -694,7 +686,7 @@ warp_rules_delete_menu() {
   echo -e "  ${D}0. 返回${NC}"
   echo ""
   echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
-  read -r -p "  请输入要删除的编号（回车返回）：" raw
+  read -r -p "  请输入要删除的编号（回车返回）: " raw
   [ -n "${raw:-}" ] || return 0
   [ "$raw" = "0" ] && return 0
 
@@ -705,11 +697,11 @@ warp_rules_delete_menu() {
   done
   if [ "$has_delete_all" = "1" ]; then
     if [ "${#idx[@]}" -ne 1 ]; then
-      err "删除全部分流不能和其它编号一起使用。"
+      err "删除全部分流不能和其他编号一起使用。"
       pause
       return 1
     fi
-    ask_confirm_yn "确认删除全部 WARP 分流？(y/N): " || return 0
+    ask_confirm_yn "确认删除全部 WARP 分流？[y/N]: " || return 0
     warp_json="$(warp_meta_json | jq '.mode = "off" | .rules = []')" || return 1
     meta_json="$(warp_meta_replace_in_meta_json "$(meta_load)" "$warp_json")" || return 1
     warp_apply_meta_json_state "$meta_json" || return 1
@@ -735,7 +727,7 @@ warp_rules_delete_menu() {
 
 warp_print_header() {
   print_rect_title "WARP 分流" 54
-  echo -e "  ${D}说明：让指定网站或全部出口流量改走 Cloudflare IP，其他流量不受影响。${NC}"
+  echo -e "  ${D}说明：让指定网站或全部出口流量改走 Cloudflare IP。${NC}"
   echo ""
 }
 

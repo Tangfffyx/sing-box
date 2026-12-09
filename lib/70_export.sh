@@ -143,9 +143,9 @@ print_terminal_qr() {
     return $?
   fi
   if [ "${PKG_MANAGER:-}" = "apk" ]; then
-    warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apk add libqrencode-tools）。"
+    warn "二维码工具安装失败，请直接复制上方链接。"; tech_detail "手动安装：apk add libqrencode-tools"
   else
-    warn "未安装 qrencode，无法显示二维码（上方文本链接仍可直接复制；也可手动安装：apt install -y qrencode）。"
+    warn "二维码工具安装失败，请直接复制上方链接。"; tech_detail "手动安装：apt install -y qrencode"
   fi
   return 1
 }
@@ -171,12 +171,12 @@ export_collect_context() {
   inventory="$(protocol_entry_inventory "$json")"
 
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vless-ws" {found=1} END{exit !found}'; then
-    read -r -p "  请输入 vless-ws 域名（默认: example.com）: " ws_domain
+    read -r -p "  请输入 vless-ws 域名（回车默认 example.com）: " ws_domain
     ws_domain="$(trim_ws "${ws_domain:-}")"
     ws_domain="${ws_domain:-example.com}"
   fi
   if printf '%s\n' "$inventory" | awk -F '\x01' '$2 == "vmess-ws" {found=1} END{exit !found}'; then
-    read -r -p "  请输入 vmess-ws 域名（默认: example.com）: " vm_domain
+    read -r -p "  请输入 vmess-ws 域名（回车默认 example.com）: " vm_domain
     vm_domain="$(trim_ws "${vm_domain:-}")"
     vm_domain="${vm_domain:-example.com}"
   fi
@@ -371,6 +371,7 @@ export_nodes_after_install() {
     {
       echo -e "\n  ${C}▸ 订阅链接${NC}"
       echo -e "    ${G}${sub_url}${NC}"
+      echo -e "    ${D}重置订阅：用户管理 → 管理用户 → 重置订阅${NC}"
     } >> "$body_tmp"
     printf '0\x01%s\x01%s\n' "订阅链接" "$sub_url" >> "$qr_tmp"
   fi
@@ -502,9 +503,9 @@ export_configs() {
       )
       if [ "$_u_en" = "false" ]; then
         case "$_u_reason" in
-          quota_exceeded|quota) _u_st_text="超流量已停用" ;;
+          quota_exceeded|quota) _u_st_text="超流量停用" ;;
           expired) _u_st_text="已过期停用" ;;
-          *) _u_st_text="已停用" ;;
+          *) _u_st_text="手动停用" ;;
         esac
         echo ""
         warn "注意：用户 ${filter_user} 当前处于【${_u_st_text}】状态，以下链接在重新启用前无法连接。"
@@ -525,6 +526,7 @@ export_configs() {
       echo -e "\n  ${C}▸ 订阅链接${NC}"
       if [ -n "$sub_url" ]; then
         echo -e "    ${G}${sub_url}${NC}"
+        echo -e "    ${D}重置订阅：用户管理 → 管理用户 → 重置订阅${NC}"
         _register_qr_entry "订阅链接" "$sub_url"
       else
         echo -e "    ${Y}! 订阅服务暂未开启成功，稍后重新进入本页会自动重试。${NC}"

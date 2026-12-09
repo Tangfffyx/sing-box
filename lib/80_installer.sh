@@ -46,7 +46,10 @@ _install_core_deps_quiet() {
 ensure_deps_for_installer() {
   require_root
   [ "$PKG_MANAGER" = "unknown" ] && { err "不支持的系统（仅支持 Debian/Ubuntu 和 Alpine）。"; exit 1; }
-  run_with_spinner "正在检查并安装系统依赖..." _install_core_deps_quiet
+  # 首次安装 python3（订阅服务需要）在小内存机器上可能要 1～2 分钟，提前说明避免误以为卡死
+  local _deps_label="正在检查并安装系统依赖..."
+  pkg_installed python3 || _deps_label="正在安装 python3，首次需要 1～2 分钟..."
+  run_with_spinner "$_deps_label" _install_core_deps_quiet
 }
 
 version_ge() {
@@ -217,13 +220,13 @@ write_local_script_entrypoint() {
       }
       if ! cp -f "$source_file" "$tmp_target"; then
         rm -f "$tmp_target" >/dev/null 2>&1 || true
-        warn "快捷命令 s 安装失败：无法写入 $SB_TARGET_SCRIPT"
+        warn "快捷命令 s 安装失败。"; tech_detail "无法写入 $SB_TARGET_SCRIPT"
         return 1
       fi
       chmod +x "$tmp_target" >/dev/null 2>&1 || true
       if ! mv -f "$tmp_target" "$SB_TARGET_SCRIPT"; then
         rm -f "$tmp_target" >/dev/null 2>&1 || true
-        warn "快捷命令 s 安装失败：原子替换 $SB_TARGET_SCRIPT 失败。"
+        warn "快捷命令 s 安装失败。"; tech_detail "无法替换 $SB_TARGET_SCRIPT"
         return 1
       fi
     fi
@@ -302,7 +305,7 @@ update_management_script() {
   chmod +x "$tmp_file" >/dev/null 2>&1 || true
   if ! mv -f "$tmp_file" "$SB_TARGET_SCRIPT"; then
     rm -f "$tmp_file" >/dev/null 2>&1 || true
-    err "替换脚本失败：$SB_TARGET_SCRIPT"
+    err "管理脚本替换失败。"; tech_detail "$SB_TARGET_SCRIPT"
     pause
     return 1
   fi
@@ -310,8 +313,8 @@ update_management_script() {
   # 若本机正在运行 TG 主控机，自动调用刚下载的新脚本同步刷新后台机器人（不影响 sing-box 节点）
   if [ -s "$TG_CONFIG_FILE" ] && has_cmd jq \
      && jq -e '.enabled == true and .role == "center"' "$TG_CONFIG_FILE" >/dev/null 2>&1; then
-    run_with_spinner "正在同步刷新 TG 主控机器人..." bash "$SB_TARGET_SCRIPT" --refresh-tg-center \
-      || warn "TG 主控机器人自动刷新失败，可稍后进入「Telegram Bot → 修改主控机设置」手动刷新。"
+    run_with_spinner "正在同步刷新 TG Bot 主控机..." bash "$SB_TARGET_SCRIPT" --refresh-tg-center \
+      || warn "TG Bot 主控机自动刷新失败，可稍后进入「Telegram Bot → 修改主控机设置」手动刷新。"
   fi
   if sub_service_installed; then
     run_with_spinner "正在同步刷新订阅服务..." bash "$SB_TARGET_SCRIPT" --refresh-subscription \
@@ -453,16 +456,16 @@ cron_job_status_line() {
 _install_cron_job() {
   local mark="$1" schedule="$2" cmd="$3"
   # 先让 _ensure_crond_running 负责装 cron 包 + 启动 daemon
-  _ensure_crond_running || { err "cron 服务不可用（未能自动安装或启动 crond）。"; return 1; }
+  _ensure_crond_running || { err "系统定时服务不可用，后台任务未能写入。"; tech_detail "crond 未能安装或启动"; return 1; }
   # 到这里 crontab 命令必然可用（_ensure_crond_running 会主动安装）
   local tmp pattern
   pattern="$(_cron_job_match_pattern "$mark")"
   tmp="$(mktemp)"
   crontab -l 2>/dev/null | awk -v p="$pattern" 'index($0, p) == 0 { print }' > "$tmp" || true
   echo "${schedule} ${cmd} >/dev/null 2>&1" >> "$tmp"
-  crontab "$tmp" || { rm -f "$tmp"; err "crontab 写入失败。"; return 1; }
+  crontab "$tmp" || { rm -f "$tmp"; err "后台任务写入失败。"; return 1; }
   rm -f "$tmp"
-  _cron_job_installed "$mark" || { err "crontab 写入后验证失败：未找到 mark $mark"; return 1; }
+  _cron_job_installed "$mark" || { err "后台任务写入后未能确认生效。"; tech_detail "crontab 中未找到 $mark"; return 1; }
   return 0
 }
 
@@ -830,7 +833,7 @@ install_or_update_singbox() {
   tg_refresh_after_singbox_install || true
 
   echo ""
-  ok "sing-box ${latest_ver} 安装完成！随时输入 s 可重新打开面板。"
+  ok "sing-box ${latest_ver} 安装完成，输入 s 可随时打开面板。"
   local inbound_cnt
   inbound_cnt="$(config_load 2>/dev/null | jq '.inbounds | length' 2>/dev/null || echo 0)"
   if [ "${inbound_cnt:-0}" -eq 0 ]; then
@@ -916,12 +919,12 @@ install_candidate_singbox() {
   err "升级未通过运行检查，正在恢复旧版 sing-box 及配置。"
   rm -f "$next_config" "$stamp_tmp"
   if [ "$had_config" = 1 ]; then
-    mv -f "$old_config" "$CONFIG_FILE" || { err "配置回滚失败，备份：$old_config"; return 1; }
+    mv -f "$old_config" "$CONFIG_FILE" || { err "原配置恢复失败。"; tech_detail "备份：$old_config"; return 1; }
   else
     rm -f "$CONFIG_FILE" "$old_config"
   fi
   if [ "$had_bin" = 1 ]; then
-    mv -f "$old_bin" "$SINGBOX_BIN" || { err "sing-box 回滚失败，备份：$old_bin"; return 1; }
+    mv -f "$old_bin" "$SINGBOX_BIN" || { err "旧版 sing-box 恢复失败。"; tech_detail "备份：$old_bin"; return 1; }
     _CONFIG_FORCE_RESTART=1 _RESTART_SINGBOX_QUIET_OK=1 reload_or_restart_singbox_safe || err "旧版 sing-box 恢复后启动失败，请检查服务日志。"
   else
     case "$INIT_SYSTEM" in
@@ -967,19 +970,35 @@ _http_date_to_ymd_and_epoch() {
   '
 }
 
+_fetch_network_http_date() {
+  local out="$1" d
+  d="$(curl -sI --max-time 3 --connect-timeout 2 https://www.cloudflare.com 2>/dev/null \
+    | awk -F': ' 'tolower($1) == "date" {print $2; exit}' | tr -d '\r')"
+  if [ -z "$d" ]; then
+    d="$(curl -sI --max-time 3 --connect-timeout 2 https://www.google.com 2>/dev/null \
+      | awk -F': ' 'tolower($1) == "date" {print $2; exit}' | tr -d '\r')"
+  fi
+  [ -n "$d" ] || return 1
+  printf '%s' "$d" > "$out"
+}
+
 ensure_system_time_accurate_lightweight() {
   local proto_name="${1:-}"
   local http_date parsed ymd_utc http_epoch sys_epoch drift
 
-  http_date="$(curl -sI --max-time 3 --connect-timeout 2 https://www.cloudflare.com 2>/dev/null \
-    | awk -F': ' 'tolower($1) == "date" {print $2; exit}' | tr -d '\r')"
-  if [ -z "$http_date" ]; then
-    http_date="$(curl -sI --max-time 3 --connect-timeout 2 https://www.google.com 2>/dev/null \
-      | awk -F': ' 'tolower($1) == "date" {print $2; exit}' | tr -d '\r')"
+  # 联网取标准时间：网络不通时最多停约 6 秒，转圈提示避免误以为卡死
+  local _date_tmp
+  _date_tmp="$(mktemp /tmp/sb-date.XXXXXX 2>/dev/null)" || _date_tmp=""
+  if [ -n "$_date_tmp" ]; then
+    run_with_spinner "正在校对系统时间..." _fetch_network_http_date "$_date_tmp" || true
+    http_date="$(cat "$_date_tmp" 2>/dev/null || true)"
+    rm -f "$_date_tmp" >/dev/null 2>&1 || true
+  else
+    http_date="$(_fetch_network_http_date /dev/stdout 2>/dev/null || true)"
   fi
 
   if [ -z "$http_date" ]; then
-    warn "无法获取网络时间，跳过时间校准（${proto_name} 对时间敏感，请确保系统时间准确）"
+    warn "无法获取网络时间，已跳过校对，${proto_name} 对时间敏感，请确保系统时间准确。"
     return 0
   fi
 
@@ -1285,7 +1304,7 @@ uninstall_singbox_keep_config() {
   case "${mode:-}" in
     1)
       echo ""
-      ask_confirm_yn "确认仅卸载 sing-box 程序并保留配置数据吗？[y/N]: " || return 0
+      ask_confirm_yn "确认仅卸载 sing-box 程序并保留配置数据？[y/N]: " || return 0
       run_with_spinner "正在停止服务并卸载程序..." _uninstall_core_runtime 1
       ok "卸载完成，节点配置与用户数据已保留。"
       print_wireproxy_cleanup_hint_if_present

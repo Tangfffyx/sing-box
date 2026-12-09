@@ -217,7 +217,7 @@ _hy2_hop_add_rule() {
     if has_cmd nft; then
       hy2_hop_apply_nft "$start" "$end" "$port" || return 1
     else
-      err "未找到 iptables/ip6tables/nft，无法设置端口跳跃重定向。"
+      err "系统缺少防火墙工具，无法开启端口跳跃。"; tech_detail "需要 iptables 或 nft"
       return 1
     fi
   fi
@@ -247,9 +247,9 @@ hy2_hop_apply() {
   _hy2_hop_add_rule "$start" "$end" "$port" || return 1
   if ! hy2_hop_persist; then
     if hy2_hop_restore_sync 2>/dev/null; then
-      warn "端口跳跃规则已生效，但持久化保存失败（${_HY2_PERSIST_FAIL}）。已安装开机自恢复服务，重启后会自动补回规则；也可手动保存，例如 Debian/Ubuntu：apt install -y iptables-persistent && netfilter-persistent save。"
+      warn "端口跳跃已生效，防火墙规则未能保存，已改为开机自动恢复。"; tech_detail "${_HY2_PERSIST_FAIL}"
     else
-      warn "端口跳跃规则已生效，但持久化失败（${_HY2_PERSIST_FAIL}），且开机自恢复服务未能安装：重启后规则会丢失。请手动保存，例如 Debian/Ubuntu：apt install -y iptables-persistent && netfilter-persistent save。"
+      warn "端口跳跃已生效，但重启服务器后会失效。"; tech_detail "${_HY2_PERSIST_FAIL}；可手动保存：apt install -y iptables-persistent && netfilter-persistent save"
     fi
   fi
   return 0

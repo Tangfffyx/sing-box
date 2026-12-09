@@ -191,7 +191,7 @@ _user_manager_commit_edit_body() {
   # 纯资料变更快速通道：不影响运行中节点权限/启停状态时，直接保存用户库，毫秒级完成（停服维护期间也不会意外拉起服务）
   if user_db_runtime_projection_unchanged "$current_db" "$merged"; then
     user_db_save "$merged" || {
-      err "用户数据库保存失败。"
+      err "用户数据保存失败。"
       return 1
     }
     [ "${_USER_MANAGER_APPLY_QUIET_OK:-0}" = "1" ] || ok "用户变更已保存。"
@@ -216,7 +216,7 @@ _user_manager_apply_changes_body() {
 
   local applied_json
   applied_json="$(user_manager_apply_to_json "$base_json" "$db_json" "$meta_json")" || {
-    err "生成用户节点关系失败。"
+    err "分配节点生成失败。"
     return 1
   }
   db_json="$(user_db_capture_credentials_from_config "$db_json" "$applied_json")" || return 1
@@ -231,16 +231,16 @@ _user_manager_apply_changes_body() {
   old_config_json="$(config_load 2>/dev/null)" || old_config_json='{}'
 
   user_db_save "$db_json" || {
-    err "用户数据库保存失败，已阻止配置变更。"
+    err "用户数据保存失败，本次修改未生效。"
     return 1
   }
 
   if ! _CONFIG_APPLY_QUIET_OK=1 config_apply_no_usage_sync "$applied_json"; then
     # config 失败，回滚 user_db
     if [ "$had_db" = "1" ]; then
-      user_db_save "$old_db_json" || warn "配置应用失败，且用户数据库回滚失败，请手动检查：$USER_DB_FILE"
+      user_db_save "$old_db_json" || { warn "配置应用失败，用户数据也未能恢复。"; tech_detail "$USER_DB_FILE"; }
     else
-      rm -f "$USER_DB_FILE" >/dev/null 2>&1 || warn "配置应用失败，且用户数据库清理失败，请手动检查：$USER_DB_FILE"
+      rm -f "$USER_DB_FILE" >/dev/null 2>&1 || { warn "配置应用失败，用户数据也未能清理。"; tech_detail "$USER_DB_FILE"; }
     fi
     return 1
   fi
@@ -248,13 +248,13 @@ _user_manager_apply_changes_body() {
   # config 已成功，提交 meta（如果调用方传了 meta_json）
   if [ -n "$meta_json" ]; then
     if ! meta_save "$meta_json"; then
-      err "元数据保存失败，正在回滚配置和用户数据库..."
+      err "节点附加信息保存失败，正在恢复原配置和用户数据..."
       _CONFIG_APPLY_QUIET_OK=1 _CONFIG_SKIP_USAGE_SYNC=1 config_apply "$old_config_json" \
-        || err "回滚配置失败，请手动检查 $CONFIG_FILE"
+        || { err "原配置恢复失败。"; tech_detail "$CONFIG_FILE"; }
       if [ "$had_db" = "1" ]; then
-        user_db_save "$old_db_json" || warn "用户数据库回滚失败，请手动检查 $USER_DB_FILE"
+        user_db_save "$old_db_json" || { warn "用户数据恢复失败。"; tech_detail "$USER_DB_FILE"; }
       else
-        rm -f "$USER_DB_FILE" >/dev/null 2>&1 || warn "用户数据库清理失败：$USER_DB_FILE"
+        rm -f "$USER_DB_FILE" >/dev/null 2>&1 || { warn "用户数据清理失败。"; tech_detail "$USER_DB_FILE"; }
       fi
       return 1
     fi
@@ -270,7 +270,7 @@ user_manager_runtime_sync() {
   if [ ! -e "$USER_DB_FILE" ]; then
     user_db_save "$db_json" || return 1
   elif ! user_db_exists; then
-    err "用户数据库异常，已跳过自动同步以保护现有数据：$USER_DB_FILE"
+    err "用户数据已损坏，已跳过自动同步以保护现有数据。"; tech_detail "$USER_DB_FILE"
     return 1
   fi
 
@@ -411,7 +411,7 @@ user_watch_run() {
   user_db_exists || return 0
   mkdir -p "$(dirname "$SB_LOCK_FILE")" 2>/dev/null || true
   if ! has_cmd flock || ! { exec {lock_fd}>"$SB_LOCK_FILE"; } 2>/dev/null; then
-    err "无法获取管理锁，本轮后台同步已跳过。"
+    err "另一项操作正在进行，本轮后台同步已跳过。"
     return 1
   fi
   flock -n "$lock_fd" || { exec {lock_fd}>&-; return 0; }
@@ -446,16 +446,15 @@ ensure_user_manager_ready() {
     if [ -s "$USER_DB_FILE" ]; then
       backup_corrupt_json_file "$USER_DB_FILE" || true
     fi
-    err "检测到用户数据库异常（为空、格式损坏或缺少 admin 记录）：$USER_DB_FILE"
-    warn "为防止丢失已有用户和流量数据，已停止自动重置；当前服务保持原状。"
-    warn "建议：检查该文件内容，或从同目录 .corrupt.* 备份文件恢复。"
+    err "用户数据已损坏，为保护现有用户和流量数据，已停止自动重置。"
+    tech_detail "请检查 $USER_DB_FILE，或从同目录 .corrupt.* 备份恢复"
     return 1
   fi
   user_db_save "$(user_db_min_template)" || {
-    err "用户数据库初始化失败：$USER_DB_FILE"
+    err "用户数据初始化失败。"; tech_detail "$USER_DB_FILE"
     return 1
   }
-  ok "已初始化用户数据库，默认启用 admin 用户。"
+  ok "用户数据已初始化，默认启用 admin。"
   return 0
 }
 

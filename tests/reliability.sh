@@ -473,7 +473,7 @@ test_v72_fixes() {
     source "$ROOT/lib/62_user_menu.sh"
     local narrow_out wide_out
     narrow_out="$(COLUMNS=40 show_user_status_table "$db1" 1 20)"
-    printf '%s\n' "$narrow_out" | grep -q '已用/额度'
+    printf '%s\n' "$narrow_out" | grep -q '已用/上限'
     ! printf '%s\n' "$narrow_out" | grep -q '重置日'
     wide_out="$(COLUMNS=120 show_user_status_table "$db1" 1 20)"
     printf '%s\n' "$wide_out" | grep -q '重置日'

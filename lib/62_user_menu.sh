@@ -6,7 +6,7 @@
 # ============================================================
 
 user_package_invalid_return() {
-  ui_echo "  ${Y}!${NC} 输入无效，未作修改，已返回。"
+  ui_echo "  ${Y}!${NC} 输入无效，未作修改。"
 }
 
 show_user_status_table() {
@@ -27,9 +27,9 @@ show_user_status_table() {
     | (.value.enabled == true) as $en
     | (.value.disabled_reason // "") as $reason
     | (if $en then "正常"
-       elif $reason == "quota_exceeded" or $reason == "quota" then "超流量"
-       elif $reason == "expired" then "已过期"
-       else "已停用" end) as $st
+       elif $reason == "quota_exceeded" or $reason == "quota" then "超流量停用"
+       elif $reason == "expired" then "已过期停用"
+       else "手动停用" end) as $st
     | ((.value.used_up_bytes // 0) + (.value.used_down_bytes // 0) + (.value.manual_added_bytes // 0)) as $used
     | (.value.quota_gb // 0) as $qgb
     | [
@@ -91,10 +91,10 @@ show_user_status_table() {
     BEGIN {
       if (narrow) {
         ncols = 3
-        h[1] = "用户名"; h[2] = "状态"; h[3] = "已用/额度"
+        h[1] = "用户名"; h[2] = "状态"; h[3] = "已用/上限"
       } else {
         ncols = 6
-        h[1] = "用户名"; h[2] = "状态"; h[3] = "已用 / 套餐"; h[4] = "进度"; h[5] = "重置日"; h[6] = "到期日"
+        h[1] = "用户名"; h[2] = "状态"; h[3] = "已用 / 流量上限"; h[4] = "进度"; h[5] = "重置日"; h[6] = "到期日"
       }
       for (k = 1; k <= ncols; k++) maxw[k] = dwidth(h[k])
       total = 0
@@ -132,7 +132,7 @@ show_user_status_table() {
         qgb = raw_qgb[idx]
 
         if (st == "正常") st_col = c_g st c_nc
-        else if (st == "超流量" || st == "已过期") st_col = c_r st c_nc
+        else if (st == "超流量停用" || st == "已过期停用") st_col = c_r st c_nc
         else st_col = c_d st c_nc
 
         used_txt = fmt_bytes(used)
@@ -219,7 +219,7 @@ show_user_detail_card() {
   elif [ "$reason" = "expired" ]; then
     st_txt="${R}已过期停用${NC}"
   else
-    st_txt="${D}已手动停用${NC}"
+    st_txt="${D}手动停用${NC}"
   fi
   if [ "${qgb:-0}" -gt 0 ] 2>/dev/null; then
     quota_txt="$(format_bytes_human "$total") / ${qgb} GB"
@@ -369,6 +369,7 @@ user_add_menu() {
   print_rect_title "新增用户" 56
   show_user_status_table "$db_json"
   read -r -p "  请输入用户名（回车返回）: " username
+  [ -n "${username:-}" ] || return 0
   if ! is_valid_user_name "$username"; then
     warn "用户名仅允许字母、数字、点、下划线、短横线。"
     pause
@@ -382,9 +383,10 @@ user_add_menu() {
   fi
   ui_echo "  ${Y}折算成单向流量填入：双向 800G 填 400，单向 500G 填 500${NC}"
   read -r -p "  请输入流量上限（GB，输入 0 表示不限，回车返回）: " quota
-  [[ "$quota" =~ ^[0-9]+$ ]] || { warn "输入无效，未作修改，已返回。"; pause; return 0; }
+  [ -n "${quota:-}" ] || return 0
+  [[ "$quota" =~ ^[0-9]+$ ]] || { warn "输入无效，未作修改。"; pause; return 0; }
   prompt_reset_day reset_day
-  if ! prompt_expire_date expire_at; then pause; return 0; fi
+  prompt_expire_date expire_at || return 0
 
   # 分配节点（按协议顺序展示）
   allow_all_json='false'
@@ -476,7 +478,7 @@ user_manage_permission_menu() {
   done
 
   if [ $invalid -eq 1 ]; then
-    ui_echo "  ${Y}!${NC} 输入编号无效，未做任何修改。"
+    ui_echo "  ${Y}!${NC} 输入无效，未作修改。"
     pause >&2
     return 1
   fi
@@ -585,8 +587,9 @@ user_add_usage_menu() {
   ui_echo "  ${D}说明：流量统计有偏差时可手动增减，支持正负数（如 +5GB 或 -100MB）。${NC}"
   ui_echo ""
   read -r -p "  请输入修正流量（带单位 MB/GB/TB，回车返回）: " raw
+  [ -n "${raw:-}" ] || return 1
   bytes="$(parse_traffic_to_bytes "$raw")" || {
-    warn "输入无效，未作修改，已返回。"
+    warn "输入无效，未作修改。"
     pause >&2
     return 1
   }
@@ -688,6 +691,7 @@ user_renew_menu() {
     2) months=3 ;;
     3)
       read -r -p "  填写需要续期的月数（回车返回）: " custom_months
+      [ -n "${custom_months:-}" ] || return 1
       if ! [[ "$custom_months" =~ ^[0-9]+$ ]] || [ "$custom_months" -lt 1 ]; then
         user_package_invalid_return
         pause >&2
@@ -709,11 +713,7 @@ user_renew_menu() {
     return 1
   }
   param_echo "续期后到期日" "$new_expire"
-  ask_confirm_yn "确认续期吗？(y/N): " || {
-    warn "已取消续期。"
-    pause >&2
-    return 1
-  }
+  ask_confirm_yn "确认续期？[y/N]: " || return 1
 
   local next_db was_manual=0
   if echo "$db_json" | jq -e --arg u "$username" '(.users[$u].enabled != true) and ((.users[$u].disabled_reason // "") == "manual")' >/dev/null 2>&1; then
@@ -765,7 +765,7 @@ user_manage_single() {
     case "${act:-}" in
       1)
         if user_db_user_is_enabled "$db_json" "$username"; then
-          ask_confirm_yn "  确认停用用户 ${username} 吗？[y/N]: " || continue
+          ask_confirm_yn "  确认停用用户 ${username}？[y/N]: " || continue
           new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = false | .users[$u].disabled_reason = "manual"')"
           if run_with_spinner "正在停用用户并应用配置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
             _LAST_USAGE_SYNC_TS="$(date +%s)"
@@ -785,9 +785,9 @@ user_manage_single() {
           if [ "$_chk_exp" != "0" ] && [[ ! "$_chk_exp" > "$_chk_today" ]]; then
             ui_flash_warn "无法启用：该用户已过期（${_chk_exp}），请先续期或修改到期日。"
           elif [ "${_chk_qgb:-0}" -gt 0 ] && [ "${_chk_used:-0}" -ge $((_chk_qgb * 1073741824)) ]; then
-            ui_flash_warn "无法启用：该用户已超流量，请先清零流量或调大套餐。"
+            ui_flash_warn "无法启用：该用户已超流量，请先清零流量或调大流量上限。"
           else
-            ask_confirm_yn "  确认启用用户 ${username} 吗？[y/N]: " || continue
+            ask_confirm_yn "  确认启用用户 ${username}？[y/N]: " || continue
             new_db="$(printf '%s\n' "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')"
             if run_with_spinner "正在启用用户并应用配置..." _user_commit_quiet "$db_json" "$new_db" edit "$username"; then
               _LAST_USAGE_SYNC_TS="$(date +%s)"
@@ -864,7 +864,7 @@ user_manage_single() {
         export_configs "$username" || true
         ;;
       8)
-        ask_confirm_yn "  重置后旧订阅链接立即失效，确认重置 ${username} 的订阅吗？[y/N]: " || continue
+        ask_confirm_yn "  重置后旧订阅链接立即失效，确认重置 ${username} 的订阅？[y/N]: " || continue
         if run_with_spinner "正在重置订阅链接..." sub_reset_token "$username"; then
           ui_flash_ok "订阅链接已重置，旧链接已失效，新链接可在「导出配置」中查看。"
         else

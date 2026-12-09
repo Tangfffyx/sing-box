@@ -124,9 +124,9 @@ is_valid_landing_id() {
 
 relay_prompt_landing_id() {
   local land_var="$1" _land
-  read -r -p "  落地标识（回车返回，支持中文，如 阿里香港1 或 sg01）: " _land
+  read -r -p "  落地标识（回车返回，如 香港 或 sg）: " _land
   _land="$(trim_ws "${_land:-}")"
-  [ -z "${_land:-}" ] && { warn "已取消，返回。"; return 1; }
+  [ -n "${_land:-}" ] || return 2
   if ! is_valid_landing_id "$_land"; then
     warn "落地标识不能包含空格、@ / : 引号或 -to-。"
     return 1
@@ -197,12 +197,12 @@ relay_prompt_landing_details() {
   fi
 
   read -r -p "  落地 IP 地址（回车返回）: " _ip
-  [ -z "${_ip:-}" ] && { warn "已取消，返回。"; return 1; }
+  [ -n "${_ip:-}" ] || return 2
 
-  read -r -p "  落地 SOCKS 端口（默认: 1080）: " _relay_port
+  read -r -p "  落地 SOCKS 端口（回车默认 1080）: " _relay_port
   _relay_port="${_relay_port:-1080}"
   if ! is_valid_port "$_relay_port"; then
-    warn "落地 SOCKS 端口无效，已返回。"
+    warn "落地 SOCKS 端口无效。"
     return 1
   fi
 
@@ -275,7 +275,7 @@ relay_choose_landing_or_return() {
   local json="$1" outvar="$2"
   local selected_land
 
-  relay_prompt_landing_id selected_land || return 1
+  relay_prompt_landing_id selected_land || return $?
   relay_choose_landing_by_id_or_return "$json" "$selected_land" "$outvar"
 }
 
@@ -297,16 +297,17 @@ relay_choose_landing_by_id_or_return() {
     case "${choice:-}" in
       1) printf -v "$outvar" '%s' "$existing"; return 0 ;;
       2)
-        relay_prompt_landing_details "$selected_land" selected_ip selected_port selected_username selected_password || return 1
+        relay_prompt_landing_details "$selected_land" selected_ip selected_port selected_username selected_password || return $?
         candidate="$(relay_landing_to_meta_json "$selected_land" "$selected_ip" "$selected_port" "$selected_username" "$selected_password")" || return 1
         printf -v "$outvar" '%s' "$candidate"
         return 0
         ;;
-      *) warn "已取消，返回。"; return 1 ;;
+      ''|0) return 2 ;;
+      *) warn "输入无效：$choice"; return 1 ;;
     esac
   fi
 
-  relay_prompt_landing_details "$selected_land" selected_ip selected_port selected_username selected_password || return 1
+  relay_prompt_landing_details "$selected_land" selected_ip selected_port selected_username selected_password || return $?
   candidate="$(relay_landing_to_meta_json "$selected_land" "$selected_ip" "$selected_port" "$selected_username" "$selected_password")" || return 1
   printf -v "$outvar" '%s' "$candidate"
   return 0
@@ -346,14 +347,14 @@ relay_add() {
     return 0
   fi
   if ! [[ "${choice:-}" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#lines[@]}" ]; then
-    warn "无效选择，已返回上一级。"
+    warn "输入无效：$choice"
     pause
     return 0
   fi
   IFS=$'\x01' read -r entry_key _ _ <<< "${lines[$((choice-1))]}"
   inbound="$(find_inbound_by_entry_key "$json" "$entry_key")"
 
-  relay_choose_landing_or_return "$json" landing_json || { pause; return 0; }
+  relay_choose_landing_or_return "$json" landing_json || { pause_unless_cancelled $?; return 0; }
   IFS=$'\x01' read -r land ip relay_port username password < <(
     echo "$landing_json" | jq -r '[.id, .server, ((.port // 0) | tostring), (.username // ""), (.password // "")] | join("\u0001")'
   )
@@ -400,7 +401,7 @@ relay_add() {
   relay_json="$(relay_meta_upsert_landing_to_json "$(relay_meta_json)" "$landing_json")" || return 1
   meta_json="$(relay_meta_replace_in_meta_json "$(meta_load)" "$relay_json")" || return 1
   updated_json="$(relay_project_partial_state_with_meta "$updated_json" "$meta_json")" || {
-    err "重建路由失败，已中止，未写入配置。"
+    err "路由更新失败，未写入配置。"
     pause
     return 1
   }
@@ -421,9 +422,9 @@ relay_add() {
     fi
   fi
   if [ "$_relay_ok" -eq 1 ]; then
-    ok "全部流量中转已添加：${relay_user}（落地 SOCKS: ${ip}:${relay_port}）"
+    ok "全部流量中转已添加：${relay_user}（落地 SOCKS：${ip}:${relay_port}）"
   else
-    warn "全部流量中转添加失败，已返回。"
+    warn "全部流量中转添加失败。"
   fi
   pause
   return 0
@@ -741,13 +742,9 @@ relay_add_preset_rules() {
   files_json="$(split_rule_files_json_from_args "${files[@]}")" || return 1
   if split_rule_has_warp_conflicts "$files_json"; then
     has_warp_conflict=1
-    split_rule_confirm_warp_to_relay "$files_json" || {
-      warn "已取消，未修改部分流量中转规则。"
-      pause
-      return 0
-    }
+    split_rule_confirm_warp_to_relay "$files_json" || return 0
   fi
-  relay_select_or_prompt_partial_landing "$json" landing_json || { pause; return 0; }
+  relay_select_or_prompt_partial_landing "$json" landing_json || { pause_unless_cancelled $?; return 0; }
   meta_json="$(meta_load)"
   warp_json="$(warp_rule_remove_meta_by_files_json_from "$(warp_meta_json)" "$files_json")" || return 1
   relay_json="$(relay_meta_json)"
@@ -770,7 +767,7 @@ relay_custom_rule_menu() {
   echo -e "  ${D}说明：填入 SagerNet 规则名（如 openai），该网站流量将转发至所选落地机。${NC}"
   echo -e "  ${D}规则列表：${RELAY_RULE_LOOKUP_URL}${NC}"
   echo ""
-  read -r -p "  请输入规则名（回车返回）：" raw
+  read -r -p "  请输入规则名（回车返回）: " raw
   [ -n "${raw:-}" ] || return 0
   file="$(relay_normalize_rule_file "$raw")" || { pause; return 1; }
   if ! relay_validate_rule_file "$file"; then
@@ -782,13 +779,9 @@ relay_custom_rule_menu() {
   files_json="$(split_rule_files_json_from_args "$file")" || return 1
   if split_rule_has_warp_conflicts "$files_json"; then
     has_warp_conflict=1
-    split_rule_confirm_warp_to_relay "$files_json" || {
-      warn "已取消，未修改部分流量中转规则。"
-      pause
-      return 0
-    }
+    split_rule_confirm_warp_to_relay "$files_json" || return 0
   fi
-  relay_select_or_prompt_partial_landing "$json" landing_json || { pause; return 0; }
+  relay_select_or_prompt_partial_landing "$json" landing_json || { pause_unless_cancelled $?; return 0; }
   meta_json="$(meta_load)"
   warp_json="$(warp_rule_remove_meta_by_files_json_from "$(warp_meta_json)" "$files_json")" || return 1
   relay_json="$(relay_rule_add_meta_to_json "$(relay_meta_json)" "$name" "$file" "$landing_json")" || return 1
@@ -855,7 +848,7 @@ relay_delete() {
   echo -e "  ${D}0. 返回${NC}"
   echo ""
   echo -e "  ${D}提示：多个编号用 + 连接，例如 1+3${NC}"
-  read -r -p "  请输入要删除的编号（回车返回）：" choice
+  read -r -p "  请输入要删除的编号（回车返回）: " choice
   [ -n "${choice:-}" ] || return 0
   [ "$choice" = "0" ] && return 0
 
@@ -866,11 +859,11 @@ relay_delete() {
   done
   if [ "$has_delete_all" = "1" ]; then
     if [ "${#picks[@]}" -ne 1 ]; then
-      err "删除全部中转规则不能和其它编号一起使用。"
+      err "删除全部中转规则不能和其他编号一起使用。"
       pause
       return 1
     fi
-    ask_confirm_yn "确认删除全部中转规则？(y/N): " || return 0
+    ask_confirm_yn "确认删除全部中转规则？[y/N]: " || return 0
   fi
 
   updated_json="$json"
@@ -885,7 +878,7 @@ relay_delete() {
           node_part($2)==n { print $2 }'
       } | awk 'NF' | sort -u | jq -R . | jq -s '.')"
       updated_json="$(remove_relays_by_user_names "$updated_json" "$users_json")" || {
-        err "删除全部流量中转失败，已中止，未写入配置。"
+        err "删除全部流量中转失败，未写入配置。"
         pause
         return 1
       }
@@ -911,7 +904,7 @@ relay_delete() {
               node_part($2)==n { print $2 }'
           } | awk 'NF' | sort -u | jq -R . | jq -s '.')"
           updated_json="$(remove_relays_by_user_names "$updated_json" "$users_json")" || {
-            err "删除全部流量中转失败，已中止，未写入配置。"
+            err "删除全部流量中转失败，未写入配置。"
             pause
             return 1
           }
@@ -931,7 +924,7 @@ relay_delete() {
 
   meta_json="$(relay_meta_replace_in_meta_json "$meta_json" "$relay_json")" || return 1
   final_json="$(relay_project_partial_state_with_meta "$updated_json" "$meta_json")" || {
-    err "重建中转规则失败，已中止，未写入配置。"
+    err "中转规则更新失败，未写入配置。"
     pause
     return 1
   }
@@ -962,7 +955,7 @@ relay_delete() {
       ok "部分流量中转已删除。"
     fi
   else
-    warn "中转规则删除失败，已返回。"
+    warn "中转规则删除失败。"
   fi
   pause
   return 0

@@ -488,7 +488,7 @@ ask_confirm_yes() {
 }
 
 ask_confirm_yn() {
-  local prompt="${1:-确认继续吗？[y/N]: }"
+  local prompt="${1:-确认继续？[y/N]: }"
   [[ "$prompt" == "  "* ]] || prompt="  ${prompt}"
   local ans
   printf '%s' "$prompt" >&2

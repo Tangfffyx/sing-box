@@ -41,7 +41,7 @@ ensure_grpcurl() {
     x86_64) asset_name="grpcurl_${ver}_linux_x86_64.tar.gz" ;;
     aarch64|arm64) asset_name="grpcurl_${ver}_linux_arm64.tar.gz" ;;
     *)
-      warn "当前架构暂不支持自动下载 grpcurl：$(uname -m)"
+      warn "当前 CPU 架构不支持自动安装流量统计组件：$(uname -m)"
       return 1
       ;;
   esac
@@ -52,9 +52,9 @@ ensure_grpcurl() {
     warn "下载流量统计组件失败。"
     return 1
   fi
-  tar -xzf "$tmp_dir/grpcurl.tar.gz" -C "$tmp_dir" || { rm -rf "$tmp_dir"; warn "解压 grpcurl 失败。"; return 1; }
-  [ -f "$tmp_dir/grpcurl" ] || { rm -rf "$tmp_dir"; warn "grpcurl 安装包中未找到 grpcurl。"; return 1; }
-  install -m 755 "$tmp_dir/grpcurl" "$GRPCURL_BIN" || { rm -rf "$tmp_dir"; warn "安装 grpcurl 失败。"; return 1; }
+  tar -xzf "$tmp_dir/grpcurl.tar.gz" -C "$tmp_dir" || { rm -rf "$tmp_dir"; warn "流量统计组件解压失败。"; return 1; }
+  [ -f "$tmp_dir/grpcurl" ] || { rm -rf "$tmp_dir"; warn "流量统计组件安装包不完整。"; return 1; }
+  install -m 755 "$tmp_dir/grpcurl" "$GRPCURL_BIN" || { rm -rf "$tmp_dir"; warn "流量统计组件安装失败。"; return 1; }
   rm -rf "$tmp_dir"
   return 0
 }
@@ -66,7 +66,7 @@ ensure_grpcurl_logged() {
   if ensure_grpcurl; then
     return 0
   fi
-  warn "grpcurl 安装失败，用户流量读数可能不可用。"
+  warn "流量统计组件安装失败，用户流量可能无法统计。"
   return 1
 }
 
@@ -99,7 +99,7 @@ ensure_v2ray_api_on_json() {
 
 v2ray_api_query() {
   local method="$1" payload="$2"
-  [ -x "$GRPCURL_BIN" ] || { warn "缺少 grpcurl，统计不可用。"; return 1; }
+  [ -x "$GRPCURL_BIN" ] || { warn "缺少流量统计组件，暂时无法统计流量。"; return 1; }
   [ -s "$V2RAY_PROTO_V2RAY" ] || ensure_v2ray_api_proto_files || return 1
   "$GRPCURL_BIN" -plaintext -connect-timeout 2 -max-time 3 \
     -import-path "$(dirname "$V2RAY_PROTO_V2RAY")" -proto "$(basename "$V2RAY_PROTO_V2RAY")" \
@@ -191,7 +191,7 @@ _sync_user_usage_counters_body() {
   local snapshot db_json
   snapshot="$(query_usage_snapshot)" || { warn "流量采样失败，本次保持原统计数据不变。"; return 1; }
   db_json="$(account_usage_snapshot "$(user_db_load)" "$snapshot")" || return 1
-  user_db_save "$db_json" || { warn "流量数据保存失败：$USER_DB_FILE"; return 1; }
+  user_db_save "$db_json" || { warn "流量数据保存失败。"; tech_detail "$USER_DB_FILE"; return 1; }
 }
 
 # ---------- Meta 存储（Reality 公钥、分流与跳跃元数据） ----------

@@ -7,7 +7,7 @@
 set -Eeuo pipefail
 
 # -------------------- 版本 --------------------
-SCRIPT_VERSION="8.0.4"
+SCRIPT_VERSION="8.0.5"
 
 # -------------------- 路径常量 --------------------
 CONFIG_FILE="/etc/sing-box/config.json"
@@ -76,15 +76,19 @@ say()  { echo -e "  ${C}•${NC} $*"; }
 ok()   { echo -e "  ${G}✓${NC} $*"; }
 warn() { echo -e "  ${Y}!${NC} $*" >&2; }
 err()  { echo -e "  ${R}✗${NC} $*" >&2; }
+# 报错下方的灰色技术信息（供用户截图反馈排查，主句保持大白话）
+tech_detail() { echo -e "    ${D}技术详情：$*${NC}" >&2; }
 ui_error_friendly() {
   local summary="$1" advice="${2:-}" detail="${3:-}"
   err "$summary"
   [ -n "$advice" ] && echo -e "  ${Y}建议：${NC}${advice}" >&2
   if [ -n "$detail" ]; then
-    echo -e "  ${D}技术详情：${detail}${NC}" >&2
+    tech_detail "$detail"
   fi
 }
 pause(){ read -r -n 1 -p "  按任意键继续..." || true; echo ""; }
+# 返回码 2 表示用户主动回车/0 返回：直接返回，不提示也不暂停；其他失败照常暂停看报错
+pause_unless_cancelled(){ [ "${1:-1}" -eq 2 ] || pause; }
 ui_echo(){ printf '%b\n' "$*" >&2; }
 
 ui_hr() {

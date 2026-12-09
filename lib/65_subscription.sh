@@ -274,7 +274,7 @@ EOF
       rc-service "$SUB_SERVICE" restart >/dev/null 2>&1 || return 1
       ;;
     *)
-      err "未识别的 init 系统，无法开启订阅服务。"
+      err "无法识别系统的服务管理方式，无法开启订阅服务。"; tech_detail "需要 systemd 或 OpenRC"
       return 1
       ;;
   esac

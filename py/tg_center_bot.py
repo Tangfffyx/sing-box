@@ -251,15 +251,13 @@ def user_total(user):
 
 def status_text(user):
     if user.get("enabled") is True:
-        return "开启"
+        return "正常"
     reason = user.get("disabled_reason")
     if reason == "expired":
-        return "关闭（到期）"
-    if reason == "quota_exceeded":
-        return "关闭（超量）"
-    if reason == "manual":
-        return "关闭（手动停用）"
-    return "关闭"
+        return "已过期停用"
+    if reason in ("quota_exceeded", "quota"):
+        return "超流量停用"
+    return "手动停用"
 
 
 def find_report_user(cfg, binding):
@@ -812,7 +810,7 @@ def admin_quota_menu(chat_id, vps_id, idx, message_id=None):
     if not report or not user:
         admin_vps(chat_id, vps_id, message_id)
         return
-    text = f"套餐设置\n\n{report.get('vps_name') or vps_id} / {user.get('username')}\n当前套餐：{quota_text(user.get('quota_gb') or 0)}"
+    text = f"套餐设置\n\n{report.get('vps_name') or vps_id} / {user.get('username')}\n流量上限：{quota_text(user.get('quota_gb') or 0)}"
     keyboard = [
         [{"text": "50G", "callback_data": f"a:quota:{vps_id}:{idx}:50"}, {"text": "100G", "callback_data": f"a:quota:{vps_id}:{idx}:100"}, {"text": "250G", "callback_data": f"a:quota:{vps_id}:{idx}:250"}],
         [{"text": "自定义", "callback_data": f"a:quota_custom:{vps_id}:{idx}"}, {"text": "返回", "callback_data": f"a:user:{vps_id}:{idx}"}],
@@ -987,7 +985,7 @@ def handle_waiting_input(chat_id, tg_id, text):
         clear_waiting_input(tg_id)
         create_admin_confirmation(chat_id, tg_id, "\n".join([
             f"确认将 {title}",
-            f"套餐改为 {quota_text(quota)}？",
+            f"流量上限改为 {quota_text(quota)}？",
         ]), "set_quota", vps_id, username, {"quota_gb": quota}, back_data)
         return True
     if action == "renew":
@@ -1163,7 +1161,7 @@ def handle_callback(cb):
                     render_page(chat_id, f"无法启用：该用户已过期（{exp.isoformat()}），请先续期或修改到期日。", back_keyboard(f"a:user:{vps_id}:{uref}"), message_id)
                     return
                 if quota > 0 and user_total(user) >= quota * (1024 ** 3):
-                    render_page(chat_id, "无法启用：该用户已超流量，请先清零流量或调大套餐。", back_keyboard(f"a:user:{vps_id}:{uref}"), message_id)
+                    render_page(chat_id, "无法启用：该用户已超流量，请先清零流量或调大流量上限。", back_keyboard(f"a:user:{vps_id}:{uref}"), message_id)
                     return
             word = "启用" if target else "停用"
             create_admin_confirmation(chat_id, tg_id, f"确认{word}用户 {report.get('vps_name') or vps_id} / {user.get('username')}？", "set_enabled", vps_id, user.get("username"), {"enabled": target}, f"a:user:{vps_id}:{uref}", message_id)
@@ -1201,7 +1199,7 @@ def handle_callback(cb):
         if user:
             create_admin_confirmation(chat_id, tg_id, "\n".join([
                 f"确认将 {report_user_title(report, vps_id, user)}",
-                f"套餐改为 {quota_text(quota)}？",
+                f"流量上限改为 {quota_text(quota)}？",
             ]), "set_quota", vps_id, user.get("username"), {"quota_gb": quota}, f"a:user:{vps_id}:{uref}", message_id)
     elif admin and data.startswith("a:quota_custom:"):
         _, _, vps_id, uref = data.split(":", 3)
@@ -1213,7 +1211,7 @@ def handle_callback(cb):
                 "双向800G流量填写400。",
                 "单向500G流量填写500。",
                 "",
-                "请输入新的套餐流量，0 表示不限。",
+                "请输入新的流量上限（GB），0 表示不限。",
             ]), message_id)
     elif admin and data.startswith("a:more:"):
         clear_waiting_input(tg_id)
@@ -1408,7 +1406,7 @@ def collect_reminders(cfg, report):
             period = user.get("last_reset_period") or today().strftime("%Y-%m")
             akey = f"admin:{vps_id}:{uname}:quota_stopped:{period}"
             if not notify_state.get(akey):
-                _queue_admin(f"⚠️ 超流量停用：{title}\n已用流量达到套餐上限，系统已自动停用。", akey)
+                _queue_admin(f"⚠️ 超流量停用：{title}\n已用流量达到流量上限，系统已自动停用。", akey)
         exp = parse_date(user.get("expire_at") or "0")
         if exp is not None:
             days = (exp - today()).days

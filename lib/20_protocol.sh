@@ -189,18 +189,14 @@ auto_pick_tls_domain() {
 choose_tls_domain() {
   local proto_label="$1" mode="${2:-selfsigned}" choice manual picked picked_ms tmp_pick
   if [ "$mode" = "reality" ]; then
-    ui_echo "  ${C}1.${NC} 自动测速选择推荐域名（推荐，真实握手测速）"
+    ui_echo "  ${C}1.${NC} 自动测速选择推荐域名（推荐）"
     ui_echo "  ${C}2.${NC} 手动输入域名"
     read -r -p "  请选择域名填写方式（回车默认 1）: " choice
     case "${choice:-1}" in
       2)
         read -r -p "  请输入${proto_label}域名（回车返回）: " manual
         manual="$(trim_ws "${manual:-}")"
-        if [ -z "$manual" ]; then
-          warn "输入无效，已返回上一级。"
-          pause >&2
-          return 1
-        fi
+        [ -n "$manual" ] || return 1
         param_echo "SNI" "$manual"
         echo "$manual"
         ;;
@@ -220,7 +216,7 @@ choose_tls_domain() {
           param_echo "SNI" "${picked} (${picked_ms} ms)"
           echo "$picked"
         else
-          warn "自动测速失败，已返回上一级。"
+          warn "自动测速失败，请稍后重试或手动输入域名。"
           pause >&2
           return 1
         fi
@@ -451,7 +447,7 @@ build_hysteria2_inbound() {
   entry_key="$(entry_key_from_parts hysteria2 "$port")"
   case "$obfs_type" in
     ""|salamander|gecko) ;;
-    *) err "不支持的 Hysteria2 混淆类型：$obfs_type（仅支持 salamander/gecko/不启用）。"; return 1 ;;
+    *) err "不支持的 Hysteria2 混淆类型：$obfs_type"; return 1 ;;
   esac
   [ -n "$pass" ] || pass="$(random_url_safe_password 16)"
   if [ -n "$obfs_type" ]; then

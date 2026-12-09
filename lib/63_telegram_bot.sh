@@ -331,7 +331,7 @@ EOF
       rc-service "$TG_CENTER_SERVICE" restart
       ;;
     *)
-      err "未识别的 init 系统，无法安装主控服务。"
+      err "无法识别系统的服务管理方式，无法安装主控服务。"; tech_detail "需要 systemd 或 OpenRC"
       return 1
       ;;
   esac
@@ -451,7 +451,7 @@ tg_task_exec_set_enabled() {
       return 1
     fi
     if [ "${qgb:-0}" -gt 0 ] && [ "${used:-0}" -ge $((qgb * 1073741824)) ]; then
-      echo "无法启用：该用户已超流量，请先清零流量或调大套餐。"
+      echo "无法启用：该用户已超流量，请先清零流量或调大流量上限。"
       return 1
     fi
     new_db="$(echo "$db_json" | jq --arg u "$username" '.users[$u].enabled = true | .users[$u].disabled_reason = null')" || return 1
@@ -604,7 +604,7 @@ tg_process_tasks() {
     elif [ "$receipt_status" = "running" ]; then
       # 上一次执行后崩在落盘前；为安全起见不重复执行，标记失败让主控判断
       ok_value=false
-      msg="任务上一次执行未完整落盘，已拒绝重复执行，请人工确认。"
+      msg="该任务上次执行未完成，为防止重复执行已拒绝，请手动确认用户状态。"
       tg_task_receipt_finalize "$task_id" false "$msg" >/dev/null 2>&1 || true
     else
       # 新任务：先预留 receipt 占位，预留失败就拒绝执行（保证落盘可查）
@@ -620,7 +620,7 @@ tg_process_tasks() {
       fi
       # 落盘最终结果；落盘失败时绝不上报成功
       if ! tg_task_receipt_finalize "$task_id" "$ok_value" "$msg" >/dev/null 2>&1; then
-        warn "任务回执落盘失败：$task_id（不上报，等待下次重试）"
+        warn "任务结果保存失败，将在下次同步时重试。"; tech_detail "$task_id"
         continue
       fi
       if [ "$ok_value" = "true" ]; then
@@ -840,7 +840,7 @@ tg_refresh_after_singbox_install() {
 
   if [ "$role" = "center" ]; then
     if ! tg_install_center_service; then
-      warn "TG Bot 主控服务刷新失败，请稍后进入 Telegram Bot 检查。"
+      warn "TG Bot 主控服务刷新失败，请稍后进入「Telegram Bot」检查。"
       return 0
     fi
   fi
@@ -873,7 +873,7 @@ tg_start_existing_config() {
   }
   if run_with_spinner "正在向主控机上报本机状态..." _do_tg_report_now "$_err_file"; then
     rm -f "$_err_file" >/dev/null 2>&1 || true
-    ok "TG Bot 已启动并完成首次上报，在 Telegram 机器人中点击「刷新」即可查看。"
+    ok "TG Bot 已启动并完成首次上报，在 TG Bot 中点击「刷新」即可查看。"
   else
     local _reason=""
     [ -n "$_err_file" ] && [ -s "$_err_file" ] && _reason="$(cat "$_err_file" 2>/dev/null || true)"
@@ -907,7 +907,7 @@ tg_setup_center() {
     [ -n "$token" ] || token="$cur_token"
   else
     read -r -p "  Bot Token（回车返回）: " token
-    [ -n "$token" ] || { warn "已返回。"; pause; return 1; }
+    [ -n "$token" ] || return 1
   fi
 
   if [ -n "$cur_admin" ]; then
@@ -915,7 +915,7 @@ tg_setup_center() {
     [ -n "$admin_id" ] || admin_id="$cur_admin"
   else
     read -r -p "  管理员 TG ID（回车返回）: " admin_id
-    [ -n "$admin_id" ] || { warn "已返回。"; pause; return 1; }
+    [ -n "$admin_id" ] || return 1
   fi
   [[ "$admin_id" =~ ^[0-9]+$ ]] || { warn "管理员 TG ID 必须是数字。"; pause; return 1; }
 
@@ -923,7 +923,7 @@ tg_setup_center() {
     read -r -p "  主控监听端口（回车保持当前值: ${cur_port}）: " port
     port="${port:-$cur_port}"
   else
-    read -r -p "  主控监听端口（默认: 25888）: " port
+    read -r -p "  主控监听端口（回车默认 25888）: " port
     port="${port:-25888}"
   fi
   is_valid_port "$port" || { warn "端口无效。"; pause; return 1; }
@@ -933,7 +933,7 @@ tg_setup_center() {
     [ -n "$vps_name" ] || vps_name="$cur_vps_name"
   else
     read -r -p "  本机名称（支持中文，如 香港CN2，回车返回）: " vps_name
-    [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
+    [ -n "$vps_name" ] || return 1
   fi
 
   echo ""
@@ -975,7 +975,7 @@ tg_setup_center() {
   }
   if run_with_spinner "正在向主控机上报本机状态..." _do_tg_report_now "$_err_file"; then
     rm -f "$_err_file" >/dev/null 2>&1 || true
-    ok "本机数据已上报，在 Telegram 机器人中发送 /start 或点击「刷新」即可查看。"
+    ok "本机数据已上报，在 TG Bot 中发送 /start 或点击「刷新」即可查看。"
   else
     local _reason=""
     [ -n "$_err_file" ] && [ -s "$_err_file" ] && _reason="$(cat "$_err_file" 2>/dev/null || true)"
@@ -984,10 +984,10 @@ tg_setup_center() {
   fi
   join_uri="$(tg_build_join_uri "$public_url" "$secret" 2>/dev/null || true)"
   echo ""
-  ok "主控机已就绪！"
+  ok "主控机已就绪。"
   param_echo "Bot 用户名" "@${username}"
   [ -n "$join_uri" ] && param_echo "被控机接入串" "$join_uri"
-  echo -e "  ${D}提示：复制上方接入串到其他 VPS 的「接入主控机」粘贴即可一键接入。${NC}"
+  echo -e "  ${D}提示：复制上方接入串，到其他 VPS 的「把本机接入主控机」中粘贴即可接入。${NC}"
   echo ""
   pause
 }
@@ -997,10 +997,10 @@ tg_setup_agent() {
   local cur_url cur_secret cur_vps_name
   clear
   print_rect_title "把本机接入主控机" 56
-  echo -e "  ${B}接入步骤（3 秒完成）：${NC}"
+  echo -e "  ${B}接入步骤：${NC}"
   echo -e "    ${D}1. 先在「主控机」的 Telegram Bot 页面复制以 sb-tg:// 开头的「接入串」${NC}"
   echo -e "    ${D}2. 在下方直接粘贴该接入串，并给当前这台 VPS 起一个好认的名字（如 日本东京）${NC}"
-  echo -e "    ${D}3. 确保主控机已放行监听端口（默认 25888），接入后即可在主控机器人里统一管理${NC}"
+  echo -e "    ${D}3. 确保主控机已放行监听端口（默认 25888），接入后即可在 TG Bot 里统一管理${NC}"
   echo ""
   cfg="$(tg_config_load)"
   cur_url="$(echo "$cfg" | jq -r '.center_url // empty')"
@@ -1026,14 +1026,14 @@ tg_setup_agent() {
       read -r -p "  主控地址（如 http://1.2.3.4:25888，回车返回）: " center_url
     fi
     center_url="$(tg_normalize_url "$center_url")"
-    [ -n "$center_url" ] || { warn "已返回。"; pause; return 1; }
+    [ -n "$center_url" ] || return 1
 
     if [ -n "$cur_secret" ]; then
       read -r -p "  接入密钥（回车保持当前值）: " secret
       [ -n "$secret" ] || secret="$cur_secret"
     else
       read -r -p "  接入密钥（回车返回）: " secret
-      [ -n "$secret" ] || { warn "接入密钥不能为空。"; pause; return 1; }
+      [ -n "$secret" ] || return 1
     fi
   fi
 
@@ -1042,7 +1042,7 @@ tg_setup_agent() {
     [ -n "$vps_name" ] || vps_name="$cur_vps_name"
   else
     read -r -p "  本机名称（支持中文，如 日本东京，回车返回）: " vps_name
-    [ -n "$vps_name" ] || { warn "本机名称不能为空。"; pause; return 1; }
+    [ -n "$vps_name" ] || return 1
   fi
 
   echo ""
@@ -1065,7 +1065,7 @@ tg_setup_agent() {
   }
   if run_with_spinner "正在向主控机上报本机状态..." _do_tg_report_now "$_err_file"; then
     rm -f "$_err_file" >/dev/null 2>&1 || true
-    ok "已接入主控机，在 Telegram 机器人中点击「刷新」即可查看；若暂未显示，请稍候片刻再刷新。"
+    ok "已接入主控机，在 TG Bot 中点击「刷新」即可查看；若暂未显示，请稍候片刻再刷新。"
   else
     local _reason=""
     [ -n "$_err_file" ] && [ -s "$_err_file" ] && _reason="$(cat "$_err_file" 2>/dev/null || true)"
@@ -1090,8 +1090,8 @@ tg_generate_bind_link_menu() {
   print_rect_title "生成用户查流量链接" 56
   echo -e "  ${B}使用说明：${NC}"
   echo -e "    ${D}1. 在下方选择要绑定的拼车用户，脚本会生成一条 10 分钟内有效的一次性链接${NC}"
-  echo -e "    ${D}2. 把链接发给对方，对方直接粘贴发送给机器人（或在 Telegram 中点开）即可完成绑定${NC}"
-  echo -e "    ${D}3. 绑定后对方只能查看自己的流量、套餐与到期日，并接收 90% 流量与临期提醒，看不到其他用户${NC}"
+  echo -e "    ${D}2. 把链接发给对方，对方直接粘贴发送给 TG Bot（或在 Telegram 中点开）即可完成绑定${NC}"
+  echo -e "    ${D}3. 绑定后对方只能查看自己的流量、流量上限与到期日，并接收 90% 流量与临期提醒，看不到其他用户${NC}"
   echo ""
   local i=1
   for username in "${usernames[@]}"; do
@@ -1182,7 +1182,7 @@ tg_disable_menu() {
   read -r -p "  请选择操作（回车返回）: " mode
   case "${mode:-}" in
     1)
-      ask_confirm_yn "  确认停用 TG Bot 并保留配置吗？[y/N]: " || return 0
+      ask_confirm_yn "  确认停用 TG Bot 并保留配置？[y/N]: " || return 0
       remove_tg_agent_cron || true
       tg_stop_center_service || true
       rm -f "$TG_CENTER_APP" >/dev/null 2>&1 || true
@@ -1225,12 +1225,12 @@ telegram_bot_manager_menu() {
       echo -e "  ${D}本机是被控机，数据与远程管理已接入主控机。${NC}"
       echo ""
     else
-      echo -e "  ${UI_TXT}通过 Telegram 机器人集中管理多台 VPS 的用户流量（类似 VPS 探针）：${NC}"
+      echo -e "  ${UI_TXT}通过 TG Bot 集中管理多台 VPS 的用户流量（类似 VPS 探针）：${NC}"
       echo -e "    ${D}• 管理员：随时查所有机器流量、远程停用/续期/改套餐，接收失联与到期提醒${NC}"
       echo -e "    ${D}• 拼车用户：绑定后可自助查自己的流量，自动收到超额和到期提醒${NC}"
       echo ""
       echo -e "  ${B}快速上手（共 4 步）：${NC}"
-      echo -e "    ${D}第 1 步：挑 1 台稳定的 VPS，选「1. 把本机设为主控机」（只需填一次机器人信息）${NC}"
+      echo -e "    ${D}第 1 步：挑 1 台稳定的 VPS，选「1. 把本机设为主控机」（只需填一次 Bot 信息）${NC}"
       echo -e "    ${D}第 2 步：在主控机复制「接入串」，去其他 VPS 选「2. 把本机接入主控机」粘贴即可${NC}"
       echo -e "    ${D}第 3 步：在任意一台机器选「生成用户查流量链接」，把链接发给拼车用户${NC}"
       echo -e "    ${D}第 4 步：拼车用户把链接直接粘贴发送给 TG Bot，即可自助查询流量与接收提醒${NC}"
