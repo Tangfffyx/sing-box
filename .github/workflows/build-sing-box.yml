@@ -18,23 +18,24 @@ jobs:
   check-build-release:
     runs-on: ubuntu-latest
 
-    steps:
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y jq curl tar gzip
+    # jq、curl、tar、gzip、gh 均为 GitHub 编译机预装，无需再装。
+    # 查询 GitHub 接口一律带仓库令牌，避免共享编译机匿名访问被限流导致当天编译失败。
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+    steps:
       - name: Get latest upstream release
         id: latest
         run: |
-          latest_tag=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r .tag_name)
+          latest_tag=$(gh api repos/SagerNet/sing-box/releases/latest --jq .tag_name)
+          test -n "$latest_tag"
           echo "tag=$latest_tag" >> "$GITHUB_OUTPUT"
           echo "version=${latest_tag#v}" >> "$GITHUB_OUTPUT"
 
       - name: Get current release in this repo and decide whether to build
         id: current
         run: |
-          current_tag=$(curl -fsSL https://api.github.com/repos/${{ github.repository }}/releases/latest 2>/dev/null | jq -r '.tag_name // empty' || true)
+          current_tag=$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.tag_name // empty' 2>/dev/null || true)
           echo "tag=$current_tag" >> "$GITHUB_OUTPUT"
 
           if [ "${{ inputs.force_build }}" != "true" ] && [ "${{ steps.latest.outputs.tag }}" = "$current_tag" ]; then
@@ -75,7 +76,7 @@ jobs:
         id: mieru
         run: |
           cd sing-box-src
-          mbox_tag=$(curl -fsSL https://api.github.com/repos/enfein/mbox/releases/latest | jq -r '.tag_name // empty')
+          mbox_tag=$(gh api repos/enfein/mbox/releases/latest --jq '.tag_name // empty')
           test -n "$mbox_tag"
           git fetch --no-tags https://github.com/enfein/mbox.git "refs/tags/${mbox_tag}:refs/mbox/${mbox_tag}"
           git rev-parse --verify "refs/tags/${mbox_tag}" >/dev/null
@@ -109,8 +110,9 @@ jobs:
           # 原项目 ldflags
           base_ldflags=$(tr '\n' ' ' < release/LDFLAGS | sed 's/  */ /g')
 
-          # 显式写入版本号，避免 sing-box version 显示 unknown
-          final_ldflags="-X 'github.com/sagernet/sing-box/constant.Version=${{ steps.latest.outputs.version }}' ${base_ldflags}"
+          # 显式写入版本号，避免 sing-box version 显示 unknown；
+          # 与官方一致追加 -s -w -buildid=，去掉调试符号（体积约减 40%，不影响运行）
+          final_ldflags="-X 'github.com/sagernet/sing-box/constant.Version=${{ steps.latest.outputs.version }}' ${base_ldflags} -s -w -buildid="
 
           echo "tags=$final_tags" >> "$GITHUB_OUTPUT"
           echo "ldflags=$final_ldflags" >> "$GITHUB_OUTPUT"
@@ -152,6 +154,16 @@ jobs:
           printf '%s' '{"inbounds":[{"type":"mieru","tag":"mieru-check","listen":"127.0.0.1","listen_port":1,"transport":"TCP","users":[{"name":"check","password":"check"}]}]}' > mieru-check.json
           dist/linux-amd64/sing-box check -c mieru-check.json
 
+      # arm64 无法在 x86 编译机上直接运行，改读程序内嵌的编译信息核对架构、流量统计与 mieru。
+      # 版本号与 amd64 共用同一组 ldflags（上一步已实际运行核对）；Go 开 -trimpath 时不记录 ldflags，故不在此重复检查。
+      - name: Verify arm64 build info
+        if: steps.current.outputs.should_build == 'true'
+        run: |
+          info=$(go version -m dist/linux-arm64/sing-box)
+          printf '%s\n' "$info" | grep -E '^\s+build\s+GOARCH=arm64$'
+          printf '%s\n' "$info" | grep -E '^\s+build\s+-tags=.*with_v2ray_api'
+          printf '%s\n' "$info" | grep -E '^\s+dep\s+github.com/enfein/mieru/v3\s'
+
       - name: Verify all binaries exist
         if: steps.current.outputs.should_build == 'true'
         run: |
@@ -168,30 +180,23 @@ jobs:
           cp dist/linux-amd64/sing-box release-files/sing-box-linux-amd64
           cp dist/linux-arm64/sing-box release-files/sing-box-linux-arm64
 
-          sha256sum release-files/* > release-files/sha256sum.txt
+          # 标准格式（只写文件名、不带目录），sha256sum -c 可直接校验；旧脚本按文件名匹配，两种格式都兼容
+          (cd release-files && sha256sum sing-box-linux-* > ../sha256sum.txt)
+          mv sha256sum.txt release-files/sha256sum.txt
+          cat release-files/sha256sum.txt
 
-      - name: Delete existing tag release if needed
+      # 同名版本已存在（强制重编）时原地覆盖文件，不再先删后建，避免中间几分钟该版本下载失败
+      - name: Publish release
         if: steps.current.outputs.should_build == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${{ steps.latest.outputs.tag }}"
-          gh release delete "$tag" -R "${{ github.repository }}" -y --cleanup-tag || true
-
-      - name: Create release with gh
-        if: steps.current.outputs.should_build == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          tag="${{ steps.latest.outputs.tag }}"
-          gh release create "$tag" \
-            release-files/sing-box-linux-amd64 \
-            release-files/sing-box-linux-arm64 \
-            release-files/sing-box-linux-amd64.tar.gz \
-            release-files/sing-box-linux-arm64.tar.gz \
-            release-files/sha256sum.txt \
-            --repo "${{ github.repository }}" \
-            --title "$tag" \
-            --notes "Auto-built sing-box with with_v2ray_api, with_naive_outbound and mieru (from enfein/mbox ${{ steps.mieru.outputs.mbox_tag }}, mieru ${{ steps.mieru.outputs.mieru_ver }})"
+          repo="${{ github.repository }}"
+          notes="Auto-built sing-box with with_v2ray_api, with_naive_outbound and mieru (from enfein/mbox ${{ steps.mieru.outputs.mbox_tag }}, mieru ${{ steps.mieru.outputs.mieru_ver }})"
+          if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
+            gh release upload "$tag" release-files/* -R "$repo" --clobber
+            gh release edit "$tag" -R "$repo" --notes "$notes"
+          else
+            gh release create "$tag" release-files/* -R "$repo" --title "$tag" --notes "$notes"
+          fi
 
       # 保留历史 release/tag，供指定版本安装与故障回退。
