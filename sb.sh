@@ -16,7 +16,7 @@
 set -Eeuo pipefail
 
 # -------------------- 版本 --------------------
-SCRIPT_VERSION="8.0.5"
+SCRIPT_VERSION="8.0.6"
 
 # -------------------- 路径常量 --------------------
 CONFIG_FILE="/etc/sing-box/config.json"
@@ -54,13 +54,10 @@ TG_CONFIG_FILE="/etc/sing-box-manager/telegram.json"
 TG_TASK_RECEIPTS_FILE="/etc/sing-box-manager/tg-task-receipts.json"
 TG_CENTER_APP="/etc/sing-box-manager/tg-center-bot.py"
 TG_CENTER_SERVICE="sb-tg-bot"
+# 订阅链接已于 v8.0.6 删除；以下路径仅用于清理旧版本留下的订阅服务
 SUB_DIR="/etc/sing-box-manager/subscription"
-SUB_TOKENS_FILE="${SUB_DIR}/tokens.json"
-SUB_INDEX_FILE="${SUB_DIR}/index.json"
-SUB_SERVER_FILE="${SUB_DIR}/server.json"
 SUB_APP="/etc/sing-box-manager/sub-server.py"
 SUB_SERVICE="sb-sub"
-SUB_DEFAULT_PORT=25889
 SB_LOCK_FILE="/var/lock/singbox-manager.lock"
 TG_AGENT_LOCK_FILE="/var/lock/singbox-tg-agent.lock"
 
@@ -5998,7 +5995,6 @@ user_manage_single() {
     echo -e "  ${C}5.${NC} ${UI_TXT}修正流量${NC}"
     echo -e "  ${C}6.${NC} ${UI_TXT}一键续期${NC}"
     echo -e "  ${C}7.${NC} ${UI_TXT}导出配置${NC}"
-    echo -e "  ${C}8.${NC} ${UI_TXT}重置订阅${NC}"
     echo -e "  ${D}0. 返回${NC}"
     echo ""
     read -r -p "  请选择操作（回车返回）: " act
@@ -6102,14 +6098,6 @@ user_manage_single() {
         ;;
       7)
         export_configs "$username" || true
-        ;;
-      8)
-        ask_confirm_yn "  重置后旧订阅链接立即失效，确认重置 ${username} 的订阅？[y/N]: " || continue
-        if run_with_spinner "正在重置订阅链接..." sub_reset_token "$username"; then
-          ui_flash_ok "订阅链接已重置，旧链接已失效，新链接可在「导出配置」中查看。"
-        else
-          pause
-        fi
         ;;
       0|q|Q|"") return 0 ;;
       *) warn "无效输入：$act"; sleep 1 ;;
@@ -10104,503 +10092,6 @@ warp_manager_menu() {
 
 # >>>>>>>>> END MODULE: 64_warp.sh <<<<<<<<<<<
 
-# >>>>>>>>> BEGIN MODULE: 65_subscription.sh <<<<<<<<<<<
-# ============================================================
-# 模块: 65_subscription.sh
-# 职责: 用户订阅链接——每台机器自带极简订阅服务（py/sub_server.py），
-#       返回 base64 通用链接 + subscription-userinfo 流量/到期响应头（小火箭格式）
-# 依赖: 00_base.sh, 01_utils.sh, 10_config.sh, 30_route.sh, 50_v2ray_api.sh,
-#       60_user_db.sh, 63_telegram_bot.sh（python3）, 70_export.sh（链接构建）
-# 数据: tokens.json {用户: {uid, token}}；index.json {tokens: {随机码: {user, uid, body}}}；
-#       server.json {port}。节点内容由脚本生成，流量与到期由服务每次请求实时读用户库。
-# ============================================================
-
-# ---------- 随机码 ----------
-
-sub_tokens_load() {
-  if [ -s "$SUB_TOKENS_FILE" ] && jq -e 'type == "object"' "$SUB_TOKENS_FILE" >/dev/null 2>&1; then
-    cat "$SUB_TOKENS_FILE"
-  else
-    echo '{}'
-  fi
-}
-
-# 随机码文件专用锁：后台任务与交互操作同时补发新码时不会互相覆盖
-_sub_with_tokens_lock() {
-  mkdir -p "$SUB_DIR" 2>/dev/null || return 1
-  chmod 700 "$SUB_DIR" 2>/dev/null || true
-  (
-    flock -w 10 9 || exit 1
-    "$@"
-  ) 9>"${SUB_DIR}/.tokens.lock"
-}
-
-# 按用户库校正随机码：沿用有效旧码；新用户、同名新号（uid 变化）补发新码；已删除用户的码作废。
-# 有变化才写盘；回显校正后的 tokens JSON。
-sub_tokens_reconcile() {
-  _sub_with_tokens_lock _sub_tokens_reconcile_body "$@"
-}
-
-_sub_tokens_reconcile_body() {
-  local db_json="$1" tokens kept name uid
-  tokens="$(sub_tokens_load)"
-  kept="$(jq -nc --argjson db "$db_json" --argjson t "$tokens" '
-    reduce (($db.users // {}) | to_entries[]) as $e ({};
-      ($t[$e.key] // null) as $old
-      | if $old != null
-           and (($old.uid // "") | tostring) == (($e.value.uid // "") | tostring)
-           and ((($old.token // "") | tostring) | test("^[A-Za-z0-9]{32}$"))
-        then .[$e.key] = $old else . end)
-  ')" || return 1
-  while IFS=$'\x01' read -r name uid; do
-    [ -n "$name" ] || continue
-    kept="$(printf '%s' "$kept" | jq -c --arg n "$name" --arg u "$uid" --arg tk "$(random_url_safe_password 32)" \
-      '.[$n] = {uid: $u, token: $tk}')" || return 1
-  done < <(printf '%s' "$db_json" | jq -r --argjson t "$kept" '
-    (.users // {}) | to_entries[] | select($t[.key] == null)
-    | [.key, ((.value.uid // "") | tostring)] | join("\u0001")
-  ')
-  if [ "$(printf '%s' "$kept" | jq -Sc .)" != "$(printf '%s' "$tokens" | jq -Sc .)" ]; then
-    atomic_write_json_file "$SUB_TOKENS_FILE" "$kept" "订阅随机码" >/dev/null || return 1
-  fi
-  printf '%s\n' "$kept"
-}
-
-# 重置某用户的随机码：旧链接立即失效
-sub_reset_token() {
-  local username="$1" db_json
-  db_json="$(user_db_load)" || return 1
-  _sub_with_tokens_lock _sub_reset_token_body "$db_json" "$username" || return 1
-  sub_refresh_index >/dev/null 2>&1 || true
-}
-
-_sub_reset_token_body() {
-  local db_json="$1" username="$2" tokens uid
-  tokens="$(_sub_tokens_reconcile_body "$db_json")" || return 1
-  uid="$(printf '%s' "$db_json" | jq -r --arg u "$username" '(.users[$u].uid // "") | tostring')"
-  tokens="$(printf '%s' "$tokens" | jq -c --arg n "$username" --arg u "$uid" --arg tk "$(random_url_safe_password 32)" \
-    '.[$n] = {uid: $u, token: $tk}')" || return 1
-  atomic_write_json_file "$SUB_TOKENS_FILE" "$tokens" "订阅随机码" >/dev/null
-}
-
-# ---------- 订阅内容 ----------
-
-# 当前可用的公网 IP：优先本次会话已获取的，其次 meta 缓存（后台任务不联网查询）
-sub_public_ip() {
-  if [ -n "${_CACHED_PUBLIC_IP:-}" ] && [ "$_CACHED_PUBLIC_IP" != "IP" ]; then
-    printf '%s' "$_CACHED_PUBLIC_IP"
-    return 0
-  fi
-  [ -s "$META_FILE" ] || return 1
-  local ip
-  ip="$(jq -r '.public_ip // ""' "$META_FILE" 2>/dev/null || true)"
-  [ -n "$ip" ] && [ "$ip" != "null" ] && [ "$ip" != "IP" ] || return 1
-  printf '%s' "$ip"
-}
-
-# 生成 index.json：每个用户 = 导出页里他的全部通用链接（不含 SOCKS 对接串），base64 打包。
-# 停用用户的节点已从配置移除，沿用其上一份内容，让他在客户端里仍能看到已用满/已过期。
-sub_refresh_index() {
-  user_db_exists || return 0
-  local json db_json meta_json tokens old_index ip host_fmt
-  json="$(config_load)" || return 1
-  db_json="$(user_db_load)" || return 1
-  meta_json="$(meta_load 2>/dev/null || echo '{}')"
-  [ -n "$meta_json" ] || meta_json='{}'
-  tokens="$(sub_tokens_reconcile "$db_json")" || return 1
-  ip="$(sub_public_ip)" || return 0
-  host_fmt="$(format_host_for_uri "$ip")"
-  old_index='{}'
-  if [ -s "$SUB_INDEX_FILE" ] && jq -e 'type == "object"' "$SUB_INDEX_FILE" >/dev/null 2>&1; then
-    old_index="$(cat "$SUB_INDEX_FILE")"
-  fi
-
-  local links_tmp tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow owner
-  links_tmp="$(mktemp)" || return 1
-  while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do
-    [ -n "$name" ] || continue
-    _export_build_node_lines "$tag" "$proto" "$port" "$sni" "$path" "$sid" "$method" "$server_p" \
-      "$obfs_type" "$obfs_pass" "$name" "$uuid" "$pass" "$flow" "$ip" "$host_fmt" "example.com" "example.com" "$meta_json" || continue
-    [ -z "$_EXP_ERROR" ] && [ "$_EXP_IS_SOCKS" -eq 0 ] && [ -n "$_EXP_LINK" ] || continue
-    owner="$(user_business_name "$name")"
-    printf '%s\x01%s\n' "$owner" "$_EXP_LINK" >> "$links_tmp"
-  done < <(
-    printf '%s\n' "$json" | jq -r "${JQ_SHARED}"'
-      [.inbounds[]?] | sort_by(protocol_sort_index(.tag // "")) | .[]
-      | . as $in | ($in | detect_protocol) as $proto
-      | ($in.users // [])[]?
-      | [($in.tag // ""), $proto, (($in.listen_port // 0) | tostring),
-         ($in.tls.server_name // "www.icloud.com"), (if ($in.transport | type) == "object" then $in.transport.path else null end // "/"),
-         ($in.tls.reality.short_id[0] // ""), ($in.method // "2022-blake3-aes-128-gcm"),
-         ($in.password // ""), ($in.obfs.type // ""), ($in.obfs.password // ""),
-         (.name // .username // ""), (.uuid // ""), (.password // ""), (.flow // "xtls-rprx-vision")]
-      | join("\u0001")
-    '
-  )
-
-  local -A user_links=()
-  local owner_link
-  while IFS= read -r owner_link; do
-    [ -n "$owner_link" ] || continue
-    owner="${owner_link%%$'\x01'*}"
-    user_links["$owner"]+="${owner_link#*$'\x01'}"$'\n'
-  done < "$links_tmp"
-  rm -f "$links_tmp"
-
-  local out='{"tokens":{}}' user uid token links body
-  while IFS=$'\x01' read -r user uid token; do
-    [ -n "$token" ] || continue
-    links="${user_links[$user]:-}"
-    links="${links%$'\n'}"
-    if [ -z "$links" ] && [ "$(jq -r --arg u "$user" '.users[$u].enabled == false' <<<"$db_json")" = "true" ]; then
-      body="$(jq -r --arg u "$user" --arg uid "$uid" \
-        '[(.tokens // {})[] | select(.user == $u and ((.uid // "") | tostring) == $uid) | .body][0] // ""' <<<"$old_index")"
-    elif [ -n "$links" ]; then
-      body="$(b64_std_no_wrap "$links")"
-    else
-      body=""
-    fi
-    out="$(jq -c --arg tk "$token" --arg u "$user" --arg uid "$uid" --arg b "$body" \
-      '.tokens[$tk] = {user: $u, uid: $uid, body: $b}' <<<"$out")" || return 1
-  done < <(jq -r 'to_entries[] | [.key, ((.value.uid // "") | tostring), (.value.token // "")] | join("\u0001")' <<<"$tokens")
-
-  if [ "$(jq -Sc . <<<"$out")" != "$(jq -Sc . <<<"$old_index")" ]; then
-    atomic_write_json_file "$SUB_INDEX_FILE" "$out" "订阅内容" >/dev/null || return 1
-  fi
-  return 0
-}
-
-# ---------- 订阅服务 ----------
-
-sub_server_port() {
-  local port=""
-  [ -s "$SUB_SERVER_FILE" ] && port="$(jq -r '.port // ""' "$SUB_SERVER_FILE" 2>/dev/null || true)"
-  [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
-  printf '%s' "$port"
-}
-
-_sub_port_free() {
-  local port="$1" json
-  json="$(config_load 2>/dev/null || echo '{}')"
-  config_port_in_use_by_layer "$json" "$port" tcp && return 1
-  [ -z "$(system_port_owner "$port" tcp 2>/dev/null || true)" ]
-}
-
-# 端口：固定 25889；被占用时换一个空闲高位端口；定下来后写入 server.json 不再变
-sub_ensure_port() {
-  sub_server_port >/dev/null && return 0
-  local port="" candidate tries=0
-  if _sub_port_free "$SUB_DEFAULT_PORT"; then
-    port="$SUB_DEFAULT_PORT"
-  else
-    while [ "$tries" -lt 40 ]; do
-      candidate=$(( 10000 + (RANDOM * 32768 + RANDOM) % 40000 ))
-      if _sub_port_free "$candidate"; then port="$candidate"; break; fi
-      tries=$((tries + 1))
-    done
-  fi
-  [ -n "$port" ] || return 1
-  atomic_write_json_file "$SUB_SERVER_FILE" "$(jq -nc --argjson p "$port" '{port: $p}')" "订阅服务设置" >/dev/null
-}
-
-sub_write_app() {
-  mkdir -p "$(dirname "$SUB_APP")"
-  local repo_py=""
-  if [ -n "${BASH_SOURCE[0]:-}" ]; then
-    repo_py="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/py/sub_server.py"
-  fi
-  if [ -n "$repo_py" ] && [ -f "$repo_py" ]; then
-    cp -f "$repo_py" "$SUB_APP"
-  else
-    cat > "$SUB_APP" <<'PY'
-#!/usr/bin/env python3
-"""Sing-box 用户订阅服务（极简只读）。
-
-GET /<32位随机码> → base64 通用链接 + subscription-userinfo 响应头（小火箭格式）。
-节点内容由管理脚本预先写入 index.json；流量与到期每次请求实时读取用户数据库。
-用法: sub_server.py <订阅数据目录> <用户数据库路径>
-"""
-import calendar
-import datetime
-import http.server
-import json
-import os
-import re
-import socket
-import sys
-import threading
-
-TOKEN_RE = re.compile(r"^/([A-Za-z0-9]{32})$")
-GIB = 1073741824
-BUSINESS_UTC_OFFSET = 8 * 3600  # 与脚本 BUSINESS_TZ=CST-8 一致
-
-
-class JsonCache:
-    """按文件修改时间缓存 JSON，文件损坏时沿用上一份有效内容。"""
-
-    def __init__(self, path):
-        self.path = path
-        self.mtime = None
-        self.data = {}
-        self.lock = threading.Lock()
-
-    def get(self):
-        with self.lock:
-            try:
-                mtime = os.stat(self.path).st_mtime_ns
-            except OSError:
-                return {}
-            if mtime != self.mtime:
-                try:
-                    with open(self.path, encoding="utf-8") as f:
-                        data = json.load(f)
-                    if isinstance(data, dict):
-                        self.data = data
-                        self.mtime = mtime
-                except (OSError, ValueError):
-                    pass
-            return self.data
-
-
-def _int(value):
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return 0
-
-
-def expire_epoch(expire_at):
-    """到期日 YYYY-MM-DD 当天 00:00（东八区）即视为到期；0/空表示永久。"""
-    text = str(expire_at or "0").strip()
-    if text in ("", "0"):
-        return None
-    try:
-        day = datetime.datetime.strptime(text, "%Y-%m-%d")
-    except ValueError:
-        return None
-    return calendar.timegm(day.timetuple()) - BUSINESS_UTC_OFFSET
-
-
-def userinfo_header(user):
-    """subscription-userinfo: upload=; download=; total=; expire=（不限流量/永久则省略对应项）"""
-    up = max(0, _int(user.get("used_up_bytes")))
-    down = max(0, _int(user.get("used_down_bytes")))
-    used = max(0, up + down + _int(user.get("manual_added_bytes")))
-    upload = min(up, used)
-    parts = ["upload=%d" % upload, "download=%d" % (used - upload)]
-    quota_gb = _int(user.get("quota_gb"))
-    if quota_gb > 0:
-        parts.append("total=%d" % (quota_gb * GIB))
-    expire = expire_epoch(user.get("expire_at"))
-    if expire is not None:
-        parts.append("expire=%d" % expire)
-    return "; ".join(parts)
-
-
-def lookup(index, users, token):
-    """返回 (body, header)；随机码无效、用户已删除或同名新号（uid 不符）时返回 None。"""
-    entry = (index.get("tokens") or {}).get(token)
-    if not isinstance(entry, dict):
-        return None
-    name = entry.get("user") or ""
-    user = (users.get("users") or {}).get(name)
-    if not isinstance(user, dict):
-        return None
-    if str(user.get("uid") or "") != str(entry.get("uid") or ""):
-        return None
-    return str(entry.get("body") or ""), userinfo_header(user)
-
-
-def make_handler(index_cache, db_cache):
-    class Handler(http.server.BaseHTTPRequestHandler):
-        server_version = "nginx"
-        sys_version = ""
-
-        def _serve(self, with_body):
-            match = TOKEN_RE.match(self.path.split("?", 1)[0])
-            found = lookup(index_cache.get(), db_cache.get(), match.group(1)) if match else None
-            if found is None:
-                self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            body, header = found
-            payload = body.encode("ascii", "ignore")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("subscription-userinfo", header)
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            if with_body:
-                self.wfile.write(payload)
-
-        def do_GET(self):
-            self._serve(True)
-
-        def do_HEAD(self):
-            self._serve(False)
-
-        def log_message(self, *args):
-            pass  # 不记访问日志，避免随机码落盘
-
-    return Handler
-
-
-class DualStackServer(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-    address_family = socket.AF_INET6
-
-    def server_bind(self):
-        try:
-            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        except (AttributeError, OSError):
-            pass
-        super().server_bind()
-
-
-def main():
-    if len(sys.argv) != 3:
-        print("usage: sub_server.py <subscription_dir> <user_db_file>", file=sys.stderr)
-        return 2
-    sub_dir, db_file = sys.argv[1], sys.argv[2]
-    try:
-        with open(os.path.join(sub_dir, "server.json"), encoding="utf-8") as f:
-            port = int(json.load(f).get("port") or 25889)
-    except (OSError, ValueError, TypeError):
-        port = 25889
-    handler = make_handler(JsonCache(os.path.join(sub_dir, "index.json")), JsonCache(db_file))
-    try:
-        server = DualStackServer(("::", port), handler)
-    except OSError:
-        server = http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
-        server.daemon_threads = True
-    server.serve_forever()
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-PY
-  fi
-  chmod 700 "$SUB_APP" >/dev/null 2>&1 || true
-}
-
-sub_service_installed() {
-  case "$INIT_SYSTEM" in
-    systemd) [ -f "/etc/systemd/system/${SUB_SERVICE}.service" ] ;;
-    openrc) [ -f "/etc/init.d/${SUB_SERVICE}" ] ;;
-    *) return 1 ;;
-  esac
-}
-
-sub_service_running() {
-  case "$INIT_SYSTEM" in
-    systemd) systemctl is-active --quiet "$SUB_SERVICE" 2>/dev/null ;;
-    openrc) openrc_service_running "$SUB_SERVICE" ;;
-    *) return 1 ;;
-  esac
-}
-
-# 安装/刷新并启动订阅服务（装 sing-box 时调用；更新脚本后重写程序并重启）
-sub_install_service() {
-  tg_require_python3 || return 1
-  user_db_exists || ensure_user_manager_ready >/dev/null 2>&1 || true
-  sub_ensure_port || { err "未能为订阅服务找到空闲端口。"; return 1; }
-  sub_write_app || return 1
-  sub_refresh_index >/dev/null 2>&1 || true
-  case "$INIT_SYSTEM" in
-    systemd)
-      cat > "/etc/systemd/system/${SUB_SERVICE}.service" <<EOF
-[Unit]
-Description=Sing-box User Subscription
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/env python3 ${SUB_APP} ${SUB_DIR} ${USER_DB_FILE}
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-EOF
-      systemctl daemon-reload >/dev/null 2>&1 || true
-      systemctl enable "$SUB_SERVICE" >/dev/null 2>&1 || true
-      systemctl restart "$SUB_SERVICE" || return 1
-      ;;
-    openrc)
-      cat > "/etc/init.d/${SUB_SERVICE}" <<EOF
-#!/sbin/openrc-run
-description="Sing-box User Subscription"
-command="/usr/bin/env"
-command_args="python3 ${SUB_APP} ${SUB_DIR} ${USER_DB_FILE}"
-command_background=true
-pidfile="/run/${SUB_SERVICE}.pid"
-depend() {
-  need net
-}
-EOF
-      chmod +x "/etc/init.d/${SUB_SERVICE}"
-      openrc_enable_service "$SUB_SERVICE" default >/dev/null 2>&1 || true
-      rc-service "$SUB_SERVICE" restart >/dev/null 2>&1 || return 1
-      ;;
-    *)
-      err "无法识别系统的服务管理方式，无法开启订阅服务。"; tech_detail "需要 systemd 或 OpenRC"
-      return 1
-      ;;
-  esac
-}
-
-sub_stop_service() {
-  case "$INIT_SYSTEM" in
-    systemd)
-      systemctl stop "$SUB_SERVICE" >/dev/null 2>&1 || true
-      systemctl disable "$SUB_SERVICE" >/dev/null 2>&1 || true
-      rm -f "/etc/systemd/system/${SUB_SERVICE}.service" >/dev/null 2>&1 || true
-      systemctl daemon-reload >/dev/null 2>&1 || true
-      ;;
-    openrc)
-      openrc_stop_service "$SUB_SERVICE" >/dev/null 2>&1 || true
-      openrc_disable_service "$SUB_SERVICE" default >/dev/null 2>&1 || true
-      rm -f "/etc/init.d/${SUB_SERVICE}" >/dev/null 2>&1 || true
-      ;;
-  esac
-  rm -f "$SUB_APP" >/dev/null 2>&1 || true
-}
-
-# 后台任务与改动后调用：服务已开启才刷新内容，从不在后台安装
-sub_refresh_if_enabled() {
-  sub_server_port >/dev/null || return 0
-  sub_refresh_index
-}
-
-# ---------- 展示 ----------
-
-# 显示某用户的订阅链接：老机器首次显示时补开服务；内容在后台刷新，不让页面等待。
-# 成功时回显链接，失败回显空。
-sub_url_for_user() {
-  local username="$1" ip port token db_json
-  user_db_exists || return 1
-  if ! sub_service_installed || ! sub_server_port >/dev/null; then
-    if [ -t 1 ] && [ -t 2 ]; then
-      run_with_spinner "正在开启订阅服务..." sub_install_service >&2 || return 1
-    else
-      sub_install_service >/dev/null 2>&1 || return 1
-    fi
-  fi
-  ip="$(sub_public_ip)" || return 1
-  port="$(sub_server_port)" || return 1
-  db_json="$(user_db_load)" || return 1
-  token="$(sub_tokens_reconcile "$db_json" | jq -r --arg u "$username" '.[$u].token // ""')"
-  [ -n "$token" ] || return 1
-  ( sub_refresh_index >/dev/null 2>&1 & ) >/dev/null 2>&1
-  printf 'http://%s:%s/%s' "$(format_host_for_uri "$ip")" "$port" "$token"
-}
-
-# >>>>>>>>> END MODULE: 65_subscription.sh <<<<<<<<<<<
-
 # >>>>>>>>> BEGIN MODULE: 70_export.sh <<<<<<<<<<<
 # ============================================================
 # 模块: 70_export.sh
@@ -10966,19 +10457,6 @@ export_nodes_after_install() {
   }
   trap '_after_install_cleanup; trap - RETURN' RETURN
 
-  # 管理员订阅链接：放在最上面，二维码页排第一
-  local sub_url=""
-  ensure_public_ip_cached 0
-  sub_url="$(sub_url_for_user admin || true)"
-  if [ -n "$sub_url" ]; then
-    {
-      echo -e "\n  ${C}▸ 订阅链接${NC}"
-      echo -e "    ${G}${sub_url}${NC}"
-      echo -e "    ${D}重置订阅：用户管理 → 管理用户 → 重置订阅${NC}"
-    } >> "$body_tmp"
-    printf '0\x01%s\x01%s\n' "订阅链接" "$sub_url" >> "$qr_tmp"
-  fi
-
   for k in "${keys[@]}"; do
     export_single_node_after_install "$json" "$k" "$meta_json" "$qr_tmp" >> "$body_tmp" || true
   done
@@ -11121,20 +10599,6 @@ export_configs() {
       qr_seq=$((qr_seq + 1))
       printf '%s\x01%s\x01%s\n' "$qr_seq" "$label" "$uri" >> "$qr_idx_file"
     }
-
-    # 订阅链接：放在最上面，二维码页排第一
-    if [ -n "$filter_user" ]; then
-      local sub_url=""
-      sub_url="$(sub_url_for_user "$filter_user" || true)"
-      echo -e "\n  ${C}▸ 订阅链接${NC}"
-      if [ -n "$sub_url" ]; then
-        echo -e "    ${G}${sub_url}${NC}"
-        echo -e "    ${D}重置订阅：用户管理 → 管理用户 → 重置订阅${NC}"
-        _register_qr_entry "订阅链接" "$sub_url"
-      else
-        echo -e "    ${Y}! 订阅服务暂未开启成功，稍后重新进入本页会自动重试。${NC}"
-      fi
-    fi
 
     # 单次 jq 展开全部 inbound × user，减少高频子进程 fork
     while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do
@@ -11319,7 +10783,7 @@ export_configs() {
 
 _install_core_deps_quiet() {
   local _PKG_INSTALL_QUIET=1
-  local -a pkgs=(curl jq openssl tar python3) missing=()
+  local -a pkgs=(curl jq openssl tar) missing=()
   case "$PKG_MANAGER" in
     apt) pkgs+=(ca-certificates gnupg gzip util-linux) ;;
     apk) pkgs+=(ca-certificates gcompat flock) ;;
@@ -11356,10 +10820,7 @@ _install_core_deps_quiet() {
 ensure_deps_for_installer() {
   require_root
   [ "$PKG_MANAGER" = "unknown" ] && { err "不支持的系统（仅支持 Debian/Ubuntu 和 Alpine）。"; exit 1; }
-  # 首次安装 python3（订阅服务需要）在小内存机器上可能要 1～2 分钟，提前说明避免误以为卡死
-  local _deps_label="正在检查并安装系统依赖..."
-  pkg_installed python3 || _deps_label="正在安装 python3，首次需要 1～2 分钟..."
-  run_with_spinner "$_deps_label" _install_core_deps_quiet
+  run_with_spinner "正在检查并安装系统依赖..." _install_core_deps_quiet
 }
 
 version_ge() {
@@ -11567,10 +11028,8 @@ ensure_local_script_entrypoint_once() {
      && jq -e '.enabled == true and .role == "center"' "$TG_CONFIG_FILE" >/dev/null 2>&1; then
     tg_install_center_service >/dev/null 2>&1 || true
   fi
-  # 订阅服务已开启时同步刷新订阅程序
-  if sub_service_installed; then
-    sub_install_service >/dev/null 2>&1 || true
-  fi
+  # 清理旧版本留下的订阅服务（v8.0.6 起已删除订阅链接）
+  sub_legacy_cleanup || true
 }
 
 # 独立原子更新管理脚本（临时文件下载 + 语法校验 + 备份旧版 + 原子切换，不影响运行中的 sing-box）
@@ -11626,10 +11085,7 @@ update_management_script() {
     run_with_spinner "正在同步刷新 TG Bot 主控机..." bash "$SB_TARGET_SCRIPT" --refresh-tg-center \
       || warn "TG Bot 主控机自动刷新失败，可稍后进入「Telegram Bot → 修改主控机设置」手动刷新。"
   fi
-  if sub_service_installed; then
-    run_with_spinner "正在同步刷新订阅服务..." bash "$SB_TARGET_SCRIPT" --refresh-subscription \
-      || warn "订阅服务自动刷新失败，进入「导出配置」时会自动重试。"
-  fi
+  bash "$SB_TARGET_SCRIPT" --refresh-subscription >/dev/null 2>&1 || true
   ok "管理脚本已更新为 v${remote_ver}（旧版备份在 ${SB_TARGET_SCRIPT}.bak）。"
   say "下次输入 s 将使用新版本脚本，运行中的节点不受影响。"
   pause
@@ -11808,7 +11264,7 @@ remove_daily_maintenance_cron() { _remove_cron_job "$DAILY_MAINTENANCE_CRON_MARK
 # 统一后台守护任务（每 3 分钟一次）：先执行所有瞬时任务（结算/日志/24h版本检测），最后进入 TG 长轮询待命
 periodic_sync_run() {
   user_watch_run || true
-  sub_refresh_if_enabled >/dev/null 2>&1 || true
+  sub_legacy_cleanup || true
   maintain_logs || true
   refresh_upstream_tag_cache_if_stale >/dev/null 2>&1 || true
   tg_agent_sync || true
@@ -12130,8 +11586,6 @@ install_or_update_singbox() {
 
   ensure_sb_shortcut || true
   ensure_user_manager_ready || warn "用户数据初始化未完成，进入用户管理时会自动重试。"
-  run_with_spinner "正在开启订阅服务..." sub_install_service \
-    || warn "订阅服务开启失败，进入「导出配置」时会自动重试。"
   install_periodic_sync_cron || warn "后台定时任务未能自动写入，稍后可在「更新与卸载」中修复。"
   remove_daily_maintenance_cron || true
   remove_user_watch_cron || true
@@ -12563,7 +12017,7 @@ _uninstall_core_runtime() {
   remove_upstream_refresh_cron || true
   rm -f "$UPSTREAM_TAG_CACHE_FILE" >/dev/null 2>&1 || true
   tg_stop_center_service || true
-  sub_stop_service || true
+  sub_legacy_cleanup || true
   if [ "$keep_data" = "1" ]; then
     tg_mark_disabled_keep_config || true
   fi
@@ -12667,6 +12121,30 @@ install_and_uninstall_menu() {
       *) warn "无效输入：$opt"; sleep 1 ;;
     esac
   done
+}
+
+# 清理旧版本留下的订阅服务与数据（订阅链接已于 v8.0.6 删除）；没有残留时什么也不做
+sub_legacy_cleanup() {
+  case "$INIT_SYSTEM" in
+    systemd)
+      if [ -f "/etc/systemd/system/${SUB_SERVICE}.service" ]; then
+        systemctl stop "$SUB_SERVICE" >/dev/null 2>&1 || true
+        systemctl disable "$SUB_SERVICE" >/dev/null 2>&1 || true
+        rm -f "/etc/systemd/system/${SUB_SERVICE}.service" >/dev/null 2>&1 || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+      fi
+      ;;
+    openrc)
+      if [ -f "/etc/init.d/${SUB_SERVICE}" ]; then
+        openrc_stop_service "$SUB_SERVICE" >/dev/null 2>&1 || true
+        openrc_disable_service "$SUB_SERVICE" default >/dev/null 2>&1 || true
+        rm -f "/etc/init.d/${SUB_SERVICE}" >/dev/null 2>&1 || true
+      fi
+      ;;
+  esac
+  rm -f "$SUB_APP" >/dev/null 2>&1 || true
+  rm -rf "$SUB_DIR" >/dev/null 2>&1 || true
+  return 0
 }
 
 # >>>>>>>>> END MODULE: 80_installer.sh <<<<<<<<<<<
@@ -14137,12 +13615,9 @@ if [[ "${1:-}" == "--refresh-tg-center" ]]; then
   exit 0
 fi
 
-# 更新脚本后同步刷新订阅服务程序（仅已开启时生效，无交互）。
+# 订阅链接已于 v8.0.6 删除：旧版本更新脚本时仍会调用此入口，改为清理遗留的订阅服务（无交互）。
 if [[ "${1:-}" == "--refresh-subscription" ]]; then
-  if sub_service_installed; then
-    sub_install_service
-    exit $?
-  fi
+  sub_legacy_cleanup || true
   exit 0
 fi
 

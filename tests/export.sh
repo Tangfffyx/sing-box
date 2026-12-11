@@ -2,7 +2,7 @@
 set -euo pipefail
 [ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo 'SKIP export fixtures (Bash 4+ in Linux CI)'; exit 0; }
 cd "$(dirname "$0")/.."
-for module in 00_base 01_utils 10_config 20_protocol 30_route 40_relay 50_v2ray_api 65_subscription 70_export; do source "lib/$module.sh"; done
+for module in 00_base 01_utils 10_config 20_protocol 30_route 40_relay 50_v2ray_api 70_export; do source "lib/$module.sh"; done
 init_manager_env() { :; }; pause() { :; }; clear() { :; }
 export_collect_context() { echo '{"ip":"127.0.0.1","ws_domain":"example.com","vm_domain":"example.com"}'; }
 key=MDEyMzQ1Njc4OWFiY2RlZg==
@@ -72,7 +72,6 @@ mieru_out="$(export_configs admin 2>&1)"
 printf '%s\n' "$mieru_out" | grep -q 'mierus://mieru-80:pw@127.0.0.1?profile=mieru-80&port=80&protocol=TCP'
 ! printf '%s\n' "$mieru_out" | grep -q 'Cannot index'
 _CACHED_PUBLIC_IP=127.0.0.1
-sub_url_for_user() { return 1; }
 after_out="$(export_nodes_after_install "$(config_load)" '{}' mieru-80 2>&1 </dev/null)"
 printf '%s\n' "$after_out" | grep -q 'mierus://mieru-80:pw@127.0.0.1'
 echo 'PASS HY2 insecure=1, mieru export, SOCKS5 URI encoding, admin export & missing Reality pubkey guard'

@@ -7,7 +7,7 @@
 set -Eeuo pipefail
 
 # -------------------- 版本 --------------------
-SCRIPT_VERSION="8.0.5"
+SCRIPT_VERSION="8.0.6"
 
 # -------------------- 路径常量 --------------------
 CONFIG_FILE="/etc/sing-box/config.json"
@@ -45,13 +45,10 @@ TG_CONFIG_FILE="/etc/sing-box-manager/telegram.json"
 TG_TASK_RECEIPTS_FILE="/etc/sing-box-manager/tg-task-receipts.json"
 TG_CENTER_APP="/etc/sing-box-manager/tg-center-bot.py"
 TG_CENTER_SERVICE="sb-tg-bot"
+# 订阅链接已于 v8.0.6 删除；以下路径仅用于清理旧版本留下的订阅服务
 SUB_DIR="/etc/sing-box-manager/subscription"
-SUB_TOKENS_FILE="${SUB_DIR}/tokens.json"
-SUB_INDEX_FILE="${SUB_DIR}/index.json"
-SUB_SERVER_FILE="${SUB_DIR}/server.json"
 SUB_APP="/etc/sing-box-manager/sub-server.py"
 SUB_SERVICE="sb-sub"
-SUB_DEFAULT_PORT=25889
 SB_LOCK_FILE="/var/lock/singbox-manager.lock"
 TG_AGENT_LOCK_FILE="/var/lock/singbox-tg-agent.lock"
 

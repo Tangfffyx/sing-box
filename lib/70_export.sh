@@ -363,19 +363,6 @@ export_nodes_after_install() {
   }
   trap '_after_install_cleanup; trap - RETURN' RETURN
 
-  # 管理员订阅链接：放在最上面，二维码页排第一
-  local sub_url=""
-  ensure_public_ip_cached 0
-  sub_url="$(sub_url_for_user admin || true)"
-  if [ -n "$sub_url" ]; then
-    {
-      echo -e "\n  ${C}▸ 订阅链接${NC}"
-      echo -e "    ${G}${sub_url}${NC}"
-      echo -e "    ${D}重置订阅：用户管理 → 管理用户 → 重置订阅${NC}"
-    } >> "$body_tmp"
-    printf '0\x01%s\x01%s\n' "订阅链接" "$sub_url" >> "$qr_tmp"
-  fi
-
   for k in "${keys[@]}"; do
     export_single_node_after_install "$json" "$k" "$meta_json" "$qr_tmp" >> "$body_tmp" || true
   done
@@ -518,20 +505,6 @@ export_configs() {
       qr_seq=$((qr_seq + 1))
       printf '%s\x01%s\x01%s\n' "$qr_seq" "$label" "$uri" >> "$qr_idx_file"
     }
-
-    # 订阅链接：放在最上面，二维码页排第一
-    if [ -n "$filter_user" ]; then
-      local sub_url=""
-      sub_url="$(sub_url_for_user "$filter_user" || true)"
-      echo -e "\n  ${C}▸ 订阅链接${NC}"
-      if [ -n "$sub_url" ]; then
-        echo -e "    ${G}${sub_url}${NC}"
-        echo -e "    ${D}重置订阅：用户管理 → 管理用户 → 重置订阅${NC}"
-        _register_qr_entry "订阅链接" "$sub_url"
-      else
-        echo -e "    ${Y}! 订阅服务暂未开启成功，稍后重新进入本页会自动重试。${NC}"
-      fi
-    fi
 
     # 单次 jq 展开全部 inbound × user，减少高频子进程 fork
     while IFS=$'\x01' read -r tag proto port sni path sid method server_p obfs_type obfs_pass name uuid pass flow; do

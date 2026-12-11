@@ -6,11 +6,9 @@ bash tests/reliability.sh
 bash tests/migration.sh
 bash tests/export.sh
 bash tests/telegram-tasks.sh
-bash tests/subscription.sh
 if [ -f tests/tg-center-unit.py ]; then
   python3 tests/tg-center-unit.py
 fi
-python3 tests/sub-server-unit.py
 check_tmp="$(mktemp -d)"
 trap 'rm -rf "$check_tmp"' EXIT
 cp -R lib py build.sh "$check_tmp/"
@@ -26,10 +24,6 @@ assert '# __EMBED_PY__:' not in built, 'Unresolved embed placeholder in sb.sh'
 marker = 'cat > "$TG_CENTER_APP" <<\'PY\'\n'
 embedded = built.split(marker, 1)[1].split('\nPY\n', 1)[0]
 ast.parse(embedded)
-sub_src = Path('py/sub_server.py').read_text(encoding='utf-8')
-sub_marker = 'cat > "$SUB_APP" <<\'PY\'\n'
-sub_embedded = built.split(sub_marker, 1)[1].split('\nPY\n', 1)[0]
-assert sub_embedded == sub_src.rstrip('\n'), 'embedded sub_server.py differs from py/sub_server.py'
-ast.parse(sub_embedded)
-print('PASS standalone & embedded Telegram / subscription Python syntax')
+assert 'sub_server' not in built, 'subscription server should be removed'
+print('PASS standalone & embedded Telegram Python syntax')
 PY
